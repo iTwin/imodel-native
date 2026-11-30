@@ -894,6 +894,160 @@ TEST(BeSQLiteDb, AssignBriefcaseId)
     EXPECT_TRUE(newId == db.GetBriefcaseId());
     }
 
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST(BeSQLiteDb, SetChangeTrackerVeto)
+    {
+    struct CountingChangeTracker : ChangeTracker
+        {
+        int m_commitCount = 0;
+        explicit CountingChangeTracker(Utf8CP name) : ChangeTracker(name) {}
+        OnCommitStatus _OnCommit(bool isCommit, Utf8CP operation) override
+            {
+            ++m_commitCount;
+            return OnCommitStatus::Commit;
+            }
+        };
+
+    struct GuardedTrackerDb : Db
+        {
+        bool m_rejectChanges = false;
+        int m_changingCalls = 0;
+        DbResult _OnChangeTrackerChanging(ChangeTracker* tracker) override
+            {
+            ++m_changingCalls;
+            return m_rejectChanges ? BE_SQLITE_ERROR : BE_SQLITE_OK;
+            }
+        };
+
+    GuardedTrackerDb guardedDb;
+    Db& db = guardedDb;
+
+    RefCountedPtr<CountingChangeTracker> tracker1 = new CountingChangeTracker("Tracker1");
+    RefCountedPtr<CountingChangeTracker> tracker2 = new CountingChangeTracker("Tracker2");
+
+    // Closed Db must reject SetChangeTracker before invoking the virtual hook.
+    EXPECT_EQ(BE_SQLITE_ERROR_NOTOPEN, db.SetChangeTracker(tracker1.get()));
+    EXPECT_EQ(0, guardedDb.m_changingCalls);
+
+    ASSERT_EQ(BE_SQLITE_OK, SetupDb(db, L"setchangetrackerveto.db"));
+    ASSERT_EQ(BE_SQLITE_OK, db.SetChangeTracker(tracker1.get()));
+    EXPECT_EQ(1, guardedDb.m_changingCalls);
+
+    // Re-setting the same tracker is a no-op and does not invoke _OnChangeTrackerChanging.
+    guardedDb.m_rejectChanges = true;
+    EXPECT_EQ(BE_SQLITE_OK, db.SetChangeTracker(tracker1.get()));
+    EXPECT_EQ(1, guardedDb.m_changingCalls);
+
+    // Vetoing replacement with another tracker or nullptr preserves tracker1.
+    EXPECT_EQ(BE_SQLITE_ERROR, db.SetChangeTracker(tracker2.get()));
+    EXPECT_EQ(2, guardedDb.m_changingCalls);
+    EXPECT_EQ(BE_SQLITE_ERROR, db.SetChangeTracker(nullptr));
+    EXPECT_EQ(3, guardedDb.m_changingCalls);
+
+    ASSERT_EQ(BE_SQLITE_OK, db.SaveChanges());
+    EXPECT_EQ(1, tracker1->m_commitCount);
+    EXPECT_EQ(0, tracker2->m_commitCount);
+
+    guardedDb.m_rejectChanges = false;
+    ASSERT_EQ(BE_SQLITE_OK, db.SetChangeTracker(nullptr));
+    db.CloseDb();
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST(BeSQLiteDb, ResetBriefcaseIdFailureContracts)
+    {
+    struct GuardedBriefcaseIdDb : Db
+        {
+        DbResult m_validateResult = BE_SQLITE_OK;
+        int m_validateCalls = 0;
+        int m_beforeCalls = 0;
+        int m_afterCalls = 0;
+
+        DbResult _ValidateBriefcaseIdChange(BeBriefcaseId newId) override
+            {
+            ++m_validateCalls;
+            return m_validateResult;
+            }
+        void _OnBeforeSetBriefcaseId(BeBriefcaseId newId) override { ++m_beforeCalls; }
+        void _OnAfterSetBriefcaseId() override { ++m_afterCalls; }
+        };
+
+    GuardedBriefcaseIdDb guardedDb;
+    Db& db = guardedDb;
+    ASSERT_EQ(BE_SQLITE_OK, SetupDb(db, L"resetbriefcaseidfailures.db"));
+    Utf8String dbPath(db.GetDbFileName());
+
+    BeBriefcaseId const initialId = BeBriefcaseId(BeBriefcaseId::FirstValidBriefcaseId());
+    BeBriefcaseId const nextId = BeBriefcaseId(initialId.GetValue() + 1);
+    ASSERT_EQ(BE_SQLITE_OK, db.ResetBriefcaseId(initialId));
+    ASSERT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl("CREATE TABLE TestItems(Id INTEGER PRIMARY KEY)"));
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl("CREATE TABLE TestParents(Id INTEGER PRIMARY KEY)"));
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl("CREATE TABLE TestChildren(ParentId INTEGER REFERENCES TestParents(Id) DEFERRABLE INITIALLY DEFERRED)"));
+    ASSERT_EQ(BE_SQLITE_OK, db.SaveChanges());
+
+    // 1. Virtual veto rejects the change before committing pending changes.
+    guardedDb.m_validateCalls = 0;
+    guardedDb.m_beforeCalls = 0;
+    guardedDb.m_afterCalls = 0;
+    guardedDb.m_validateResult = BE_SQLITE_ERROR;
+
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteSql("INSERT INTO TestItems(Id) VALUES(1)"));
+    EXPECT_EQ(BE_SQLITE_ERROR, db.ResetBriefcaseId(nextId));
+    EXPECT_EQ(1, guardedDb.m_validateCalls);
+    EXPECT_EQ(0, guardedDb.m_beforeCalls);
+    EXPECT_EQ(0, guardedDb.m_afterCalls);
+    EXPECT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+
+    {
+    Db reader;
+    ASSERT_EQ(BE_SQLITE_OK, reader.OpenBeSQLiteDb(dbPath.c_str(), Db::OpenParams(Db::OpenMode::Readonly)));
+    Statement stmt;
+    ASSERT_EQ(BE_SQLITE_OK, stmt.Prepare(reader, "SELECT COUNT(*) FROM TestItems"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(0, stmt.GetValueInt(0)) << "Pending insert must remain uncommitted when _ValidateBriefcaseIdChange vetoes.";
+    }
+    ASSERT_EQ(BE_SQLITE_OK, db.AbandonChanges());
+
+    // 2. Failed pre-save leaves the briefcase ID unchanged and skips before/after hooks.
+    guardedDb.m_validateCalls = 0;
+    guardedDb.m_beforeCalls = 0;
+    guardedDb.m_afterCalls = 0;
+    guardedDb.m_validateResult = BE_SQLITE_OK;
+
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteSql("INSERT INTO TestChildren(ParentId) VALUES(999)"));
+    EXPECT_EQ(BE_SQLITE_CONSTRAINT_FOREIGNKEY, db.ResetBriefcaseId(nextId));
+    EXPECT_EQ(1, guardedDb.m_validateCalls);
+    EXPECT_EQ(0, guardedDb.m_beforeCalls);
+    EXPECT_EQ(0, guardedDb.m_afterCalls);
+    EXPECT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+    ASSERT_EQ(BE_SQLITE_OK, db.AbandonChanges());
+
+    // 3. Failed SaveBriefcaseId write propagates the error, restores the cached ID, and skips _OnAfterSetBriefcaseId.
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl(
+        "CREATE TRIGGER BlockBriefcaseIdWrite BEFORE INSERT ON " BEDB_TABLE_Local
+        " WHEN NEW.Name = 'be_repositoryid'"
+        " BEGIN SELECT RAISE(ABORT, 'block briefcase id write'); END"));
+    ASSERT_EQ(BE_SQLITE_OK, db.SaveChanges());
+
+    guardedDb.m_validateCalls = 0;
+    guardedDb.m_beforeCalls = 0;
+    guardedDb.m_afterCalls = 0;
+
+    EXPECT_EQ(BE_SQLITE_CONSTRAINT_TRIGGER, db.ResetBriefcaseId(nextId));
+    EXPECT_EQ(1, guardedDb.m_validateCalls);
+    EXPECT_EQ(1, guardedDb.m_beforeCalls);
+    EXPECT_EQ(0, guardedDb.m_afterCalls);
+    EXPECT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+
+    db.CloseDb();
+    }
+
 // #include "BeSQLitePublishedTests.h"
 // #include "BeSQLite/ChangeSet.h"
 // #include <vector>
