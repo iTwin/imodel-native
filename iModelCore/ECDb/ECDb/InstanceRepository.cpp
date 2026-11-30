@@ -42,11 +42,8 @@ DbResult InstanceRepository::Update(BeJsValue in, BeJsConst userOptions, JsForma
     InstanceWriter::UpdateOptions options;
     const bool convertClassIdsToClassNames = userOptions["convertClassIdsToClassNames"].asBool(false);
     options.UseJsNames(inFmt == JsFormat::JsName);
-    // Defaults to true (properties absent from `in` keep their current value) to preserve existing caller
-    // behavior; a caller doing a full replace of the instance can pass `useIncrementalUpdate: false` so that
-    // absent properties are cleared (bound to null) instead.
-    options.UseIncrementalUpdate(!userOptions.isBoolMember("useIncrementalUpdate") || userOptions["useIncrementalUpdate"].asBool());
     options.ConvertClassIdsToClassNames(convertClassIdsToClassNames);
+    options.UseIncrementalUpdate(true);
     ECInstanceKey instKey;
     if (!m_ecdb.GetInstanceWriter().TryGetInstanceKey(instKey, in, inFmt, convertClassIdsToClassNames)) {
         m_lastError.Sprintf("Failed to get ECInstanceId/id and ECClassId/className/classFullName");
@@ -68,7 +65,7 @@ DbResult InstanceRepository::Delete(BeJsConst in, BeJsConst userOptions, JsForma
     m_lastError.clear();
     InstanceWriter::DeleteOptions options;
     options.UseJsNames(inFmt == JsFormat::JsName);
-    options.ConvertClassIdsToClassNames(userOptions["convertClassIdsToClassNames"].asBool(false));    
+    options.ConvertClassIdsToClassNames(userOptions["convertClassIdsToClassNames"].asBool(false));
     auto rc = m_ecdb.GetInstanceWriter().Delete(in, options);
     if (rc != BE_SQLITE_OK) {
         m_lastError = m_ecdb.GetInstanceWriter().GetLastError();
