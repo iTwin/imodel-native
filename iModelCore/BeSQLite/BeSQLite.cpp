@@ -2513,8 +2513,13 @@ DbResult Db::ResetBriefcaseId(BeBriefcaseId id) {
     _OnBeforeSetBriefcaseId(id);
 
     // NOTE: we used to clear the whole table here. That's not necessary and a bad idea
+    BeBriefcaseId const oldId = m_dbFile->m_briefcaseId;
     m_dbFile->m_briefcaseId = id;
-    SaveBriefcaseId();
+    result = SaveBriefcaseId();
+    if (BE_SQLITE_OK != result) {
+        m_dbFile->m_briefcaseId = oldId;
+        return result;
+    }
 
     _OnAfterSetBriefcaseId();
     return SaveChanges();
