@@ -204,14 +204,9 @@ BentleyStatus ECJsonUtilities::JsonToPoint2d(DPoint2d& pt, BeJsConst json) {
     double y = 0.0;
 
     if (json.isObject()) {
-        bool lowercaseFailed = SUCCESS != PointCoordinateFromJson(x, json, json_x()) ||
-            SUCCESS != PointCoordinateFromJson(y, json, json_y());
-        if (lowercaseFailed) {
-            // Try uppercase keys
-            if (SUCCESS != PointCoordinateFromJson(x, json, BeJsStaticString("X")) ||
-                SUCCESS != PointCoordinateFromJson(y, json, BeJsStaticString("Y")))
-                return ERROR;
-        }
+        if (SUCCESS != PointCoordinateFromJson(x, json, json_x()) ||
+            SUCCESS != PointCoordinateFromJson(y, json, json_y()))
+            return ERROR;
     } else if (json.isArray()) {
         // Must be equal to the length of a valid DPoint2d array.
         if (2 != json.size())

@@ -604,7 +604,6 @@ DbResult TxnManager::SaveTxn(ChangeSetCR changeSet, Utf8CP operation, TxnType tx
     }
 
     // Note: column in Db is named "IsSchemaChange", but we store TxnType there.
-    TxnId savedTxnId = m_curr; // capture before Increment() is called below
     enum Column : int {Id=1,Deleted=2,Grouped=3,Operation=4,TxnType=5,Change=6};
     CachedStatementPtr stmt = GetTxnStatement("INSERT INTO " DGN_TABLE_Txns "(Id,Deleted,Grouped,Operation,IsSchemaChange,Change) VALUES(?,?,?,?,?,?)");
     stmt->BindInt64(Column::Id, m_curr.GetValue());
@@ -692,16 +691,6 @@ DbResult TxnManager::SaveTxn(ChangeSetCR changeSet, Utf8CP operation, TxnType tx
                 return rc;
                 }
         }
-    }
-
-    // Snapshot the element->class-id mapping for any updated elements so that
-    // conflict resolution during rebase can identify the class even after the
-    // row has been deleted by an upstream changeset.
-    if (txnType == TxnType::Data) {
-        m_dgndb.ExecuteSql(SqlPrintfString(
-            "INSERT OR IGNORE INTO dgn_TxnElemClassIds (TxnId, ElementId, ClassId) "
-            "SELECT %" PRId64 ", ElementId, ECClassId FROM " TEMP_TABLE(TXN_TABLE_Elements) " WHERE ChangeType=%d",
-            (int64_t)savedTxnId.GetValue(), (int)TxnTable::ChangeType::Update).GetUtf8CP());
     }
 
     if (txnType != TxnType::Data)
@@ -853,10 +842,6 @@ void TxnManager::Initialize(SessionOption option) {
     m_reversedTxn.clear();
     m_multiTxnOp.clear();
     TXN_DEBUG(">> TxnManager initialized. Current TxnId: %s", BeInt64Id(m_curr.GetValue()).ToHexStr().c_str());
-
-    // Create the element-class-id side table if this is an older briefcase that pre-dates it.
-    if (!m_dgndb.IsReadonly() && !m_dgndb.TableExists("dgn_TxnElemClassIds"))
-        m_dgndb.ExecuteSql("CREATE TABLE dgn_TxnElemClassIds (TxnId INTEGER NOT NULL, ElementId INTEGER NOT NULL, ClassId INTEGER NOT NULL, PRIMARY KEY (TxnId, ElementId))");
 }
 
 /**
@@ -1043,8 +1028,6 @@ TxnManager::TrackChangesForTable TxnManager::_FilterTable(Utf8CP tableName) {
                TABLE_NAME_STARTS_WITH(DGN_TABLE_Txns) ||
                TABLE_NAME_STARTS_WITH(DGN_VTABLE_SpatialIndex) ||
                TABLE_NAME_STARTS_WITH(DGN_TABLE_Rebase) ||
-               TABLE_NAME_STARTS_WITH("dgn_TxnElemClassIds") ||
-               TABLE_NAME_STARTS_WITH("ec_cache_") ||
                DgnSearchableText::IsUntrackedFts5Table(tableName)
             ) ? TrackChangesForTable::No : TrackChangesForTable::Yes;
 }
@@ -2201,9 +2184,9 @@ ChangesetStatus TxnManager::MergeChangeset(ChangesetPropsCR changeset, bool fast
     if (m_dgndb.IsReadonly())
         m_dgndb.ThrowException("file is readonly", (int) ChangesetStatus::CannotMergeIntoReadonly);
 
-    // auto conf = PullMergeConf::Load(m_dgndb);
-    // if (HasChanges() && !(conf.InProgress()))
-    //     m_dgndb.ThrowException("unsaved changes present", (int) ChangesetStatus::HasUncommittedChanges);
+    auto conf = PullMergeConf::Load(m_dgndb);
+    if (HasChanges() && !(conf.InProgress()))
+        m_dgndb.ThrowException("unsaved changes present", (int) ChangesetStatus::HasUncommittedChanges);
 
     changeset.ValidateContent(m_dgndb);
 
@@ -2520,7 +2503,7 @@ public:
 * Apply a changeset to the database. Notify all TxnTables about what was in the Changeset afterwards.
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-DbResult TxnManager::ApplyChanges(ChangeStreamCR changeset, TxnAction action, bool containsSchemaChanges, bool invert, bool fastForward, bool noUpdateLoop, bool directChangesOnly) {
+DbResult TxnManager::ApplyChanges(ChangeStreamCR changeset, TxnAction action, bool containsSchemaChanges, bool invert, bool fastForward, bool noUpdateLoop) {
     if (invert && fastForward) {
          LOG.error("ApplyChanges() cannot be called with invert & fastForward flag both been set at same time");
         BeAssert(false);
@@ -2627,49 +2610,12 @@ DbResult TxnManager::ApplyChanges(ChangeStreamCR changeset, TxnAction action, bo
         dataApplyArgs.ApplyOnlyDataChanges();
     }
 
-    std::unique_ptr<ChangeGroup> pElementDeletes;
-
-    if (directChangesOnly) {
-        dataApplyArgs.SetFilterChange([&pElementDeletes](Changes::Change const& change) {
-            if (change.GetOpcode() == DbOpcode::Delete)
-                {
-                    // Skip bis_Element deletes for now, but record them in a separate changegroup for later.
-                    // This will allow us to detect conflicts in derived-class tables, which would otherwise by CASCADE-deleted.
-                    // Accept all other deletions, even indirect ones, because those same derived-class table rows are usually
-                    // deleted in indirect changes (because they're CASCADE-deleted by the bis_Element delete), and we want to
-                    // detect conflicts in those tables too.
-                    if (change.GetTableName() == "bis_Element")
-                        {
-                        if (!pElementDeletes)
-                            pElementDeletes = std::make_unique<ChangeGroup>();
-                        pElementDeletes->AddChange(change);
-                        return ChangeStream::FilterChangeAction::Skip;
-                        }
-                    else
-                        return ChangeStream::FilterChangeAction::Accept;
-                }
-            return change.IsDirect()
-                ? ChangeStream::FilterChangeAction::Accept
-                : ChangeStream::FilterChangeAction::Skip;
-        });
-    }
-
     scope.Resume();
     if (!m_dgndb.IsReadonly()) {
         const auto result = [&]() {
             auto _v = pmConf.IsRebasingLocalChanges() ? nullptr : std::make_unique<DisableTracking>(*this);
             UNUSED_VARIABLE(_v);
-            DbResult result = changeset.ApplyChanges(m_dgndb, dataApplyArgs);
-            if (result == DbResult::BE_SQLITE_OK && pElementDeletes)
-                {
-                // Now apply the bis_Element deletes that were skipped above, so we can detect conflicts in derived-class tables.
-                auto elementDeleteArgs = dataApplyArgs;
-                elementDeleteArgs.SetFilterChange([](Changes::Change const&) { return ChangeStream::FilterChangeAction::Accept; });
-                LocalChangeSet elementDeletesChangeset(m_dgndb, 0, TxnType::Data, "element deletes");
-                elementDeletesChangeset.FromChangeGroup(*pElementDeletes);
-                result = elementDeletesChangeset.ApplyChanges(m_dgndb, elementDeleteArgs);
-                }
-            return result;
+            return changeset.ApplyChanges(m_dgndb, dataApplyArgs);
         }();
 
         if (result != BE_SQLITE_OK) {
@@ -3332,7 +3278,6 @@ void TxnManager::DeleteAllTxns() {
         }
     }
 
-    m_dgndb.ExecuteSql("DELETE FROM dgn_TxnElemClassIds");
     m_dgndb.ExecuteSql("DELETE FROM " DGN_TABLE_Txns);
     m_dgndb.SaveChanges();
     Initialize(SessionOption::New);
@@ -3357,7 +3302,6 @@ void TxnManager::DeleteReversedTxns() {
         }
     }
 
-    m_dgndb.ExecuteSql("DELETE FROM dgn_TxnElemClassIds WHERE TxnId IN (SELECT Id FROM " DGN_TABLE_Txns " WHERE Deleted=1)");
     m_dgndb.ExecuteSql("DELETE FROM " DGN_TABLE_Txns " WHERE Deleted=1"); // these transactions are no longer reinstateable. Throw them away.
 }
 
@@ -3382,8 +3326,6 @@ void TxnManager::DeleteFromStartTo(TxnId lastId) {
             DeleteTxnFile(txnId);
         }
     }
-
-    m_dgndb.ExecuteSql(SqlPrintfString("DELETE FROM dgn_TxnElemClassIds WHERE TxnId < %" PRId64, lastId.GetValue()).GetUtf8CP());
 
     Statement stmt(m_dgndb, "DELETE FROM " DGN_TABLE_Txns " WHERE Id < ?");
     stmt.BindInt64(1, lastId.GetValue());
@@ -4560,9 +4502,6 @@ bool TxnManager::PullMergeEraseTxn(TxnId txnId) {
         return false;
     }
     BeAssert(m_dgndb.GetModifiedRowCount() == 1); // we should have deleted exactly one row
-
-    m_dgndb.ExecuteSql(SqlPrintfString("DELETE FROM dgn_TxnElemClassIds WHERE TxnId=%" PRId64, txnId.GetValue()).GetUtf8CP());
-
     TXN_DEBUG(">> PullMergeEraseTxn() txnId=%s", BeInt64Id(txnId.GetValue()).ToHexStr().c_str());
     return true;
 }
@@ -4628,9 +4567,7 @@ void TxnManager::PullMergeRebaseReinstateTxn() {
 
     changeset.DetermineSchemaSyncPrecedence();
 
-    // TODO: don't hard-code directChangesOnly here. Probably we need an entry point other
-    // than PullMergeRebaseReinstateTxn for interactive rebase.
-    rc = ApplyChanges(changeset, TxnAction::Merge, isSchemaTxn, false, false, false, /*directChangeOnly*/true);
+    rc = ApplyChanges(changeset, TxnAction::Merge, isSchemaTxn, false);
     if (rc != BE_SQLITE_OK) {
         if (changeset.GetLastErrorMessage().empty())
             PullMergeAbortRebase(txnId, "failed to apply changes", rc);

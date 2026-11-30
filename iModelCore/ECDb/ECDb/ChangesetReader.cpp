@@ -176,5 +176,4 @@ BentleyStatus ChangesetReader::DisableStrictMode() {
     return m_innerReader->DisableStrictMode();
 }
 
-
 END_BENTLEY_SQLITE_EC_NAMESPACE

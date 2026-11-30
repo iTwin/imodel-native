@@ -47,13 +47,13 @@ protected:
 
 //=======================================================================================
 //! IECSqlValue for a single-column property (primitive, system, blob, array, etc.).
-//! Duplicates the supplied DbValue via sqlite3_value_dup at construction so the caller
-//! need not keep any external sqlite3_value alive beyond this call.
+//! Stores the DbValue directly; callers are responsible for ensuring pointer validity
+//! for the lifetime of this object.
 // @bsiclass
 //+===============+===============+===============+===============+===============+======
 struct ChangesetPrimitiveValue final : ChangesetValueBase {
 private:
-    DbDupValue     m_value; //!< owns the duplicated sqlite3_value (null iff value was invalid)
+    DbValue        m_value;
     DateTime::Info m_datetimeInfo;
 
     bool         _IsNull() const override;
