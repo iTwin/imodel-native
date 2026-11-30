@@ -1156,8 +1156,11 @@ uint32_t RunnableRequestQueue::GetNextId () {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-void RunnableRequestQueue::InsertSorted(ConnectionCache& conns, std::unique_ptr<RunnableRequestBase>&& request) {
+bool RunnableRequestQueue::TryInsertSorted(ConnectionCache& conns, std::unique_ptr<RunnableRequestBase>& request) {
     recursive_guard_t lock(m_mutex);
+    if (m_requests.size() >= m_maxQueueSize)
+        return false;
+
     log_trace("%s enqueuing request [id=%" PRIu32 "]", GetTimestamp().c_str(), request->GetId());
     auto& restartToken = request->GetRequest().GetRestartToken();
     if (!restartToken.empty()) {
@@ -1194,11 +1197,12 @@ void RunnableRequestQueue::InsertSorted(ConnectionCache& conns, std::unique_ptr<
         auto cur_priority = it->get()->GetRequest().GetPriority();
         if (cur_priority > priority) {
              m_requests.insert( it, std::move(request));
-             return;
+             return true;
         }
     }
     log_trace("%s enqueuing request [id=%" PRIu32 "] complete", GetTimestamp().c_str(), request->GetId());
     m_requests.insert( m_requests.end(), std::move(request));
+    return true;
 }
 
 //---------------------------------------------------------------------------------------
@@ -1324,23 +1328,20 @@ QueryResponse::Future RunnableRequestQueue::Enqueue(ConnectionCache& conns, Quer
     auto adjustedQuota = AdjustQuota(request->GetQuota());
     auto runnableReq = std::unique_ptr<RunnableRequestBase>(new RunnableRequestWithPromise(*this, std::move(request), adjustedQuota, GetNextId()));
     auto future = ((RunnableRequestWithPromise*)runnableReq.get())->GetFuture();
-    if (Count() >= m_maxQueueSize) {
-        log_warn("%s queue is full, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
-        runnableReq->SetResponse(RunnableRequestBase::CreateQueueFullResponse());
-    } else  {
-        if (m_state.load()==State::Stop) {
-            log_error("%s concurrent query shuting down, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
-            runnableReq->SetResponse(runnableReq->CreateShutDownResponse());
+    if (m_state.load()==State::Stop) {
+        log_error("%s concurrent query shuting down, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
+        runnableReq->SetResponse(runnableReq->CreateShutDownResponse());
+    } else if (runnableReq->GetRequest().UsePrimaryConnection()) {
+        ExecuteSynchronously(conns, std::move(runnableReq));
+    } else {
+        // Hash bound args on the caller's thread rather than under the queue lock in Dequeue.
+        if (runnableReq->GetRequest().GetKind() == QueryRequest::Kind::ECSql && conns.IsCursorRoutingEnabled())
+            runnableReq->GetArgsKey();
+        if (TryInsertSorted(conns, runnableReq)) {
+            m_cond.notify_one();
         } else {
-            if (runnableReq->GetRequest().UsePrimaryConnection()) {
-                ExecuteSynchronously(conns, std::move(runnableReq));
-            } else {
-                // Hash bound args on the caller's thread rather than under the queue lock in Dequeue.
-                if (runnableReq->GetRequest().GetKind() == QueryRequest::Kind::ECSql && conns.IsCursorRoutingEnabled())
-                    runnableReq->GetArgsKey();
-                InsertSorted(conns, std::move(runnableReq));
-                m_cond.notify_one();
-            }
+            log_warn("%s queue is full, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
+            runnableReq->SetResponse(RunnableRequestBase::CreateQueueFullResponse());
         }
     }
     return future;
@@ -1363,23 +1364,20 @@ void RunnableRequestQueue::Enqueue(ConnectionCache& conns, QueryRequest::Ptr req
 
     auto adjustedQuota = AdjustQuota(request->GetQuota());
     auto runnableReq = std::unique_ptr<RunnableRequestBase>(new RunnableRequestWithCallback(*this, std::move(request), adjustedQuota, GetNextId(), onComplete));
-    if (Count() >= m_maxQueueSize) {
-        log_warn("%s queue is full, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
-        runnableReq->SetResponse(RunnableRequestBase::CreateQueueFullResponse());
-    } else  {
-        if (m_state.load()==State::Stop) {
-            log_error("%s concurrent query shuting down, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
-            runnableReq->SetResponse(runnableReq->CreateShutDownResponse());
+    if (m_state.load()==State::Stop) {
+        log_error("%s concurrent query shuting down, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
+        runnableReq->SetResponse(runnableReq->CreateShutDownResponse());
+    } else if (runnableReq->GetRequest().UsePrimaryConnection()) {
+        ExecuteSynchronously(conns, std::move(runnableReq));
+    } else {
+        // Hash bound args on the caller's thread rather than under the queue lock in Dequeue.
+        if (runnableReq->GetRequest().GetKind() == QueryRequest::Kind::ECSql && conns.IsCursorRoutingEnabled())
+            runnableReq->GetArgsKey();
+        if (TryInsertSorted(conns, runnableReq)) {
+            m_cond.notify_one();
         } else {
-            if (runnableReq->GetRequest().UsePrimaryConnection()) {
-                ExecuteSynchronously(conns, std::move(runnableReq));
-            } else {
-                // Hash bound args on the caller's thread rather than under the queue lock in Dequeue.
-                if (runnableReq->GetRequest().GetKind() == QueryRequest::Kind::ECSql && conns.IsCursorRoutingEnabled())
-                    runnableReq->GetArgsKey();
-                InsertSorted(conns, std::move(runnableReq));
-                m_cond.notify_one();
-            }
+            log_warn("%s queue is full, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
+            runnableReq->SetResponse(RunnableRequestBase::CreateQueueFullResponse());
         }
     }
 }
