@@ -7,6 +7,12 @@ This document including important changes to syntax or file format.
 | Profile | `4.0.0.5` |
 | ECSQL   | `2.0.4.2` |
 
+## `11/24/2026`: `InstanceWriter` can skip class lookups and polymorphic filters, and incremental updates set only supplied properties
+* `InstanceWriter::Options::UseClassId` and `InstanceWriter::UpdateOptions::UseInstanceId` set the class and id to write. The instance then need not supply `ECClassId`/`className`/`classFullName` or `ECInstanceId`/`id`, and the class is not looked up by name for each instance.
+* `UpdateOptions::UseExactClass` and `DeleteOptions::UseExactClass` write with `UPDATE ONLY`/`DELETE FROM ONLY`, which avoids filtering by the class hierarchy. Only an instance of exactly the given class is written; an instance of a subclass is left unchanged and no error is returned. The option is off by default, so updates and deletes stay polymorphic, including `InstanceRepository::Update` and `Delete`.
+* An incremental update now sets only the supplied properties and no longer reads the stored instance, unless a `UserPropertyHandler` or `CanBindHandler` is set or a struct object is supplied, which needs merging. A `CustomBindHandler` is then called only for the supplied properties. The stored values and the recorded changeset are unchanged.
+* Profile and ECSql versions are unchanged.
+
 ## `11/23/2026`: Schema upgrades safely map lazily loaded subclasses
 * Mapping a derived class during schema import can lazily load additional subclasses and grow the base class's derived-class list. The mapper now iterates a stable copy of that list, preventing an access violation during schema upgrades.
 * Profile and ECSql versions are unchanged.
