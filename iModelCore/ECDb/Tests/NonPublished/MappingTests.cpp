@@ -715,7 +715,7 @@ struct MappingTests : SchemaUpdateTestFixture
 
 //---------------------------------------------------------------------------------------
 // The update adds Sub.P1. Base already holds the two shared columns, so P1 can only go to
-// the overflow table. The baseline Sub rows had no overflow row. RESULT: the import inserts the
+// the overflow table. The baseline Sub rows had no overflow row. Current behaviour: the import inserts the
 // missing overflow rows (3 rows right after UpdateSchema), so the UPDATE reaches all instances.
 // The harness write probe in VerifyData is the control for new instances.
 // @bsimethod
@@ -741,7 +741,7 @@ TEST_F(MappingTests, UpdateNewOverflowPropertyOnPreExistingRows)
 //---------------------------------------------------------------------------------------
 // The same mechanism through the RemapManager. A1 moves up to Base. Its shared column is
 // taken by B.Bx in a sibling, so Base.A1 is placed in overflow and the values of A have to
-// move ps4 -> overflow. RESULT: overflow rows are inserted for all 9 instances before the data
+// move ps4 -> overflow. Current behaviour: overflow rows are inserted for all 9 instances before the data
 // move, A1 survives. MovePropertyToOverflow in SchemaRemapTests covers the already-in-overflow case.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -809,7 +809,7 @@ TEST_F(MappingTests, MovePropertyUpWithoutSharedColumns)
 //---------------------------------------------------------------------------------------
 // Same, but the siblings' Code differs in type, so they sit in two physical columns
 // (ts_Base.Code and ts_Base.Code1). Base.Code string has to reconcile with B whose Code was int.
-// RESULT: accepted. Base.Code is mapped to ts_Base.Code, so A keeps its strings, but B's ints in
+// Current behaviour: accepted. Base.Code is mapped to ts_Base.Code, so A keeps its strings, but B's ints in
 // Code1 are never moved and B.Code reads NULL for every existing instance. Data loss on an accepted
 // import; a rejection would be correct.
 // @bsimethod
@@ -860,7 +860,7 @@ TEST_F(MappingTests, MovePropertyFromSharedSubclassToPhysicalRoot)
 
 //---------------------------------------------------------------------------------------
 // PurgeUnusedColumns is on. Deleting Leaf leaves its physical column LeafOnly unused.
-// RESULT: the column is never dropped, neither by the deleting import nor by a later import that
+// Current behaviour: the column is never dropped, neither by the deleting import nor by a later import that
 // adds a column. Two reasons in DbSchemaPersistenceManager: AlterTable returns before the DROP
 // loop when columnsToAdd is empty, and UpdateTable only lists columns that are missing from the
 // in-memory DbTable, while DeleteProperty leaves the DbColumn in ec_Column. So the option only
@@ -1077,7 +1077,7 @@ TEST_F(MappingTests, PropertyMapCollationOnSharedColumnIsRejected)
 
 //---------------------------------------------------------------------------------------
 // Deleting a read-only property stored in a shared column.
-// Already reported by Affan a month back.
+// DISABLED: the update is rejected because the value-clearing ECSQL UPDATE refuses read-only properties.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(MappingTests, DISABLED_DeleteReadOnlyPropertyInSharedColumn)
@@ -1094,7 +1094,9 @@ TEST_F(MappingTests, DISABLED_DeleteReadOnlyPropertyInSharedColumn)
 
 //---------------------------------------------------------------------------------------
 // An abstract class is inserted between the JoinedTablePerDirectSubclass root and its direct
-// subclass. The joined table would now belong to the inserted class. RESULT: assertion failure
+// subclass, so the joined table would now belong to the inserted class.
+// DISABLED: in debug builds this trips an assertion in PropertyMapContainer::Insert instead of
+// being rejected with an issue; the release-build outcome is checked by the second half of the test.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(MappingTests, DISABLED_InsertBaseClassDirectlyUnderJoinedTableRoot)
@@ -1117,7 +1119,7 @@ TEST_F(MappingTests, DISABLED_InsertBaseClassDirectlyUnderJoinedTableRoot)
         return;
         }
 
-    // Release path (check in PropertyMapContainer::Insert is debug-only): where did Geometric end up?
+    // Release build (the check in PropertyMapContainer::Insert is debug-only): verify where Geometric ended up.
     EXPECT_STRNE("ts_Geometric.js1", Mapping("Geometric", "G1").c_str()) << "G1 still mapped to the old joined table although Geometric no longer owns one.";
     EXPECT_EQ((int) BE_SQLITE_DONE, Exec("UPDATE ts.Pipe SET Origin='o'")) << "New property of the inserted class not writable for existing Pipe rows.";
     m_ecdb.AbandonChanges();
@@ -1126,7 +1128,7 @@ TEST_F(MappingTests, DISABLED_InsertBaseClassDirectlyUnderJoinedTableRoot)
 
 //---------------------------------------------------------------------------------------
 // Physical-column data loss through base-class insertion: Coded(Code string) is inserted above B whose own Code is
-// int in a physical column (ts_Base.Code1). RESULT: accepted, B.Code reads NULL for all existing
+// int in a physical column (ts_Base.Code1). Current behaviour: accepted, B.Code reads NULL for all existing
 // instances. Complements the test DISABLED_MovePropertyUpWithoutSharedColumns_SiblingsDifferInType.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1155,7 +1157,7 @@ TEST_F(MappingTests, DISABLED_InsertBaseClassWithSameNamedPropertyOverPhysicalCo
 
 //---------------------------------------------------------------------------------------
 // ITagged is added to A. A1 and A2 already declare Tag in different shared columns and keep
-// their declarations as overrides. RESULT: accepted. A.Tag -> ps2 (A1's column), A2.Tag stays in
+// their declarations as overrides. Current behaviour: accepted. A.Tag -> ps2 (A1's column), A2.Tag stays in
 // ps3. No data is lost, but the maps diverge; check_diverged_prop_maps reports A2/A.Tag.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1188,7 +1190,7 @@ TEST_F(MappingTests, DISABLED_AddMixinToClassWhoseSubclassesDeclareItsPropertyIn
 
 //---------------------------------------------------------------------------------------
 // Same, but A1 and A2 drop their own Tag in the same import, so Tag comes only from the mixin.
-// RESULT: accepted, Tag lands in a new column ps4 for A, A1 and A2, values moved. OK.
+// Current behaviour: accepted, Tag lands in a new column ps4 for A, A1 and A2, values moved.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(MappingTests, AddMixinToClassAndRemoveSubclassPropertiesItReplaces)
@@ -1239,7 +1241,7 @@ TEST_F(MappingTests, AddMixinToClassThatDeclaresItsProperty)
 
 //---------------------------------------------------------------------------------------
 // ITagged gains Tag. The only implementer, ds:Sub, is not in the import.
-// RESULT: accepted, Tag is mapped and writable on ds:Sub. OK (unlike the struct-member case below).
+// Current behaviour: accepted, Tag is mapped and writable on ds:Sub (unlike the struct-member case below).
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(MappingTests, AddPropertyToMixinImplementedOnlyInOtherSchema)
@@ -1268,7 +1270,7 @@ TEST_F(MappingTests, AddPropertyToMixinImplementedOnlyInOtherSchema)
 
 //---------------------------------------------------------------------------------------
 // Struct Segment gains a member. The only user, ds:Sub.Cover, is not in the import.
-// RESULT: rejected with ECDb_0201 "struct property map has 1 member property maps, although the
+// Current behaviour: rejected with ECDb_0201 "struct property map has 1 member property maps, although the
 // struct has 2 properties". Mapping only re-verifies struct properties of classes in the imported
 // schemas, the validator then finds the stale map in DomainSchema. The issue is the validator's
 // internal message, not a designed rejection.
@@ -1343,7 +1345,7 @@ TEST_F(MappingTests, DISABLED_DeletingSharedColumnPropertyBumpsCurrentTimeStamp)
 //---------------------------------------------------------------------------------------
 // Code moves from Sub and Sibling (shared columns) up to Base (new physical column). All three
 // classes now have Base.Code, but only the rows whose storage is touched by the data-moving
-// UPDATE on ts_Base are stamped by the LastMod trigger. RESULT: every Sub and Sibling row is
+// UPDATE on ts_Base are stamped by the LastMod trigger. Current behaviour: every Sub and Sibling row is
 // stamped, no Base row is. Whether a schema import should bump LastMod at all is open; what the
 // test pins is that it has to be the same answer for every instance the change applies to.
 // @bsimethod
@@ -1383,8 +1385,8 @@ TEST_F(MappingTests, DISABLED_MovingPropertyUpBumpsCurrentTimeStamp)
 //---------------------------------------------------------------------------------------
 // Coded (SourceId) is inserted between Base and Sub. Sub keeps its DbIndexList on SourceId,
 // now inherited. The remap moves SourceId to another shared column; CreateOrUpdateIndexesInDb
-// runs before the data transform. RESULT: SourceId stays in ps1 (Coded takes the column Sub already
-// used), the unique index survives and still rejects duplicates. OK. A remap to another column is
+// runs before the data transform. Current behaviour: SourceId stays in ps1 (Coded takes the column Sub already
+// used), the unique index survives and still rejects duplicates. A remap to another column is
 // not reached in this shape.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1423,7 +1425,7 @@ TEST_F(MappingTests, InsertBaseClassRemapsIndexedProperty)
 //---------------------------------------------------------------------------------------
 // Gone (P in ps1) is deleted, a later import adds New (Q, expected to take ps1), a third one
 // re-adds Gone. Keep must hold its values throughout and nothing stale may show through New or Gone.
-// RESULT: New.Q and the re-added Gone.P both take ps1; no stale rows, TPH deletion removed them. OK.
+// Current behaviour: New.Q and the re-added Gone.P both take ps1; no stale rows, TPH deletion removed them.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(MappingTests, SharedColumnReuseAcrossImportsAfterClassDeletion)

@@ -206,7 +206,7 @@ TEST_F(CustomAttributeClassUpdateTests, ChangePropertyTypeIntToString)
     }
 
 //---------------------------------------------------------------------------------------
-// Records current behavior: the stored Remark on Pipe is text that is no number, and reads as NULL
+// Pins current behaviour: the stored Remark on Pipe is text that is no number, and reads as NULL
 // without notice. Like type changes of entity properties, nothing converts or checks the stored values.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------

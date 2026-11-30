@@ -225,14 +225,14 @@ struct PropertyTypeUpdateTests : SchemaUpdateTestFixture
     //! Removes the Status enumeration from the schema XML.
     static void RemoveStatusEnumeration(Utf8StringR schemaXml) { ReplaceElement(schemaXml, R"xml(<ECEnumeration typeName="Status")xml", "</ECEnumeration>", ""); }
 
-    //! Schema items for the unit algebra tests (U13, U14, U28-U30). Added by an update of their own, so the baseline stays small.
+    //! Schema items for the unit algebra tests. Added by an update of their own, so the baseline stays small.
     static Utf8CP ConstantAndInvertedUnitXml()
         {
         return R"xml(<Constant typeName="SiteConstant" phenomenon="SitePhenomenon" definition="u:M" numerator="3.0" />
             <InvertedUnit typeName="SiteInverse" invertsUnit="SiteMeter" unitSystem="SiteSystem" />)xml";
         }
 
-    //! A composite format with three unit slots (major, middle, minor) for the composite slot tests (F24, F25, F31).
+    //! A composite format with three unit slots (major, middle, minor) for the composite slot tests.
     static Utf8CP ThreeUnitCompositeFormatXml()
         {
         return R"xml(<Format typeName="SiteComposite3" type="decimal" precision="2"><Composite spacer=" "><Unit label="m">u:M</Unit><Unit label="cm">u:CM</Unit><Unit label="mm">u:MM</Unit></Composite></Format>)xml";
@@ -431,12 +431,12 @@ struct PropertyTypeUpdateTests : SchemaUpdateTestFixture
     };
 
 //***************************************************************************************
-// Primitive type changes (T01-T08). Every change needs AllowDataTransformDuringSchemaUpgrade
+// Primitive type changes. Every change needs AllowDataTransformDuringSchemaUpgrade
 // and a major version bump; ECDb does not look at the stored values.
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// T01. int to long is lossless. Values read the same.
+// int to long is lossless. Values read the same.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, WidenIntToLong)
@@ -524,7 +524,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertNumericStringsToInt)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. The stored names are not numbers. Records current behaviour (D2): ECDb accepts the
+// The stored names are not numbers. Pins current behaviour: ECDb accepts the
 // change without looking at the data, SQLite reads the old text as 0.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -538,7 +538,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertNonNumericStringsToInt_ReadAsZero)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Same in a table of its own. Records current behaviour (D2): the column keeps its TEXT
+// Same in a table of its own. Pins current behaviour: the column keeps its TEXT
 // affinity and the values read as 0.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -552,7 +552,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertNonNumericStringsToIntInOwnTable_ReadAsZe
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Records current behaviour (D2): double to int is accepted, the fraction is dropped on read.
+// Pins current behaviour: double to int is accepted, the fraction is dropped on read.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, NarrowDoubleToInt_FractionDropped)
@@ -565,7 +565,7 @@ TEST_F(PropertyTypeUpdateTests, NarrowDoubleToInt_FractionDropped)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Records current behaviour (D2): long to int is accepted. The baseline values fit in 32
+// Pins current behaviour: long to int is accepted. The baseline values fit in 32
 // bits, so they read the same; a larger value would be read by its low 32 bits.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -579,7 +579,7 @@ TEST_F(PropertyTypeUpdateTests, NarrowLongToInt)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Records current behaviour (D2): double to long is accepted, the fraction is dropped on read.
+// Pins current behaviour: double to long is accepted, the fraction is dropped on read.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, NarrowDoubleToLong_FractionDropped)
@@ -592,7 +592,7 @@ TEST_F(PropertyTypeUpdateTests, NarrowDoubleToLong_FractionDropped)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Records current behaviour (D2): int to dateTime is accepted, the ints are read as
+// Pins current behaviour: int to dateTime is accepted, the ints are read as
 // julian days, i.e. dates around 4713 BC. The existing test
 // MajorSchemaUpgradeVerifyDataAfterTypeChange asserts the same result.
 // @bsimethod
@@ -607,7 +607,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertIntToDateTime_ReadAsJulianDay)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Records current behaviour (D2): string to binary is accepted, the UTF-8 bytes of the
+// Pins current behaviour: string to binary is accepted, the UTF-8 bytes of the
 // old text are read as the blob.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -621,7 +621,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertStringToBinary_ReadAsUtf8Bytes)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Records current behaviour (D2): binary to string is accepted, the blob bytes are handed
+// Pins current behaviour: binary to string is accepted, the blob bytes are handed
 // out as text. Payloads are seeded with UTF-8 text so the result is readable; the generated
 // 8-byte integer payloads would contain NUL bytes and read as truncated garbage.
 // @bsimethod
@@ -637,7 +637,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertBinaryToString_ReadAsText)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Records current behaviour (D2): string to boolean is accepted. SQLite converts the text
+// Pins current behaviour: string to boolean is accepted. SQLite converts the text
 // by its numeric prefix: "1" reads as true, "0" as false and "true" as false too.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -652,7 +652,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertStringToBoolean_TextTrueReadsAsFalse)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. IGeometry to binary is lossless: the stored flatbuffer is read as the blob it is.
+// IGeometry to binary is lossless: the stored flatbuffer is read as the blob it is.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertIGeometryToBinary_ReadAsFlatBuffer)
@@ -665,7 +665,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertIGeometryToBinary_ReadAsFlatBuffer)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Binary to IGeometry is fine ONLY when every stored blob is a geometry flatbuffer, so
+// Binary to IGeometry is fine ONLY when every stored blob is a geometry flatbuffer, so
 // the payloads are seeded with one. The generated 8-byte payloads would make the read fail.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -680,9 +680,9 @@ TEST_F(PropertyTypeUpdateTests, ConvertBinaryHoldingFlatBuffersToIGeometry)
     }
 
 //---------------------------------------------------------------------------------------
-// T01 (customer case). A string property that holds ISO 8601 date times becomes dateTime.
+// A string property that holds ISO 8601 date times becomes dateTime.
 // Valid for ECDb, but the column is not rewritten: the text is read as a julian day, so the
-// customer sees dates around 4707 BC instead of their data. Records current behaviour (D2).
+// reader sees dates around 4707 BC instead of the original values. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertIsoDateTimeStringsToDateTime_ReadAsWrongDate)
@@ -696,8 +696,8 @@ TEST_F(PropertyTypeUpdateTests, ConvertIsoDateTimeStringsToDateTime_ReadAsWrongD
     }
 
 //---------------------------------------------------------------------------------------
-// T01. The other direction: dateTime to string. The reals are read as their text, "2451545.25"
-// instead of an ISO date. Records current behaviour (D2).
+// The other direction: dateTime to string. The reals are read as their text, "2451545.25"
+// instead of an ISO date. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertDateTimeToString_ReadAsJulianDayText)
@@ -710,9 +710,9 @@ TEST_F(PropertyTypeUpdateTests, ConvertDateTimeToString_ReadAsJulianDayText)
     }
 
 //---------------------------------------------------------------------------------------
-// T01, two changes in a row (Affan's case). string -> dateTime -> string where the text already
-// is a date time. In between the text is read as a julian day (SQLite takes the numeric prefix
-// "2013"), after the way back the original text is there again: nothing was rewritten.
+// Two changes in a row: string -> dateTime -> string where the text already is a date time.
+// In between the text is read as a julian day (SQLite takes the numeric prefix "2013"), after
+// the way back the original text is there again: nothing was rewritten.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RoundTripDateTimeTextToDateTimeAndBack_TextRestored)
@@ -731,7 +731,7 @@ TEST_F(PropertyTypeUpdateTests, RoundTripDateTimeTextToDateTimeAndBack_TextResto
     }
 
 //---------------------------------------------------------------------------------------
-// T01, two changes in a row. int -> string -> int: nothing is rewritten, so the original
+// two changes in a row. int -> string -> int: nothing is rewritten, so the original
 // values come back.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -749,8 +749,8 @@ TEST_F(PropertyTypeUpdateTests, RoundTripIntToStringAndBack_ValuesRestored)
     }
 
 //---------------------------------------------------------------------------------------
-// T01, two changes in a row. double -> int -> double: the fraction is only hidden while the
-// property is an int. Records current behaviour (D2).
+// two changes in a row. double -> int -> double: the fraction is only hidden while the
+// property is an int. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RoundTripDoubleToIntAndBack_FractionRestored)
@@ -767,7 +767,7 @@ TEST_F(PropertyTypeUpdateTests, RoundTripDoubleToIntAndBack_FractionRestored)
     }
 
 //---------------------------------------------------------------------------------------
-// T01, two changes in a row. string -> int -> string: non-numeric text is read as 0 in
+// two changes in a row. string -> int -> string: non-numeric text is read as 0 in
 // between, but it is still stored and comes back.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -785,7 +785,7 @@ TEST_F(PropertyTypeUpdateTests, RoundTripStringToIntAndBack_TextRestored)
     }
 
 //---------------------------------------------------------------------------------------
-// T01, two changes in a row. int -> string -> dateTime: the stored ints end up read as
+// two changes in a row. int -> string -> dateTime: the stored ints end up read as
 // julian days, the same as a direct int -> dateTime change.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -804,7 +804,7 @@ TEST_F(PropertyTypeUpdateTests, ChainIntToStringToDateTime_ReadAsJulianDay)
     }
 
 //---------------------------------------------------------------------------------------
-// T01, rows written between two changes. int -> string, a row with text is added, string -> int:
+// rows written between two changes. int -> string, a row with text is added, string -> int:
 // the old rows come back as ints, the new row reads 0.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -823,7 +823,7 @@ TEST_F(PropertyTypeUpdateTests, TextWrittenBetweenTypeChangesReadsAsZero)
     }
 
 //---------------------------------------------------------------------------------------
-// T02. Points take several columns, nothing can become one.
+// Points take several columns, nothing can become one.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingIntToPoint3dIsRejected)
@@ -836,7 +836,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingIntToPoint3dIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T02. point2d to string.
+// point2d to string.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingPoint2dToStringIsRejected)
@@ -849,7 +849,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingPoint2dToStringIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Even a lossless type change is a major change for the schema's consumers.
+// Even a lossless type change is a major change for the schema's consumers.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, TypeChangeWithoutMajorVersionIsRejected)
@@ -862,7 +862,7 @@ TEST_F(PropertyTypeUpdateTests, TypeChangeWithoutMajorVersionIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T01. Without rows, no value can become unreadable, so any type change is a metadata change.
+// Without rows, no value can become unreadable, so any type change is a metadata change.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertStringToIntWithoutRows)
@@ -878,8 +878,8 @@ TEST_F(PropertyTypeUpdateTests, ConvertStringToIntWithoutRows)
     }
 
 //---------------------------------------------------------------------------------------
-// T13. Array element type changes are rejected even when the scalar equivalent is accepted.
-// Records current behaviour (D2).
+// Array element type changes are rejected even when the scalar equivalent is accepted.
+// Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, WideningArrayElementIntToLongIsRejected)
@@ -892,7 +892,7 @@ TEST_F(PropertyTypeUpdateTests, WideningArrayElementIntToLongIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T14. Array element int to enumeration.
+// Array element int to enumeration.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingArrayElementIntToEnumerationIsRejected)
@@ -905,7 +905,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingArrayElementIntToEnumerationIsRejected
     }
 
 //---------------------------------------------------------------------------------------
-// T15. Struct property pointing to a different struct class.
+// Struct property pointing to a different struct class.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructPropertyTypeIsRejected)
@@ -918,7 +918,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructPropertyTypeIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T16. Struct array property pointing to a different struct class.
+// Struct array property pointing to a different struct class.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructArrayPropertyTypeIsRejected)
@@ -931,11 +931,11 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructArrayPropertyTypeIsRejected)
     }
 
 //***************************************************************************************
-// Property kind changes (T17-T23). SchemaWriter rejects every kind change with ECDb_0337.
+// Property kind changes. SchemaWriter rejects every kind change with ECDb_0337.
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// T17. primitive -> primitive array
+// primitive -> primitive array
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveToPrimitiveArrayIsRejected)
@@ -948,7 +948,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveToPrimitiveArrayIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T17. primitive array -> primitive
+// primitive array -> primitive
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveArrayToPrimitiveIsRejected)
@@ -961,7 +961,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveArrayToPrimitiveIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T19. primitive -> struct
+// primitive -> struct
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveToStructIsRejected)
@@ -974,7 +974,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveToStructIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T19. struct -> primitive
+// struct -> primitive
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructToPrimitiveIsRejected)
@@ -987,7 +987,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructToPrimitiveIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T18. struct -> struct array
+// struct -> struct array
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructToStructArrayIsRejected)
@@ -1000,7 +1000,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructToStructArrayIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T18. struct array -> struct
+// struct array -> struct
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructArrayToStructIsRejected)
@@ -1013,7 +1013,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructArrayToStructIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T20. primitive array -> struct array
+// primitive array -> struct array
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveArrayToStructArrayIsRejected)
@@ -1026,7 +1026,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveArrayToStructArrayIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T23. primitive -> struct array
+// primitive -> struct array
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveToStructArrayIsRejected)
@@ -1039,7 +1039,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveToStructArrayIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T22. primitive array -> struct
+// primitive array -> struct
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveArrayToStructIsRejected)
@@ -1052,7 +1052,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveArrayToStructIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T17. Kind change is rejected before the version check, so even a major bump plus
+// Kind change is rejected before the version check, so even a major bump plus
 // DoNotFail does not get it through silently: the property is skipped and reported.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1066,7 +1066,7 @@ TEST_F(PropertyTypeUpdateTests, KindChangeWithDoNotFailKeepsOldProperty)
     }
 
 //---------------------------------------------------------------------------------------
-// T01 / B7. With DoNotFailForDeletionsOrModifications, the illegal type change is skipped and the
+// With DoNotFailForDeletionsOrModifications, the illegal type change is skipped and the
 // legal label change on the same property should still be applied.
 // DISABLED: UpdateProperty returns before writing anything else, so the label stays "Count".
 // @bsimethod
@@ -1090,7 +1090,7 @@ TEST_F(PropertyTypeUpdateTests, DISABLED_SkippedTypeChangeKeepsOtherChangesOfThe
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// T03. A non-strict enumeration accepts any value, so an int property can become one.
+// A non-strict enumeration accepts any value, so an int property can become one.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertIntToNonStrictEnumeration)
@@ -1103,7 +1103,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertIntToNonStrictEnumeration)
     }
 
 //---------------------------------------------------------------------------------------
-// T04. The stored counts are not enumerators of the strict enumeration.
+// The stored counts are not enumerators of the strict enumeration.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingIntToStrictEnumerationWithOtherValuesIsRejected)
@@ -1116,8 +1116,8 @@ TEST_F(PropertyTypeUpdateTests, ConvertingIntToStrictEnumerationWithOtherValuesI
     }
 
 //---------------------------------------------------------------------------------------
-// T04. All stored values are enumerators of the strict enumeration, yet ECDb rejects the
-// change without looking at the data. Records current behaviour (D2).
+// All stored values are enumerators of the strict enumeration, yet ECDb rejects the
+// change without looking at the data. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingIntToStrictEnumerationIsRejectedEvenWithEnumeratorValues)
@@ -1131,8 +1131,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingIntToStrictEnumerationIsRejectedEvenWi
     }
 
 //---------------------------------------------------------------------------------------
-// T07.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToItsBackingType)
     {
@@ -1144,7 +1143,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToItsBackingType)
     }
 
 //---------------------------------------------------------------------------------------
-// T08. Without a major version.
+// Without a major version.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingEnumerationToAnotherBackingTypeIsRejected)
@@ -1157,7 +1156,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingEnumerationToAnotherBackingTypeIsRejec
     }
 
 //---------------------------------------------------------------------------------------
-// T10. Every stored value is an enumerator of the strict enumeration too.
+// Every stored value is an enumerator of the strict enumeration too.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, SwitchToStrictEnumerationWithEnumeratorValues)
@@ -1170,9 +1169,9 @@ TEST_F(PropertyTypeUpdateTests, SwitchToStrictEnumerationWithEnumeratorValues)
     }
 
 //---------------------------------------------------------------------------------------
-// T10 / B5. 99 is not an enumerator of the strict enumeration Switch. Records current
-// behaviour (D2): IsPropertyTypeChangeSupported builds the error message for this case but
-// returns true, so ECDb accepts the change and 99 is kept.
+// 99 is not an enumerator of the strict enumeration Switch. Pins current behaviour:
+// IsPropertyTypeChangeSupported builds the error message for this case but returns true,
+// so ECDb accepts the change and 99 is kept.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, SwitchToStrictEnumerationWithOtherValues_Accepted)
@@ -1186,7 +1185,7 @@ TEST_F(PropertyTypeUpdateTests, SwitchToStrictEnumerationWithOtherValues_Accepte
     }
 
 //---------------------------------------------------------------------------------------
-// T10 / B5. The expected behaviour of the test above. Enable once the check is fixed.
+// The expected behaviour of the test above. Enable once the check is fixed.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DISABLED_SwitchingToStrictEnumerationWithOtherValuesIsRejected)
@@ -1200,8 +1199,7 @@ TEST_F(PropertyTypeUpdateTests, DISABLED_SwitchingToStrictEnumerationWithOtherVa
     }
 
 //---------------------------------------------------------------------------------------
-// E10.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddEnumerator)
     {
@@ -1213,7 +1211,7 @@ TEST_F(PropertyTypeUpdateTests, AddEnumerator)
     }
 
 //---------------------------------------------------------------------------------------
-// E12. Instances use the enumerator.
+// Instances use the enumerator.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingEnumeratorInUseIsRejected)
@@ -1226,8 +1224,8 @@ TEST_F(PropertyTypeUpdateTests, DeletingEnumeratorInUseIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// E12. No instance uses the enumerator anymore, ECDb still rejects (does not look at data).
-// Records current behaviour (D2).
+// No instance uses the enumerator anymore, ECDb still rejects (does not look at data).
+// Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingUnusedEnumeratorIsRejected)
@@ -1241,7 +1239,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingUnusedEnumeratorIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// E12 / B6. With DoNotFail, ECDb reports that it keeps the enumerator. It has to.
+// With DoNotFail, ECDb reports that it keeps the enumerator. It has to.
 // DISABLED: VerifyEnumeratorChanges logs "enumerator not deleted", then UpdateEnumeration
 // stores the new enumerator list without it.
 // @bsimethod
@@ -1260,7 +1258,7 @@ TEST_F(PropertyTypeUpdateTests, DISABLED_SkippedEnumeratorDeletionKeepsTheEnumer
     }
 
 //---------------------------------------------------------------------------------------
-// E12 / B6. Records what DoNotFail does today: the enumerator is gone from the schema while
+// Pins what DoNotFail does today: the enumerator is gone from the schema while
 // the instances still hold its value.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1278,8 +1276,7 @@ TEST_F(PropertyTypeUpdateTests, SkippedEnumeratorDeletion_EnumeratorIsDeletedAny
     }
 
 //---------------------------------------------------------------------------------------
-// E13.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingEnumeratorValueIsRejected)
     {
@@ -1291,7 +1288,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingEnumeratorValueIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// E17 / E18. Enumerator label and description are free to change.
+// Enumerator label and description are free to change.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeEnumeratorLabelAndDescription)
@@ -1311,8 +1308,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeEnumeratorLabelAndDescription)
     }
 
 //---------------------------------------------------------------------------------------
-// E07.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, MakeEnumerationNonStrict)
     {
@@ -1324,7 +1320,7 @@ TEST_F(PropertyTypeUpdateTests, MakeEnumerationNonStrict)
     }
 
 //---------------------------------------------------------------------------------------
-// E08. 99 is not an enumerator.
+// 99 is not an enumerator.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, MakingEnumerationStrictWithOtherValuesIsRejected)
@@ -1338,8 +1334,8 @@ TEST_F(PropertyTypeUpdateTests, MakingEnumerationStrictWithOtherValuesIsRejected
     }
 
 //---------------------------------------------------------------------------------------
-// E08. All stored values are enumerators, ECDb still rejects (does not look at data).
-// Records current behaviour (D2).
+// All stored values are enumerators, ECDb still rejects (does not look at data).
+// Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, MakingEnumerationStrictIsRejectedEvenWithEnumeratorValues)
@@ -1352,8 +1348,7 @@ TEST_F(PropertyTypeUpdateTests, MakingEnumerationStrictIsRejectedEvenWithEnumera
     }
 
 //---------------------------------------------------------------------------------------
-// E06.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingEnumerationBackingTypeIsRejected)
     {
@@ -1367,7 +1362,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingEnumerationBackingTypeIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// E02 / T07. The enumeration goes, the property keeps its values as plain ints.
+// The enumeration goes, the property keeps its values as plain ints.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeleteEnumerationAndKeepValuesAsInt)
@@ -1386,7 +1381,7 @@ TEST_F(PropertyTypeUpdateTests, DeleteEnumerationAndKeepValuesAsInt)
     }
 
 //---------------------------------------------------------------------------------------
-// E02. Deleting an enumeration needs a major version.
+// Deleting an enumeration needs a major version.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingEnumerationWithoutMajorVersionIsRejected)
@@ -1404,7 +1399,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingEnumerationWithoutMajorVersionIsRejected
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// P27. Same persistence unit, so the values keep their meaning.
+// Same persistence unit, so the values keep their meaning.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ReplaceKindOfQuantityWithSamePersistenceUnit)
@@ -1418,7 +1413,7 @@ TEST_F(PropertyTypeUpdateTests, ReplaceKindOfQuantityWithSamePersistenceUnit)
     }
 
 //---------------------------------------------------------------------------------------
-// P28. Meters are not feet.
+// Meters are not feet.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ReplacingKindOfQuantityWithOtherPersistenceUnitIsRejected)
@@ -1431,7 +1426,7 @@ TEST_F(PropertyTypeUpdateTests, ReplacingKindOfQuantityWithOtherPersistenceUnitI
     }
 
 //---------------------------------------------------------------------------------------
-// P28. AllowUnitChange is the explicit opt-in. Values are not converted, by design.
+// AllowUnitChange is the explicit opt-in. Values are not converted, by design.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ReplaceKindOfQuantityInPropertyPersistenceUnitWithAllowUnitChange)
@@ -1456,7 +1451,7 @@ TEST_F(PropertyTypeUpdateTests, ReplaceKindOfQuantityInPropertyPersistenceUnitWi
     }
 
 //---------------------------------------------------------------------------------------
-// P28. The opt-in names the wrong unit, so it does not apply.
+// The opt-in names the wrong unit, so it does not apply.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AllowUnitChangeWithWrongFromUnitIsRejected)
@@ -1477,7 +1472,7 @@ TEST_F(PropertyTypeUpdateTests, AllowUnitChangeWithWrongFromUnitIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// P29. Removing the KoQ needs AllowUnitChange.
+// Removing the KoQ needs AllowUnitChange.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RemovingKindOfQuantityWithoutAllowUnitChangeIsRejected)
@@ -1490,7 +1485,7 @@ TEST_F(PropertyTypeUpdateTests, RemovingKindOfQuantityWithoutAllowUnitChangeIsRe
     }
 
 //---------------------------------------------------------------------------------------
-// P29. AllowUnitChange with an empty To unit.
+// AllowUnitChange with an empty To unit.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RemoveKindOfQuantityWithAllowUnitChange)
@@ -1515,7 +1510,7 @@ TEST_F(PropertyTypeUpdateTests, RemoveKindOfQuantityWithAllowUnitChange)
     }
 
 //---------------------------------------------------------------------------------------
-// P26. Assigns a unit meaning to existing numbers, no rescaling.
+// Assigns a unit meaning to existing numbers, no rescaling.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddKindOfQuantityToProperty)
@@ -1528,7 +1523,7 @@ TEST_F(PropertyTypeUpdateTests, AddKindOfQuantityToProperty)
     }
 
 //---------------------------------------------------------------------------------------
-// K13. Changing the persistence unit of the KoQ itself changes the meaning of every property using it.
+// Changing the persistence unit of the KoQ itself changes the meaning of every property using it.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingKindOfQuantityPersistenceUnitIsRejected)
@@ -1541,7 +1536,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingKindOfQuantityPersistenceUnitIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// K12 / K17. Relative error and presentation formats are display metadata.
+// Relative error and presentation formats are display metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeKindOfQuantityRelativeErrorAndPresentationFormats)
@@ -1555,7 +1550,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeKindOfQuantityRelativeErrorAndPresentation
     }
 
 //---------------------------------------------------------------------------------------
-// K08. No property uses LengthInFeet.
+// No property uses LengthInFeet.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeleteUnusedKindOfQuantity)
@@ -1568,8 +1563,8 @@ TEST_F(PropertyTypeUpdateTests, DeleteUnusedKindOfQuantity)
     }
 
 //---------------------------------------------------------------------------------------
-// K08. Deleting an unused KoQ touches no data, yet ECDb requires a major version for every
-// KoQ deletion. Records current behaviour (D2).
+// Deleting an unused KoQ touches no data, yet ECDb requires a major version for every
+// KoQ deletion. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingUnusedKindOfQuantityWithoutMajorVersionIsRejected)
@@ -1582,7 +1577,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingUnusedKindOfQuantityWithoutMajorVersionI
     }
 
 //---------------------------------------------------------------------------------------
-// K16. Replace the presentation format list entirely.
+// Replace the presentation format list entirely.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ReplaceKindOfQuantityPresentationFormats)
@@ -1599,7 +1594,7 @@ TEST_F(PropertyTypeUpdateTests, ReplaceKindOfQuantityPresentationFormats)
     }
 
 //---------------------------------------------------------------------------------------
-// K15. Remove all presentation formats.
+// Remove all presentation formats.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RemoveKindOfQuantityPresentationFormats)
@@ -1615,32 +1610,31 @@ TEST_F(PropertyTypeUpdateTests, RemoveKindOfQuantityPresentationFormats)
     EXPECT_TRUE(length->GetPresentationFormats().empty());
     }
 
-// //---------------------------------------------------------------------------------------
-// // P29 / B9. Removing the KoQ while AllowUnitChange names a non-empty To unit. SchemaWriter
-// // dereferences the (missing) new KoQ to compare it against To.
-// // DISABLED: may crash (null deref) instead of reporting ECDb_0344.
-// // Already confirmed and reported by Rob!
-// // @bsimethod
-// //+---------------+---------------+---------------+---------------+---------------+------
-// TEST_F(PropertyTypeUpdateTests, DISABLED_RemovingKindOfQuantityWithNonEmptyToUnitIsRejected)
-//     {
-//     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
+//---------------------------------------------------------------------------------------
+// Removing the KoQ while AllowUnitChange names a non-empty To unit. SchemaWriter
+// dereferences the (missing) new KoQ to compare it against To.
+// DISABLED: crashes (null dereference) instead of reporting ECDb_0344.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(PropertyTypeUpdateTests, DISABLED_RemovingKindOfQuantityWithNonEmptyToUnitIsRejected)
+    {
+    ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
 
-//     Utf8String schemaXml = GetBaselineSchemaXml();
-//     ReplaceInClass(schemaXml, "Sensor", R"xml(<ECProperty propertyName="Span" typeName="double" kindOfQuantity="Length" />)xml",
-//         R"xml(<ECProperty propertyName="Span" typeName="double">
-//             <ECCustomAttributes>
-//                 <AllowUnitChange xmlns="SchemaUpgradeCustomAttributes.01.00.00">
-//                     <From>u:M</From>
-//                     <To>u:FT</To>
-//                 </AllowUnitChange>
-//             </ECCustomAttributes>
-//         </ECProperty>)xml");
-//     ExpectRejected(schemaXml, "ECDb_0344");
-//     }
+    Utf8String schemaXml = GetBaselineSchemaXml();
+    ReplaceInClass(schemaXml, "Sensor", R"xml(<ECProperty propertyName="Span" typeName="double" kindOfQuantity="Length" />)xml",
+        R"xml(<ECProperty propertyName="Span" typeName="double">
+            <ECCustomAttributes>
+                <AllowUnitChange xmlns="SchemaUpgradeCustomAttributes.01.00.00">
+                    <From>u:M</From>
+                    <To>u:FT</To>
+                </AllowUnitChange>
+            </ECCustomAttributes>
+        </ECProperty>)xml");
+    ExpectRejected(schemaXml, "ECDb_0344");
+    }
 
 //---------------------------------------------------------------------------------------
-// K13 / K11 / B7. With DoNotFail, the illegal persistence unit change is skipped and the legal
+// With DoNotFail, the illegal persistence unit change is skipped and the legal
 // description change on the same KoQ should be applied.
 // DISABLED: UpdateKindOfQuantities skips the whole KoQ, the description stays empty.
 // @bsimethod
@@ -1660,13 +1654,13 @@ TEST_F(PropertyTypeUpdateTests, DISABLED_SkippedPersistenceUnitChangeKeepsOtherC
     }
 
 //***************************************************************************************
-// DateTimeInfo (X08). SchemaWriter treats DateTimeInfo as a plain custom attribute: every
+// DateTimeInfo. SchemaWriter treats DateTimeInfo as a plain custom attribute: every
 // change is accepted, no data is touched, the values are just read differently afterwards.
-// All tests in this section record current behaviour (D2) unless marked DISABLED_.
+// All tests in this section record current behaviour unless marked DISABLED_.
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// X08. Utc -> Unspecified: the values lose their Z marker on read.
+// Utc -> Unspecified: the values lose their Z marker on read.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeDateTimeKindUtcToUnspecified_ValuesLoseUtcMarker)
@@ -1679,7 +1673,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeDateTimeKindUtcToUnspecified_ValuesLoseUtc
     }
 
 //---------------------------------------------------------------------------------------
-// X08. Removing the custom attribute has the same effect.
+// Removing the custom attribute has the same effect.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RemoveDateTimeInfo_ValuesLoseUtcMarker)
@@ -1692,7 +1686,7 @@ TEST_F(PropertyTypeUpdateTests, RemoveDateTimeInfo_ValuesLoseUtcMarker)
     }
 
 //---------------------------------------------------------------------------------------
-// X08. Declaring plain values as UTC after the fact: they gain a Z marker on read.
+// Declaring plain values as UTC after the fact: they gain a Z marker on read.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddDateTimeInfoUtc_ValuesGainUtcMarker)
@@ -1712,7 +1706,7 @@ TEST_F(PropertyTypeUpdateTests, AddDateTimeInfoUtc_ValuesGainUtcMarker)
     }
 
 //---------------------------------------------------------------------------------------
-// X08. Without rows, DateTimeInfo is metadata.
+// Without rows, DateTimeInfo is metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeDateTimeKindWithoutRows)
@@ -1726,7 +1720,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeDateTimeKindWithoutRows)
     }
 
 //---------------------------------------------------------------------------------------
-// X08. ECDb cannot bind local date times at all, so a property must not become one.
+// ECDb cannot bind local date times at all, so a property must not become one.
 // DISABLED: accepted, and the write probe fails afterwards with "ECDb does not support to
 // bind local date times".
 // @bsimethod
@@ -1741,7 +1735,7 @@ TEST_F(PropertyTypeUpdateTests, DISABLED_ChangingDateTimeKindToLocalIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// X08. Date-only values are valid date times, so widening the component is lossless.
+// Date-only values are valid date times, so widening the component is lossless.
 // The adapter renders the values with a time of day afterwards.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1756,7 +1750,7 @@ TEST_F(PropertyTypeUpdateTests, WidenDateTimeComponentToDateAndTime)
     }
 
 //---------------------------------------------------------------------------------------
-// X08. Stored values have a time of day, which a date-only property cannot show. Accepted,
+// Stored values have a time of day, which a date-only property cannot show. Accepted,
 // the time of day is hidden on read (still stored).
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1781,8 +1775,7 @@ TEST_F(PropertyTypeUpdateTests, NarrowDateTimeComponentToDate_TimeOfDayHidden)
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// U12 / F01.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddUnitAndFormat)
     {
@@ -1795,8 +1788,8 @@ TEST_F(PropertyTypeUpdateTests, AddUnitAndFormat)
     }
 
 //---------------------------------------------------------------------------------------
-// U15. Nothing references UnusedUnit, ECDb still rejects every unit deletion, also with a
-// major version. Records current behaviour (D2).
+// Nothing references UnusedUnit, ECDb still rejects every unit deletion, also with a
+// major version. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingUnusedUnitIsRejected)
@@ -1809,7 +1802,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingUnusedUnitIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// F02. Records current behaviour (D2): every format deletion is rejected.
+// Pins current behaviour: every format deletion is rejected.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingUnusedFormatIsRejected)
@@ -1822,7 +1815,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingUnusedFormatIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U19. SiteMeter is the persistence unit of SiteLength, which Sensor.SiteSpan uses. Redefining
+// SiteMeter is the persistence unit of SiteLength, which Sensor.SiteSpan uses. Redefining
 // it changes what every stored SiteSpan means.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -1837,8 +1830,8 @@ TEST_F(PropertyTypeUpdateTests, RedefiningPersistenceUnitIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U19. UnusedUnit is no persistence unit, ECDb still rejects every definition change.
-// Records current behaviour (D2).
+// UnusedUnit is no persistence unit, ECDb still rejects every definition change.
+// Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RedefiningUnusedUnitIsRejected)
@@ -1851,7 +1844,7 @@ TEST_F(PropertyTypeUpdateTests, RedefiningUnusedUnitIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U23. Numerator change of a unit.
+// Numerator change of a unit.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeUnitNumerator)
@@ -1864,7 +1857,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeUnitNumerator)
     }
 
 //---------------------------------------------------------------------------------------
-// U20. Moving a unit to another phenomenon.
+// Moving a unit to another phenomenon.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeUnitPhenomenon)
@@ -1877,7 +1870,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeUnitPhenomenon)
     }
 
 //---------------------------------------------------------------------------------------
-// F09. Formats do not touch stored values.
+// Formats do not touch stored values.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeFormatPrecision)
@@ -1890,7 +1883,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatPrecision)
     }
 
 //---------------------------------------------------------------------------------------
-// F08. Format type decimal -> fractional.
+// Format type decimal -> fractional.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeFormatType)
@@ -1903,7 +1896,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatType)
     }
 
 //---------------------------------------------------------------------------------------
-// F04 / F05. Format label and description.
+// Format label and description.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeFormatLabelAndDescription)
@@ -1916,7 +1909,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatLabelAndDescription)
     }
 
 //---------------------------------------------------------------------------------------
-// F20. Adding a composite to a format counts as a composite unit change.
+// Adding a composite to a format counts as a composite unit change.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddingFormatCompositeIsRejected)
@@ -1934,7 +1927,7 @@ TEST_F(PropertyTypeUpdateTests, AddingFormatCompositeIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// F22. Composite spacer is metadata.
+// Composite spacer is metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeFormatCompositeSpacer)
@@ -1947,7 +1940,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatCompositeSpacer)
     }
 
 //---------------------------------------------------------------------------------------
-// F27. Composite unit label is metadata.
+// Composite unit label is metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeFormatCompositeUnitLabel)
@@ -1960,7 +1953,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatCompositeUnitLabel)
     }
 
 //---------------------------------------------------------------------------------------
-// F23. Swapping the composite unit.
+// Swapping the composite unit.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingFormatCompositeUnitIsRejected)
@@ -1973,7 +1966,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingFormatCompositeUnitIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// F14. Format traits are part of the numeric spec, metadata.
+// Format traits are part of the numeric spec, metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeFormatTraits)
@@ -1986,7 +1979,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatTraits)
     }
 
 //---------------------------------------------------------------------------------------
-// U17. Unit label is metadata.
+// Unit label is metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeUnitLabel)
@@ -1999,7 +1992,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeUnitLabel)
     }
 
 //---------------------------------------------------------------------------------------
-// U11. Phenomenon definition change.
+// Phenomenon definition change.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingPhenomenonDefinitionIsRejected)
@@ -2012,7 +2005,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPhenomenonDefinitionIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U09. Phenomenon label is metadata.
+// Phenomenon label is metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangePhenomenonLabel)
@@ -2025,7 +2018,7 @@ TEST_F(PropertyTypeUpdateTests, ChangePhenomenonLabel)
     }
 
 //---------------------------------------------------------------------------------------
-// U07. Nothing references SparePhenomenon, deletion is still rejected.
+// Nothing references SparePhenomenon, deletion is still rejected.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingUnusedPhenomenonIsRejected)
@@ -2038,7 +2031,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingUnusedPhenomenonIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U04. Unit system label is metadata.
+// Unit system label is metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeUnitSystemLabel)
@@ -2051,7 +2044,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeUnitSystemLabel)
     }
 
 //---------------------------------------------------------------------------------------
-// U01. Add a unit system.
+// Add a unit system.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddUnitSystem)
@@ -2064,7 +2057,7 @@ TEST_F(PropertyTypeUpdateTests, AddUnitSystem)
     }
 
 //---------------------------------------------------------------------------------------
-// U02. Nothing references SpareSystem, deletion is still rejected.
+// Nothing references SpareSystem, deletion is still rejected.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingUnusedUnitSystemIsRejected)
@@ -2077,7 +2070,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingUnusedUnitSystemIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U21. Moving a unit to another unit system.
+// Moving a unit to another unit system.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeUnitSystemOfUnit)
@@ -2094,8 +2087,8 @@ TEST_F(PropertyTypeUpdateTests, ChangeUnitSystemOfUnit)
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// P21. ECDb does not enforce min/max values, so the bounds are metadata even when stored values
-// fall outside the new range. Whether that is the behaviour we want is a spike question.
+// ECDb does not enforce min/max values, so the bounds are metadata even when stored values
+// fall outside the new range.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, NarrowMaximumValueBelowStoredValues)
@@ -2108,7 +2101,7 @@ TEST_F(PropertyTypeUpdateTests, NarrowMaximumValueBelowStoredValues)
     }
 
 //---------------------------------------------------------------------------------------
-// P19. Same for the maximum length of strings.
+// Same for the maximum length of strings.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, NarrowMaximumLengthBelowStoredValues)
@@ -2121,8 +2114,7 @@ TEST_F(PropertyTypeUpdateTests, NarrowMaximumLengthBelowStoredValues)
     }
 
 //---------------------------------------------------------------------------------------
-// P25.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangePropertyCategory)
     {
@@ -2134,14 +2126,13 @@ TEST_F(PropertyTypeUpdateTests, ChangePropertyCategory)
     }
 
 //---------------------------------------------------------------------------------------
-// K02 / P25.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletePropertyCategoryAndRemoveItsReference)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
 
-    // K02: a category is deletable once nothing references it. A dangling reference is dropped by ECObjects on load.
+    // a category is deletable once nothing references it. A dangling reference is dropped by ECObjects on load.
     Utf8String schemaXml = GetBaselineSchemaXml();
     ReplaceInSchema(schemaXml, R"xml(<PropertyCategory typeName="Dimensions" priority="1" />)xml", "");
     ReplaceInClass(schemaXml, "Sensor", R"xml( category="Dimensions")xml", "");
@@ -2149,7 +2140,7 @@ TEST_F(PropertyTypeUpdateTests, DeletePropertyCategoryAndRemoveItsReference)
     }
 
 //---------------------------------------------------------------------------------------
-// K02. Nothing references the category.
+// Nothing references the category.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeleteUnusedPropertyCategory)
@@ -2162,9 +2153,10 @@ TEST_F(PropertyTypeUpdateTests, DeleteUnusedPropertyCategory)
     }
 
 //---------------------------------------------------------------------------------------
-// K02. Deleting a category that is still referenced: ECObjects drops the dangling reference
+// Deleting a category that is still referenced: ECObjects drops the dangling reference
 // on load, so ECDb sees "category deleted" plus "Sensor.Reading lost its category". With
-// DoNotFail the deletion is skipped, the category stays.
+// DoNotFail the deletion should be skipped and the category should stay.
+// DISABLED: the current behaviour differs from this expectation.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DISABLED_DeletingReferencedPropertyCategoryWithDoNotFailKeepsCategory)
@@ -2179,11 +2171,11 @@ TEST_F(PropertyTypeUpdateTests, DISABLED_DeletingReferencedPropertyCategoryWithD
     }
 
 //***************************************************************************************
-// Extended type names (P24), struct members
+// Extended type names, struct members
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// P24. Plain extended type names are metadata.
+// Plain extended type names are metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddPlainExtendedTypeName)
@@ -2196,7 +2188,7 @@ TEST_F(PropertyTypeUpdateTests, AddPlainExtendedTypeName)
     }
 
 //---------------------------------------------------------------------------------------
-// P24. "Id" changes how longs are bound and rendered. Records current behaviour (D2): the
+// "Id" changes how longs are bound and rendered. Pins current behaviour: the
 // change is accepted and the stored longs are rendered as hex ids afterwards.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -2210,8 +2202,8 @@ TEST_F(PropertyTypeUpdateTests, AddIdExtendedTypeName_ValuesRenderedAsHex)
     }
 
 //---------------------------------------------------------------------------------------
-// P24. "BeGuid" on a binary property expects 16-byte blobs. The generated payloads are not,
-// so the adapter cannot render them as GUIDs afterwards. Records current behaviour (D2).
+// "BeGuid" on a binary property expects 16-byte blobs. The generated payloads are not,
+// so the adapter cannot render them as GUIDs afterwards. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddBeGuidExtendedTypeName_Accepted)
@@ -2228,7 +2220,7 @@ TEST_F(PropertyTypeUpdateTests, AddBeGuidExtendedTypeName_Accepted)
     }
 
 //---------------------------------------------------------------------------------------
-// T01 on a struct member. Extent.Width is mapped once per use (Gadget.Size, Gadget.Sizes
+// Type change on a struct member. Extent.Width is mapped once per use (Gadget.Size, Gadget.Sizes
 // is JSON). Same rule as a scalar: widening is accepted with a major version.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -2242,7 +2234,7 @@ TEST_F(PropertyTypeUpdateTests, DISABLED_ChangeStructMemberTypeDoubleToString)
     }
 
 //---------------------------------------------------------------------------------------
-// T01 on a struct member, lossy. Records current behaviour (D2).
+// Lossy type change on a struct member. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DISABLED_ChangeStructMemberTypeDoubleToInt)
@@ -2268,7 +2260,7 @@ TEST_F(PropertyTypeUpdateTests, StructMemberTypeChangeWithoutMajorVersionIsRejec
     }
 
 //***************************************************************************************
-// Matrix 3.3: editing a reused struct definition. Extent is used inline (Gadget.Size, flattened
+// Editing a reused struct definition. Extent is used inline (Gadget.Size, flattened
 // columns) and as a struct array (Gadget.Sizes, one JSON column).
 //***************************************************************************************
 
@@ -2296,7 +2288,7 @@ static Utf8String RemoveJsonMember(Utf8StringCR json, Utf8CP name)
     }
 
 //---------------------------------------------------------------------------------------
-// 3.3 add member. Existing rows (inline columns and JSON elements) have no value for it.
+// Adding a struct member. Existing rows (inline columns and JSON elements) have no value for it.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, AddStructMember_ExistingValuesHaveNoMember)
@@ -2318,7 +2310,7 @@ TEST_F(PropertyTypeUpdateTests, AddStructMember_ExistingValuesHaveNoMember)
     }
 
 //---------------------------------------------------------------------------------------
-// 3.3 delete member. Needs gate G, so a minor version is rejected.
+// Deleting a struct member is a major change, so a minor version bump is rejected.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingStructMemberWithoutMajorVersionIsRejected)
@@ -2334,9 +2326,9 @@ TEST_F(PropertyTypeUpdateTests, DeletingStructMemberWithoutMajorVersionIsRejecte
     }
 
 //---------------------------------------------------------------------------------------
-// 3.3 delete member. With a major version it is accepted. The member disappears from both use
-// sites on read. The matrix says the use-site ec_PropertyPath row for Size.Height survives
-// (orphaned), recorded here.
+// Deleting a struct member with a major version is accepted. The member disappears from both use
+// sites on read, but the use-site ec_PropertyPath row for Size.Height survives (orphaned).
+// Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeleteStructMember_UseSitePropertyPathIsOrphaned)
@@ -2357,11 +2349,11 @@ TEST_F(PropertyTypeUpdateTests, DeleteStructMember_UseSitePropertyPathIsOrphaned
     Statement stmt;
     ASSERT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM ec_PropertyPath WHERE AccessString='Size.Height'"));
     ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
-    EXPECT_EQ(1, stmt.GetValueInt(0)) << "Matrix 3.3: the property path of the deleted member is expected to survive.";
+    EXPECT_EQ(1, stmt.GetValueInt(0)) << "The property path of the deleted member is expected to survive.";
     }
 
 //---------------------------------------------------------------------------------------
-// 3.3 delete member with DoNotFail. The matrix says the deletion is skipped (Info ECDb_0641),
+// Deleting a struct member with DoNotFail: the deletion is skipped (Info ECDb_0641),
 // so Height stays in the persisted struct and the data is unchanged.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -2380,7 +2372,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingStructMemberWithDoNotFailKeepsMember)
     }
 
 //---------------------------------------------------------------------------------------
-// 3.3 delete then re-add the member. Unproven in the matrix: does the re-added member reuse the
+// Delete then re-add the struct member. Open question: does the re-added member reuse the
 // orphaned column and show the stale values again? Both imports must succeed; what the rows show
 // afterwards is logged, not asserted.
 // @bsimethod
@@ -2406,7 +2398,7 @@ TEST_F(PropertyTypeUpdateTests, ReAddDeletedStructMember_StaleValuesObserved)
     }
 
 //---------------------------------------------------------------------------------------
-// 3.3 member label, category and range annotations are metadata.
+// Struct member label, category and range annotations are metadata.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangeStructMemberLabelCategoryAndRange)
@@ -2427,14 +2419,14 @@ TEST_F(PropertyTypeUpdateTests, ChangeStructMemberLabelCategoryAndRange)
     }
 
 //***************************************************************************************
-// Batch A: gaps from the matrix cross-check. Primitive <-> enumeration with a different
-// backing type (T05, T06, T08), enumeration <-> enumeration (T09, T11, T12), the reverse
-// directions of the kind changes (T20-T23), array bounds (A01-A04), unit defaults made
-// explicit (U22, U24, U26) and length/value facets (P18, P20).
+// Primitive <-> enumeration with a different
+// backing type, enumeration <-> enumeration, the reverse
+// directions of the kind changes, array bounds, unit defaults made
+// explicit and length/value facets.
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// T05. int -> non-strict string enumeration. The stored integers are read as text.
+// int -> non-strict string enumeration. The stored integers are read as text.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertIntToNonStrictStringEnumeration)
@@ -2447,7 +2439,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertIntToNonStrictStringEnumeration)
     }
 
 //---------------------------------------------------------------------------------------
-// T05. Without a major version.
+// Without a major version.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingIntToNonStrictStringEnumerationWithoutMajorVersionIsRejected)
@@ -2460,7 +2452,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingIntToNonStrictStringEnumerationWithout
     }
 
 //---------------------------------------------------------------------------------------
-// T06. int -> strict string enumeration. No stored integer can be an enumerator.
+// int -> strict string enumeration. No stored integer can be an enumerator.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingIntToStrictStringEnumerationIsRejected)
@@ -2473,7 +2465,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingIntToStrictStringEnumerationIsRejected
     }
 
 //---------------------------------------------------------------------------------------
-// T05 on a string property: string -> non-strict int enumeration. Text that is not a number
+// Enumeration assignment on a string property: string -> non-strict int enumeration. Text that is not a number
 // reads as 0 afterwards.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -2487,7 +2479,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertStringToNonStrictIntEnumeration_ReadAsZer
     }
 
 //---------------------------------------------------------------------------------------
-// T08. int enumeration -> string, with a major version. Enumerator values read as text.
+// int enumeration -> string, with a major version. Enumerator values read as text.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToOtherPrimitiveWithMajorVersion)
@@ -2500,7 +2492,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToOtherPrimitiveWithMajorVersi
     }
 
 //---------------------------------------------------------------------------------------
-// T08. int enumeration -> double. Enumerator values read as doubles.
+// int enumeration -> double. Enumerator values read as doubles.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToDouble)
@@ -2513,7 +2505,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToDouble)
     }
 
 //---------------------------------------------------------------------------------------
-// T09. Non-strict int enumeration -> another non-strict int enumeration. Same bytes, new
+// Non-strict int enumeration -> another non-strict int enumeration. Same bytes, new
 // meaning. No major version needed.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -2527,7 +2519,7 @@ TEST_F(PropertyTypeUpdateTests, SwitchToOtherNonStrictEnumerationWithSameBacking
     }
 
 //---------------------------------------------------------------------------------------
-// T09. Values outside both enumerations are kept as they are.
+// Values outside both enumerations are kept as they are.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, SwitchToOtherNonStrictEnumerationKeepsForeignValues)
@@ -2541,7 +2533,7 @@ TEST_F(PropertyTypeUpdateTests, SwitchToOtherNonStrictEnumerationKeepsForeignVal
     }
 
 //---------------------------------------------------------------------------------------
-// T11. int enumeration -> non-strict string enumeration, major version. Ints read as text.
+// int enumeration -> non-strict string enumeration, major version. Ints read as text.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToNonStrictEnumerationWithOtherBackingType)
@@ -2554,7 +2546,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertEnumerationToNonStrictEnumerationWithOthe
     }
 
 //---------------------------------------------------------------------------------------
-// T11. Without a major version.
+// Without a major version.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingEnumerationToNonStrictEnumerationWithOtherBackingTypeWithoutMajorVersionIsRejected)
@@ -2567,7 +2559,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingEnumerationToNonStrictEnumerationWithO
     }
 
 //---------------------------------------------------------------------------------------
-// T12. int enumeration -> strict string enumeration. Rejected even with a major version.
+// int enumeration -> strict string enumeration. Rejected even with a major version.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ConvertingEnumerationToStrictEnumerationWithOtherBackingTypeIsRejected)
@@ -2580,7 +2572,7 @@ TEST_F(PropertyTypeUpdateTests, ConvertingEnumerationToStrictEnumerationWithOthe
     }
 
 //---------------------------------------------------------------------------------------
-// T20. struct array -> primitive array.
+// struct array -> primitive array.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructArrayToPrimitiveArrayIsRejected)
@@ -2593,7 +2585,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructArrayToPrimitiveArrayIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T22. struct -> primitive array. The type name changes too, so 0336 wins over 0337.
+// struct -> primitive array. The type name changes too, so 0336 wins over 0337.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructToPrimitiveArrayIsRejected)
@@ -2606,7 +2598,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructToPrimitiveArrayIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T23. struct array -> primitive. The type name changes too, so 0336 wins over 0337.
+// struct array -> primitive. The type name changes too, so 0336 wins over 0337.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingStructArrayToPrimitiveIsRejected)
@@ -2619,7 +2611,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingStructArrayToPrimitiveIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T21. navigation -> primitive. The FK column holds ids, so long would be the natural target.
+// navigation -> primitive. The FK column holds ids, so long would be the natural target.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingNavigationToPrimitiveIsRejected)
@@ -2632,7 +2624,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingNavigationToPrimitiveIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T21. primitive -> navigation. A new relationship is added for the navigation property.
+// primitive -> navigation. A new relationship is added for the navigation property.
 // A navigation property has type long, so from int the type check (0336) fires before the
 // kind check. ChangingNavigationToPrimitiveIsRejected goes long -> long and gets 0337.
 // @bsimethod
@@ -2656,7 +2648,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingPrimitiveToNavigationIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T21 / kind change on a navigation property: changing its relationship.
+// Kind change on a navigation property: changing its relationship.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingNavigationRelationshipIsRejected)
@@ -2678,7 +2670,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingNavigationRelationshipIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// A01. Increasing minOccurs narrows the array bounds.
+// Increasing minOccurs narrows the array bounds.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, IncreasingArrayMinOccursIsRejected)
@@ -2691,8 +2683,7 @@ TEST_F(PropertyTypeUpdateTests, IncreasingArrayMinOccursIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// A02. Decreasing minOccurs widens the array bounds. SchemaWriter allows it; the matrix
-// says "No". Records current behaviour.
+// Decreasing minOccurs widens the array bounds. SchemaWriter allows it. Pins current behaviour.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DecreaseArrayMinOccurs)
@@ -2705,7 +2696,7 @@ TEST_F(PropertyTypeUpdateTests, DecreaseArrayMinOccurs)
     }
 
 //---------------------------------------------------------------------------------------
-// A03. Increasing a finite maxOccurs widens the array bounds.
+// Increasing a finite maxOccurs widens the array bounds.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, IncreaseArrayMaxOccurs)
@@ -2718,7 +2709,7 @@ TEST_F(PropertyTypeUpdateTests, IncreaseArrayMaxOccurs)
     }
 
 //---------------------------------------------------------------------------------------
-// A03. maxOccurs finite -> unbounded is a widening and is accepted. (Predicted a rejection from
+// maxOccurs finite -> unbounded is a widening and is accepted. (Predicted a rejection from
 // reading SchemaWriter, where a NULL new maximum counts as narrowing; ECObjects evidently does
 // not hand the writer a NULL for "unbounded".)
 // @bsimethod
@@ -2733,7 +2724,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeArrayMaxOccursToUnbounded)
     }
 
 //---------------------------------------------------------------------------------------
-// A04. Decreasing maxOccurs narrows the array bounds.
+// Decreasing maxOccurs narrows the array bounds.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DecreasingArrayMaxOccursIsRejected)
@@ -2746,7 +2737,7 @@ TEST_F(PropertyTypeUpdateTests, DecreasingArrayMaxOccursIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// A04. Setting a finite bound on an unbounded array (unbounded is NULL, so it is "narrowing").
+// Setting a finite bound on an unbounded array (unbounded is NULL, so it is "narrowing").
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, BoundingUnboundedArrayIsRejected)
@@ -2759,7 +2750,7 @@ TEST_F(PropertyTypeUpdateTests, BoundingUnboundedArrayIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U22 / U24 / U26. Making the implicit numerator, denominator and offset explicit does not
+// Making the implicit numerator, denominator and offset explicit does not
 // change the conversion. Tested one at a time.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -2774,8 +2765,7 @@ TEST_F(PropertyTypeUpdateTests, SetImplicitUnitNumeratorExplicitly)
     }
 
 //---------------------------------------------------------------------------------------
-// U24.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, SetImplicitUnitDenominatorExplicitly)
     {
@@ -2788,8 +2778,7 @@ TEST_F(PropertyTypeUpdateTests, SetImplicitUnitDenominatorExplicitly)
     }
 
 //---------------------------------------------------------------------------------------
-// U26.
-// @bsimethod
+// // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, SetImplicitUnitOffsetExplicitly)
     {
@@ -2802,7 +2791,7 @@ TEST_F(PropertyTypeUpdateTests, SetImplicitUnitOffsetExplicitly)
     }
 
 //---------------------------------------------------------------------------------------
-// U25. Setting the denominator to something other than 1 is a conversion change.
+// Setting the denominator to something other than 1 is a conversion change.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingUnitDenominatorIsRejected)
@@ -2816,7 +2805,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingUnitDenominatorIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// U27. Setting a non-zero offset is a conversion change.
+// Setting a non-zero offset is a conversion change.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, ChangingUnitOffsetIsRejected)
@@ -2830,7 +2819,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingUnitOffsetIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// P18. minimumLength is metadata only. Existing shorter strings stay as they are.
+// minimumLength is metadata only. Existing shorter strings stay as they are.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, SetMinimumLength)
@@ -2848,7 +2837,7 @@ TEST_F(PropertyTypeUpdateTests, SetMinimumLength)
     }
 
 //---------------------------------------------------------------------------------------
-// P20. minimumValue is metadata only. Existing values below it stay as they are.
+// minimumValue is metadata only. Existing values below it stay as they are.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RaiseMinimumValueAboveStoredValues)
@@ -2868,7 +2857,7 @@ TEST_F(PropertyTypeUpdateTests, RaiseMinimumValueAboveStoredValues)
     }
 
 //---------------------------------------------------------------------------------------
-// P20 / P21. Removing minimumValue / maximumValue.
+// Removing minimumValue / maximumValue.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, RemoveMinimumAndMaximumValue)
@@ -2886,14 +2875,14 @@ TEST_F(PropertyTypeUpdateTests, RemoveMinimumAndMaximumValue)
     }
 
 //***************************************************************************************
-// Type change combined with a property move (matrix "T": data movement). A type change on its
+// Type change combined with a property move (data movement). A type change on its
 // own only updates ec_Property, the column stays. Data is only moved when the RemapManager frees
 // a column, e.g. because a property moved up the hierarchy. Widget is in a joined table with
 // shared columns, Element.Count becomes a column of the Element table, so the values cross tables.
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// T01 / T. Widget.Count (int) is deleted and Element.Count (double) added in the same update.
+// Delete and re-add with a different type in one update. Widget.Count (int) is deleted and Element.Count (double) added in the same update.
 // Widget values move to the Element table and read as doubles; Gadget and Sensor read NULL.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -2931,7 +2920,7 @@ TEST_F(PropertyTypeUpdateTests, MovingPropertyToBaseClassWithOtherTypeWithoutDat
     ExpectRejected(schemaXml, "ECDb_0590", SchemaVersionChange::Major, SchemaManager::SchemaImportOptions::None);
     }
 
-// E03. Renaming an unreferenced enumeration is a delete + add (no identity-preserving rename).
+// Renaming an unreferenced enumeration is a delete + add (no identity-preserving rename).
 TEST_F(PropertyTypeUpdateTests, RenameUnreferencedEnumeration)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -2940,8 +2929,8 @@ TEST_F(PropertyTypeUpdateTests, RenameUnreferencedEnumeration)
     ExpectAccepted(schemaXml, SchemaVersionChange::Major);
     }
 
-// E03. Renaming a referenced enumeration (Status is used by Gadget.State) together with its references is accepted
-// with Major: delete + add, and the data is untouched. Records current behaviour (D2).
+// Renaming a referenced enumeration (Status is used by Gadget.State) together with its references is accepted
+// with Major: delete + add, and the data is untouched. Pins current behaviour.
 TEST_F(PropertyTypeUpdateTests, RenameReferencedEnumeration_Accepted)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -2951,7 +2940,7 @@ TEST_F(PropertyTypeUpdateTests, RenameReferencedEnumeration_Accepted)
     ExpectAccepted(schemaXml, SchemaVersionChange::Major);
     }
 
-// K09. Renaming an unreferenced KindOfQuantity (LengthInFeet).
+// Renaming an unreferenced KindOfQuantity (LengthInFeet).
 TEST_F(PropertyTypeUpdateTests, RenameUnreferencedKindOfQuantity)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -2960,8 +2949,8 @@ TEST_F(PropertyTypeUpdateTests, RenameUnreferencedKindOfQuantity)
     ExpectAccepted(schemaXml, SchemaVersionChange::Major);
     }
 
-// K09. Renaming a referenced KindOfQuantity (Length is used by Sensor.Span) together with its references is accepted
-// with Major. Records current behaviour (D2).
+// Renaming a referenced KindOfQuantity (Length is used by Sensor.Span) together with its references is accepted
+// with Major. Pins current behaviour.
 TEST_F(PropertyTypeUpdateTests, RenameReferencedKindOfQuantity_Accepted)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -2971,7 +2960,7 @@ TEST_F(PropertyTypeUpdateTests, RenameReferencedKindOfQuantity_Accepted)
     ExpectAccepted(schemaXml, SchemaVersionChange::Major);
     }
 
-// K03. Renaming an unreferenced property category (Metadata).
+// Renaming an unreferenced property category (Metadata).
 TEST_F(PropertyTypeUpdateTests, RenameUnreferencedPropertyCategory)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -2980,8 +2969,8 @@ TEST_F(PropertyTypeUpdateTests, RenameUnreferencedPropertyCategory)
     ExpectAccepted(schemaXml, SchemaVersionChange::Major);
     }
 
-// K03. Renaming a referenced property category (Dimensions is used by Sensor.Reading) together with its references
-// is accepted with Major. Records current behaviour (D2).
+// Renaming a referenced property category (Dimensions is used by Sensor.Reading) together with its references
+// is accepted with Major. Pins current behaviour.
 TEST_F(PropertyTypeUpdateTests, RenameReferencedPropertyCategory_Accepted)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -2989,7 +2978,7 @@ TEST_F(PropertyTypeUpdateTests, RenameReferencedPropertyCategory_Accepted)
     ExpectAccepted(schemaXml, SchemaVersionChange::Major);
     }
 
-// K03. Deleting a property category has no version check, so a rename needs no read version increment either.
+// Deleting a property category has no version check, so a rename needs no read version increment either.
 TEST_F(PropertyTypeUpdateTests, RenameReferencedPropertyCategoryWithoutReadVersionIncrement)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -2999,7 +2988,7 @@ TEST_F(PropertyTypeUpdateTests, RenameReferencedPropertyCategoryWithoutReadVersi
     ExpectAccepted(schemaXml);
     }
 
-// F03. Renaming a Format is a delete + add and formats cannot be deleted: rejected with ECDb_0421, even unreferenced.
+// Renaming a Format is a delete + add and formats cannot be deleted: rejected with ECDb_0421, even unreferenced.
 TEST_F(PropertyTypeUpdateTests, RenameUnreferencedFormatIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3008,7 +2997,7 @@ TEST_F(PropertyTypeUpdateTests, RenameUnreferencedFormatIsRejected)
     ExpectRejected(schemaXml, "ECDb_0421", SchemaVersionChange::Major);
     }
 
-// E09. Removing isStrict lets the parser default it to true, which is the forbidden non-strict -> strict change (ECDb_0399, same as E08).
+// Removing isStrict lets the parser default it to true, which is the forbidden non-strict -> strict change (ECDb_0399).
 TEST_F(PropertyTypeUpdateTests, RemoveIsStrictFromNonStrictEnumerationIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3018,7 +3007,7 @@ TEST_F(PropertyTypeUpdateTests, RemoveIsStrictFromNonStrictEnumerationIsRejected
     ExpectRejected(schemaXml, "ECDb_0399", SchemaVersionChange::Major);
     }
 
-// E19. Changing an enumerator value to another kind (int -> string literal) under an int backing type.
+// Changing an enumerator value to another kind (int -> string literal) under an int backing type.
 TEST_F(PropertyTypeUpdateTests, ChangeEnumeratorValueKindIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3027,7 +3016,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeEnumeratorValueKindIsRejected)
     ExpectRejected(schemaXml, "ECDb_0400", SchemaVersionChange::Major);
     }
 
-// E20. Reordering enumerators is not tracked as a change.
+// Reordering enumerators is not tracked as a change.
 TEST_F(PropertyTypeUpdateTests, ReorderEnumerators)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3039,7 +3028,7 @@ TEST_F(PropertyTypeUpdateTests, ReorderEnumerators)
     ExpectAccepted(schemaXml, SchemaVersionChange::Minor);
     }
 
-// U13 / U14. Adding a constant and an inverted unit.
+// Adding a constant and an inverted unit.
 TEST_F(PropertyTypeUpdateTests, AddConstantAndInvertedUnit)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3048,7 +3037,7 @@ TEST_F(PropertyTypeUpdateTests, AddConstantAndInvertedUnit)
     ExpectAccepted(schemaXml, SchemaVersionChange::Minor);
     }
 
-// U28. A constant becomes a plain unit of the same name.
+// A constant becomes a plain unit of the same name.
 TEST_F(PropertyTypeUpdateTests, ChangeConstantToUnitIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3058,7 +3047,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeConstantToUnitIsRejected)
     ExpectRejected(schemaXml, "ECDb_0419", SchemaVersionChange::Major);
     }
 
-// U29. Changing the unit an inverted unit inverts.
+// Changing the unit an inverted unit inverts.
 TEST_F(PropertyTypeUpdateTests, ChangeInvertedUnitInvertsUnitIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3067,7 +3056,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeInvertedUnitInvertsUnitIsRejected)
     ExpectRejected(schemaXml, "ECDb_0419", SchemaVersionChange::Major);
     }
 
-// U30. An inverted unit becomes a non-inverted unit of the same name.
+// An inverted unit becomes a non-inverted unit of the same name.
 TEST_F(PropertyTypeUpdateTests, ChangeInvertedUnitToUnitIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3077,7 +3066,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeInvertedUnitToUnitIsRejected)
     ExpectRejected(schemaXml, "ECDb_0419", SchemaVersionChange::Major);
     }
 
-// F06 / F11 / F18 / F19. Several numeric-spec settings on an existing format in one update.
+// Several numeric-spec settings on an existing format in one update.
 // If rejected, split the settings to see which one is refused.
 TEST_F(PropertyTypeUpdateTests, ChangeNumericSpecSettingsOfFormat)
     {
@@ -3088,7 +3077,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeNumericSpecSettingsOfFormat)
     ExpectAccepted(schemaXml, SchemaVersionChange::Minor);
     }
 
-// F08 + F32. The presentation type change (F08) is stored. ECFormat::ReadXml does not read ratioType, so it is
+// The presentation type change is stored. ECFormat::ReadXml does not read ratioType, so it is
 // dropped before ECDb sees it, and VerifyPersistedSchemas cannot notice because SchemaComparer does not compare it.
 TEST_F(PropertyTypeUpdateTests, ChangeFormatRatioType_RatioTypeIsDroppedByXmlReader)
     {
@@ -3105,7 +3094,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatRatioType_RatioTypeIsDroppedByXmlRea
     EXPECT_EQ(Formatting::RatioType::ValueBased, format->GetNumericSpec()->GetRatioType()) << "ratioType is not read from ECXml";
     }
 
-// F33-F35. Azimuth settings are not part of ECXml: ECFormat::ReadXml ignores them and nothing is stored.
+// Azimuth settings are not part of ECXml: ECFormat::ReadXml ignores them and nothing is stored.
 TEST_F(PropertyTypeUpdateTests, ChangeFormatAzimuthSettings_IgnoredByXmlReader)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3121,7 +3110,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeFormatAzimuthSettings_IgnoredByXmlReader)
     EXPECT_FALSE(format->GetNumericSpec()->GetAzimuthCounterClockwise());
     }
 
-// F24. Changing the unit of the first composite slot (m -> km keeps the required large-to-small order).
+// Changing the unit of the first composite slot (m -> km keeps the required large-to-small order).
 TEST_F(PropertyTypeUpdateTests, ChangeCompositeSlotUnitIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3130,7 +3119,7 @@ TEST_F(PropertyTypeUpdateTests, ChangeCompositeSlotUnitIsRejected)
     ExpectRejected(schemaXml, "ECDb_0424", SchemaVersionChange::Major);
     }
 
-// F25. Removing a composite slot.
+// Removing a composite slot.
 TEST_F(PropertyTypeUpdateTests, RemoveCompositeSlotIsRejected)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3139,7 +3128,7 @@ TEST_F(PropertyTypeUpdateTests, RemoveCompositeSlotIsRejected)
     ExpectRejected(schemaXml, "ECDb_0424", SchemaVersionChange::Major);
     }
 
-// F28. The label of the middle composite slot is metadata, like the major slot label (F27, ChangeFormatCompositeUnitLabel).
+// The label of the middle composite slot is metadata, like the major slot label (see ChangeFormatCompositeUnitLabel).
 TEST_F(PropertyTypeUpdateTests, ChangeCompositeMiddleSlotLabel)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3148,11 +3137,11 @@ TEST_F(PropertyTypeUpdateTests, ChangeCompositeMiddleSlotLabel)
     ExpectAccepted(schemaXml);
     }
 
-// F31. Not testable through ECXML: ECObjects requires composite units in descending order (m, cm, mm) and
+// Not testable through ECXML: ECObjects requires composite units in descending order (m, cm, mm) and
 // refuses to read a schema whose slots are reordered ("failed to create composite value spec"), so a reorder
-// never reaches SchemaWriter. Any order change that is still valid is a unit change of each slot (F23-F26).
+// never reaches SchemaWriter. Any order change that is still valid is a unit change of each slot.
 
-// K13. The property-level AllowUnitChange opt-in does not apply to the KoQ definition: changing the KoQ's own
+// The property-level AllowUnitChange opt-in does not apply to the KoQ definition: changing the KoQ's own
 // persistence unit is rejected even when every property using it carries a matching AllowUnitChange.
 TEST_F(PropertyTypeUpdateTests, ChangingKindOfQuantityPersistenceUnitIsRejectedDespiteAllowUnitChange)
     {
@@ -3171,7 +3160,7 @@ TEST_F(PropertyTypeUpdateTests, ChangingKindOfQuantityPersistenceUnitIsRejectedD
     ExpectRejected(schemaXml, "ECDb_0391", SchemaVersionChange::Major);
     }
 
-// P24. Removing extendedTypeName="Id" again: the longs render as plain numbers once more. Nothing was rewritten.
+// Removing extendedTypeName="Id" again: the longs render as plain numbers once more. Nothing was rewritten.
 TEST_F(PropertyTypeUpdateTests, RemoveIdExtendedTypeName_ValuesRenderedAsNumbersAgain)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3184,7 +3173,7 @@ TEST_F(PropertyTypeUpdateTests, RemoveIdExtendedTypeName_ValuesRenderedAsNumbers
     VerifyData();
     }
 
-// P26 on a primitive array. Assigns a unit meaning to the stored array elements, no rescaling.
+// Adding a KindOfQuantity to a primitive array. Assigns a unit meaning to the stored array elements, no rescaling.
 TEST_F(PropertyTypeUpdateTests, AddKindOfQuantityToArrayProperty)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3193,8 +3182,8 @@ TEST_F(PropertyTypeUpdateTests, AddKindOfQuantityToArrayProperty)
     ExpectAccepted(schemaXml);
     }
 
-// E11 / E14. Adding a string enumerator is accepted; changing a string enumerator value is rejected like an
-// integer one (E13), with its own issue id: ECDb_0401 for strings, ECDb_0400 for integers.
+// Adding a string enumerator is accepted; changing a string enumerator value is rejected like an
+// integer one, with its own issue id: ECDb_0401 for strings, ECDb_0400 for integers.
 TEST_F(PropertyTypeUpdateTests, AddStringEnumerator)
     {
     ASSERT_EQ(SUCCESS, SetupFromBaseline(GetBaseline()));
@@ -3212,14 +3201,14 @@ TEST_F(PropertyTypeUpdateTests, ChangingStringEnumeratorValueIsRejected)
     }
 
 //***************************************************************************************
-// Import paths that matter for iModels (Rob's I2, I7). DgnDomains::DoImportSchemas always adds
+// Import paths that matter for iModels. DgnDomains::DoImportSchemas always adds
 // DisallowMajorSchemaUpgrade and AllowMajorSchemaUpgradeForDynamicSchemas, so in an iModel the
-// only way through gate G is the DynamicSchema custom attribute. The schema sync db imports with
+// only way through the major gate is the DynamicSchema custom attribute. The schema sync db imports with
 // DoNotCreateOrUpdateDataTables, which refuses anything that can make stored values unreadable.
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// T01 / I2 / S08. With the iModel options a read version bump does not help a non-dynamic schema.
+// With the iModel options a read version bump does not help a non-dynamic schema.
 // The import is vetoed at the schema level (ECDb_0427, "major schema version changes are
 // disabled") before the writer looks at the property. This is the situation every BIS domain
 // schema is in.
@@ -3235,7 +3224,7 @@ TEST_F(PropertyTypeUpdateTests, TypeChangeWithIModelOptionsIsRejectedForNonDynam
     }
 
 //---------------------------------------------------------------------------------------
-// T01 / I2. Same without a read version bump, which is what a connector would actually send:
+// Same without a read version bump, which is what a connector would actually send:
 // the schema-level veto does not fire, the type change itself is rejected (ECDb_0336).
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -3249,7 +3238,7 @@ TEST_F(PropertyTypeUpdateTests, TypeChangeWithIModelOptionsAndMinorVersionIsReje
     }
 
 //---------------------------------------------------------------------------------------
-// T01 / I2. A dynamic schema gets the type change through with the iModel options and without
+// A dynamic schema gets the type change through with the iModel options and without
 // a read version bump. The data effect is the same as on the plain ECDb route.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -3264,7 +3253,7 @@ TEST_F(PropertyTypeUpdateTests, TypeChangeInDynamicSchemaWithIModelOptions)
     }
 
 //---------------------------------------------------------------------------------------
-// T01 / I2. The lossy case through the dynamic route: the customer scenario is reachable in an iModel.
+// The lossy case through the dynamic route is reachable in an iModel.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, LossyTypeChangeInDynamicSchemaWithIModelOptions_ReadAsWrongDate)
@@ -3279,7 +3268,7 @@ TEST_F(PropertyTypeUpdateTests, LossyTypeChangeInDynamicSchemaWithIModelOptions_
     }
 
 //---------------------------------------------------------------------------------------
-// E02 / I2. Enumeration deletion through the dynamic route.
+// Enumeration deletion through the dynamic route.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeleteEnumerationInDynamicSchemaWithIModelOptions)
@@ -3295,7 +3284,7 @@ TEST_F(PropertyTypeUpdateTests, DeleteEnumerationInDynamicSchemaWithIModelOption
     }
 
 //---------------------------------------------------------------------------------------
-// K08 / I2. KindOfQuantity deletion through the dynamic route.
+// KindOfQuantity deletion through the dynamic route.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeleteKindOfQuantityInDynamicSchemaWithIModelOptions)
@@ -3310,7 +3299,7 @@ TEST_F(PropertyTypeUpdateTests, DeleteKindOfQuantityInDynamicSchemaWithIModelOpt
     }
 
 //---------------------------------------------------------------------------------------
-// E12 / I2. The dynamic route does not open gates that G does not open: enumerator deletion stays rejected.
+// The dynamic route does not open gates that the major gate does not open: enumerator deletion stays rejected.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(PropertyTypeUpdateTests, DeletingEnumeratorInDynamicSchemaIsRejected)
@@ -3324,7 +3313,7 @@ TEST_F(PropertyTypeUpdateTests, DeletingEnumeratorInDynamicSchemaIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// T01 / I7. With DoNotCreateOrUpdateDataTables (schema sync db) an otherwise legal type change is
+// With DoNotCreateOrUpdateDataTables (schema sync db) an otherwise legal type change is
 // refused, because the import cannot take responsibility for values that become unreadable.
 // SchemaWriter reports a second ECDb_0336 and sets the data deletion refused flag.
 // @bsimethod

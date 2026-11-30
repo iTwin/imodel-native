@@ -148,7 +148,7 @@ protected:
     // Schema and data helpers.
     //---------------------------------------------------------------------------------
 
-    //! Dynamic schema (the only way through gate G in an iModel) with one class whose Name has the given type.
+    //! Dynamic schema (the only kind an iModel accepts major changes for) with one class whose Name has the given type.
     static Utf8String SchemaXml(Utf8CP version, Utf8CP nameType)
         {
         return Utf8PrintfString(R"xml(<?xml version="1.0" encoding="utf-8"?>
@@ -166,7 +166,7 @@ protected:
             </ECSchema>)xml", version, nameType);
         }
 
-    //! Name is a dateTime, with or without a DateTimeInfo(Utc) custom attribute (X08: CA-only change, no mapping effect).
+    //! Name is a dateTime, with or without a DateTimeInfo(Utc) custom attribute (custom-attribute-only change, no mapping effect).
     static Utf8String DateTimeSchemaXml(Utf8CP version, bool utc)
         {
         return Utf8PrintfString(R"xml(<?xml version="1.0" encoding="utf-8"?>
@@ -502,7 +502,7 @@ TEST_F(SchemaUpdateChangesetFixture, TypeChange_DataFirstThenSchemaChangeset_Bri
     ChangesetPropsPtr baseline = SetUpBaseline(L"SchemaUpdateChangeset_DataThenSchema.bim");
     ASSERT_TRUE(baseline.IsValid());
 
-    // A: rows written while Name is a string (the customer's ISO 8601 text).
+    // A: rows written while Name is a string (ISO 8601 text).
     DgnElementId first = InsertTestElement(ECValue("2020-03-10T10:30:00.000Z"), 1);
     InsertTestElement(ECValue("2020-03-11T10:30:00.000Z"), 2);
     InsertTestElement(ECValue("2020-03-12T10:30:00.000Z"), 3);
@@ -544,8 +544,8 @@ TEST_F(SchemaUpdateChangesetFixture, TypeChange_DataFirstThenSchemaChangeset_Bri
     EXPECT_EQ(nullptr, strstr(firstViaElementApiOnA.c_str(), "2020-03-10")) << "GetPropertyValue does not return the stored ISO text: " << firstViaElementApiOnA.c_str();
     EXPECT_EQ(nullptr, strstr(firstElementJsonOnA.c_str(), "2020-03-10")) << "ToJson does not return the stored ISO text: " << firstElementJsonOnA.c_str();
 
-    // Element API write of the old type after the change. Predicted: refused (ECValue string on a dateTime
-    // property), so the element API cannot create new legacy rows. Correct from the real output.
+    // Element API write of the old type after the change is refused (ECValue string on a dateTime
+    // property), so the element API cannot create new legacy rows.
     EXPECT_NE(DgnDbStatus::Success, TrySetName(first, ECValue("2022-01-01T00:00:00.000Z")));
     }
 
@@ -620,7 +620,7 @@ TEST_F(SchemaUpdateChangesetFixture, TypeChange_ReverseSchemaChangeset_RestoresO
     }
 
 //---------------------------------------------------------------------------------------
-// X08. Adding DateTimeInfo(Utc) is a custom attribute instance change only: no mapping, no data. B must
+// Adding DateTimeInfo(Utc) is a custom attribute instance change only: no mapping, no data. B must
 // read the values with the same (new) UTC marker as A, through ECSQL and through the element API.
 // Note: this holds for Utc/Unspecified/Date. DateTimeKind=Local is also accepted but shifts every value
 // by the machine's UTC offset (see PropertyTypeUpdateTests.DISABLED_ChangingDateTimeKindToLocalIsRejected).
@@ -651,7 +651,7 @@ TEST_F(SchemaUpdateChangesetFixture, DateTimeInfoChange_BriefcaseBReadsSameAsA)
     }
 
 //---------------------------------------------------------------------------------------
-// ChangesetReader scope item. A data changeset recorded while Name was a string is read later, when
+// A data changeset recorded while Name was a string is read later, when
 // the schema says dateTime. ChangeIterator returns the raw stored SQLite value (TEXT) either way, so a
 // change-summary consumer sees the old ISO text for history that predates the type change and must
 // interpret it itself.
@@ -766,11 +766,11 @@ TEST_F(SchemaUpdateChangesetFixture, TypeChange_PullMergeWithLocalTextTxn_LocalR
     }
 
 //---------------------------------------------------------------------------------------
-// Data-transform (T) schema changeset. Count moves from TestElement (int) to TestBase (double). ECDb moves
+// Data-transform schema changeset. Count moves from TestElement (int) to TestBase (double). ECDb moves
 // the stored values to the new column (RemapManager), so this schema changeset carries row changes as well
 // as ec_ metadata. B applies it and must read the same values; the changeset must be flagged as Schema.
-// Predicted: accepted (DgnDb::ImportSchemas with schemaLockHeld grants AllowDataTransformDuringSchemaUpgrade,
-// and the deletion from TestElement passes the dynamic-schema gate). Correct from the real output.
+// Accepted: DgnDb::ImportSchemas with schemaLockHeld grants AllowDataTransformDuringSchemaUpgrade,
+// and the deletion from TestElement is allowed for a dynamic schema.
 // @bsimethod
 //---------------------------------------------------------------------------------------
 TEST_F(SchemaUpdateChangesetFixture, DataTransform_MoveCountToBaseAsDouble_BriefcaseBReadsSameAsA)
@@ -865,7 +865,7 @@ static Utf8String CountOnSubclassOrBase(bool countOnBase)
     }
 
 //---------------------------------------------------------------------------------------
-// I2. A regular schema with a read version increment is rejected by DgnDb before ECDb sees it
+// A regular schema with a read version increment is rejected by DgnDb before ECDb sees it
 // (DoValidateSchema: SchemaTooOld), whatever the change is. ECDb's DisallowMajorSchemaUpgrade is a second gate behind it.
 // @bsimethod
 //---------------------------------------------------------------------------------------
@@ -885,7 +885,7 @@ TEST_F(SchemaUpdateChangesetFixture, ImportPath_RegularSchemaWithReadVersionIncr
     }
 
 //---------------------------------------------------------------------------------------
-// I1 in an iModel. DgnDb only imports a regular schema whose version is higher than the one in the file.
+// DgnDb only imports a regular schema whose version is higher than the one in the file.
 // At the same or a lower minor version it reports success and imports nothing, while plain ECDb imports
 // a same-version schema with its changes (SchemaUpdateRulesTests.ChangeWithoutVersionIncrement).
 // @bsimethod
@@ -906,7 +906,7 @@ TEST_F(SchemaUpdateChangesetFixture, ImportPath_RegularSchemaWithoutVersionIncre
     }
 
 //---------------------------------------------------------------------------------------
-// I4. Moving values to another column needs AllowDataTransformDuringSchemaUpgrade, which DgnDb::ImportSchemas
+// Moving values to another column needs AllowDataTransformDuringSchemaUpgrade, which DgnDb::ImportSchemas
 // sets only with schemaLockHeld. JS passes false only on the schema sync path. A failed import abandons the
 // changes, so the file stays as it was and the same import succeeds with the lock.
 // @bsimethod
@@ -935,7 +935,7 @@ TEST_F(SchemaUpdateChangesetFixture, ImportPath_DataTransformWithoutSchemaLock_R
     }
 
 //---------------------------------------------------------------------------------------
-// I4. schemaLockHeld only gates data transforms. Deleting a property of a dynamic schema clears its values
+// schemaLockHeld only gates data transforms. Deleting a property of a dynamic schema clears its values
 // with an UPDATE, which runs without the lock.
 // @bsimethod
 //---------------------------------------------------------------------------------------
@@ -954,7 +954,7 @@ TEST_F(SchemaUpdateChangesetFixture, ImportPath_DynamicPropertyDeletionWithoutSc
     }
 
 //---------------------------------------------------------------------------------------
-// I5. ImportV8LegacySchemas adds DoNotFail. A property deletion in a regular schema, which DgnDb::ImportSchemas
+// ImportV8LegacySchemas adds DoNotFail. A property deletion in a regular schema, which DgnDb::ImportSchemas
 // rejects, is skipped: the property and its values stay, and the rest of the update is applied.
 // @bsimethod
 //---------------------------------------------------------------------------------------
@@ -1064,7 +1064,7 @@ TEST_F(SchemaUpdateChangesetFixture, PropertyDeletion_BriefcaseBReadsSameAsA)
     }
 
 //---------------------------------------------------------------------------------------
-// C22. Middle is inserted above TestElement and SiblingElement and takes over Note, which the two classes
+// Middle is inserted above TestElement and SiblingElement and takes over Note, which the two classes
 // stored in different columns. So the base property needs a column of its own and ECDb moves the stored
 // Note values. B applies the moved values and reads the same as A.
 // @bsimethod
@@ -1133,7 +1133,7 @@ TEST_F(SchemaUpdateChangesetFixture, BaseClassInsertion_BriefcaseBReadsSameAsA)
     }
 
 //---------------------------------------------------------------------------------------
-// C24. TestElement and SiblingElement get the new mixin IHasNote, which takes over Note. The two classes stored
+// TestElement and SiblingElement get the new mixin IHasNote, which takes over Note. The two classes stored
 // Note in different columns. B applies the schema changeset and reads the same as A, also through the mixin.
 // @bsimethod
 //---------------------------------------------------------------------------------------

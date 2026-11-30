@@ -986,7 +986,7 @@ TEST_F(RelationshipUpdateTests, ChangeRoleLabels)
     }
 
 //---------------------------------------------------------------------------------------
-// R16. Adds a custom attribute class and puts an instance of it on a constraint of an existing relationship.
+// Adds a custom attribute class and puts an instance of it on a constraint of an existing relationship.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(RelationshipUpdateTests, AddCustomAttributeToConstraint)

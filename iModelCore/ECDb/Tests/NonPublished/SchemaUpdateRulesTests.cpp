@@ -888,7 +888,7 @@ TEST_F(SchemaUpdateRulesTests, AddingForeignKeyConstraintAfterPolicyOptInIsRejec
     }
 
 //---------------------------------------------------------------------------------------
-// X14. Element reserves Material, which TestSchema:Pipe already has. The policy only checks the classes an
+// Element reserves Material, which TestSchema:Pipe already has. The policy only checks the classes an
 // import adds or changes, so Pipe keeps Material and its values.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -901,7 +901,7 @@ TEST_F(SchemaUpdateRulesTests, ReservePropertyNameThatSubclassAlreadyHas)
     }
 
 //---------------------------------------------------------------------------------------
-// X14. After Element reserves Material, any change to Pipe is rejected, even one that has nothing to do with Material.
+// After Element reserves Material, any change to Pipe is rejected, even one that has nothing to do with Material.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(SchemaUpdateRulesTests, ChangingSubclassThatHasReservedPropertyNameIsRejected)
@@ -919,7 +919,7 @@ TEST_F(SchemaUpdateRulesTests, ChangingSubclassThatHasReservedPropertyNameIsReje
 //***************************************************************************************
 
 //---------------------------------------------------------------------------------------
-// C08. A struct class cannot be deleted, also when no property uses it and the read version is incremented.
+// A struct class cannot be deleted, also when no property uses it and the read version is incremented.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(SchemaUpdateRulesTests, DeletingUnusedStructClassIsRejected)
@@ -939,7 +939,7 @@ TEST_F(SchemaUpdateRulesTests, DeletingUnusedStructClassIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// P31. A 1:1 relationship between notes allows the navigation property in either direction.
+// A 1:1 relationship between notes allows the navigation property in either direction.
 // Flipping it would make the stored ids point the other way.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
@@ -968,7 +968,7 @@ TEST_F(SchemaUpdateRulesTests, ChangingNavigationPropertyDirectionIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// C26. Tagged is added as an abstract class without base classes, then made a mixin.
+// Tagged is added as an abstract class without base classes, then made a mixin.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(SchemaUpdateRulesTests, MakingClassMixinIsRejected)
@@ -994,7 +994,7 @@ TEST_F(SchemaUpdateRulesTests, MakingClassMixinIsRejected)
     }
 
 //---------------------------------------------------------------------------------------
-// C27. An unused mixin is added, then turned into a regular abstract class.
+// An unused mixin is added, then turned into a regular abstract class.
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(SchemaUpdateRulesTests, RemovingIsMixinFromUnusedMixinIsRejected)
@@ -1024,7 +1024,7 @@ TEST_F(SchemaUpdateRulesTests, RemovingIsMixinFromUnusedMixinIsRejected)
     }
 
 //***************************************************************************************
-// ClassHasCurrentTimeStampProperty (X09). ECDb gives the property's column a current timestamp default and a
+// ClassHasCurrentTimeStampProperty. ECDb gives the property's column a current timestamp default and a
 // trigger that sets it on every update. Note has a table of its own, so LastMod gets a column of its own.
 //***************************************************************************************
 
