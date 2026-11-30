@@ -446,7 +446,7 @@ describe("bulk element aspects", () => {
       calls.length = 0;
       db.deleteElementAspects([ids[2], ids[0]]);
       expect(relevant()).to.deep.equal([`${multiClass}.onDelete`, `${multiClass}.onDelete`, `${e1}.onUpdated`, `${multiClass}.onDeleted`, `${multiClass}.onDeleted`]);
-      expect(calls.find((c) => c.method === "onDelete")!.arg).to.deep.include({ aspectId: ids[2], element: e1, model: "0x1" });
+      expect(calls.find((c) => c.method === "onDelete")!.arg).to.deep.include({ aspectId: ids[2], elementId: e1, model: "0x1" });
     });
 
     it("writes the aspects of an owner after its onUpdated handler, like the update of an element with staged aspects", () => {
