@@ -37,15 +37,6 @@ DbResult InstanceRepository::Insert(BeJsValue in, BeJsConst userOptions, JsForma
 // @bsimethod
 //---------------------------------------------------------------------------------------
 DbResult InstanceRepository::Update(BeJsValue in, BeJsConst userOptions, JsFormat inFmt) const {
-    std::vector<Utf8String> conflictingProperties;
-    return Update(in, userOptions, inFmt, conflictingProperties);
-}
-
-//---------------------------------------------------------------------------------------
-// @bsimethod
-//---------------------------------------------------------------------------------------
-DbResult InstanceRepository::Update(BeJsValue in, BeJsConst userOptions, JsFormat inFmt, std::vector<Utf8String>& conflictingProperties) const {
-    conflictingProperties.clear();
     BeMutexHolder _(m_mutex);
     m_lastError.clear();
     InstanceWriter::UpdateOptions options;
@@ -56,15 +47,13 @@ DbResult InstanceRepository::Update(BeJsValue in, BeJsConst userOptions, JsForma
     // absent properties are cleared (bound to null) instead.
     options.UseIncrementalUpdate(!userOptions.isBoolMember("useIncrementalUpdate") || userOptions["useIncrementalUpdate"].asBool());
     options.ConvertClassIdsToClassNames(convertClassIdsToClassNames);
-    if (userOptions.isObjectMember("expectedOldValues"))
-        options.CompareBeforeUpdate(userOptions["expectedOldValues"]);
     ECInstanceKey instKey;
     if (!m_ecdb.GetInstanceWriter().TryGetInstanceKey(instKey, in, inFmt, convertClassIdsToClassNames)) {
         m_lastError.Sprintf("Failed to get ECInstanceId/id and ECClassId/className/classFullName");
         return BE_SQLITE_ERROR;
     }
 
-    auto rc = m_ecdb.GetInstanceWriter().Update(in, options, conflictingProperties);
+    auto rc = m_ecdb.GetInstanceWriter().Update(in, options);
     if (rc != BE_SQLITE_OK) {
         m_lastError = m_ecdb.GetInstanceWriter().GetLastError();
     }
@@ -75,22 +64,12 @@ DbResult InstanceRepository::Update(BeJsValue in, BeJsConst userOptions, JsForma
 // @bsimethod
 //---------------------------------------------------------------------------------------
 DbResult InstanceRepository::Delete(BeJsConst in, BeJsConst userOptions, JsFormat inFmt) const {
-    std::vector<Utf8String> conflictingProperties;
-    return Delete(in, userOptions, inFmt, conflictingProperties);
-}
-//---------------------------------------------------------------------------------------
-// @bsimethod
-//---------------------------------------------------------------------------------------
-DbResult InstanceRepository::Delete(BeJsConst in, BeJsConst userOptions, JsFormat inFmt, std::vector<Utf8String>& conflictingProperties) const {
-    conflictingProperties.clear();
     BeMutexHolder _(m_mutex);
     m_lastError.clear();
     InstanceWriter::DeleteOptions options;
     options.UseJsNames(inFmt == JsFormat::JsName);
     options.ConvertClassIdsToClassNames(userOptions["convertClassIdsToClassNames"].asBool(false));    
-    if (userOptions.isObjectMember("expectedOldValues"))
-        options.CompareBeforeDelete(userOptions["expectedOldValues"]);
-    auto rc = m_ecdb.GetInstanceWriter().Delete(in, options, conflictingProperties);
+    auto rc = m_ecdb.GetInstanceWriter().Delete(in, options);
     if (rc != BE_SQLITE_OK) {
         m_lastError = m_ecdb.GetInstanceWriter().GetLastError();
     }
@@ -100,22 +79,12 @@ DbResult InstanceRepository::Delete(BeJsConst in, BeJsConst userOptions, JsForma
 // @bsimethod
 //---------------------------------------------------------------------------------------
 DbResult InstanceRepository::Delete(ECInstanceKeyCR key, BeJsConst userOptions, JsFormat inFmt) const {
-    std::vector<Utf8String> conflictingProperties;
-    return Delete(key, userOptions, inFmt, conflictingProperties);
-}
-//---------------------------------------------------------------------------------------
-// @bsimethod
-//---------------------------------------------------------------------------------------
-DbResult InstanceRepository::Delete(ECInstanceKeyCR key, BeJsConst userOptions, JsFormat inFmt, std::vector<Utf8String>& conflictingProperties) const {
-    conflictingProperties.clear();
     BeMutexHolder _(m_mutex);
     m_lastError.clear();
     InstanceWriter::DeleteOptions options;
     options.UseJsNames(inFmt == JsFormat::JsName);
     options.ConvertClassIdsToClassNames(userOptions["convertClassIdsToClassNames"].asBool(false));
-    if (userOptions.isObjectMember("expectedOldValues"))
-        options.CompareBeforeDelete(userOptions["expectedOldValues"]);
-    auto rc = m_ecdb.GetInstanceWriter().Delete(key, options, conflictingProperties);
+    auto rc = m_ecdb.GetInstanceWriter().Delete(key, options);
     if (rc != BE_SQLITE_OK) {
         m_lastError = m_ecdb.GetInstanceWriter().GetLastError();
     }

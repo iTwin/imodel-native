@@ -1023,33 +1023,22 @@ Napi::Value JsInterop::UpdateInstance(ECDbR db, NapiInfoCR info) {
         fmt = JsFormat::JsName;
     }
 
-    std::vector<Utf8String> conflictingProperties;
-    auto rc = repo.Update(inst, args, fmt, conflictingProperties);
+    auto rc = repo.Update(inst, args, fmt);
     if (rc != BE_SQLITE_DONE && rc != BE_SQLITE_NOTFOUND) {
         ThrowInstanceWriteException(info.Env(), repo, "Failed to update instance", rc);
     }
-    bool updated = db.GetModifiedRowCount() > 0;
-    if (args.isObjectMember("expectedOldValues")) {
-        auto result = Napi::Object::New(info.Env());
-        result.Set("updated", Napi::Value::From(info.Env(), updated));
-        auto conflicts = Napi::Array::New(info.Env(), conflictingProperties.size());
-        for (size_t i = 0; i < conflictingProperties.size(); ++i)
-            conflicts[i] = Napi::Value::From(info.Env(), conflictingProperties[i]);
-        result.Set("conflictingProperties", conflicts);
-        return result;
-    }
-    return Napi::Value::From(info.Env(), updated);
+    return Napi::Value::From(info.Env(), db.GetModifiedRowCount() > 0);
 }
 
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-static DbResult DeleteInstanceFromJs(ECDbR db, BeJsConst key, BeJsConst args, std::vector<Utf8String>& conflictingProperties) {
+static DbResult DeleteInstanceFromJs(ECDbR db, BeJsConst key, BeJsConst args) {
     auto fmt = JsFormat::Standard;
     if (args.isBoolMember("useJsNames") && args.asBool(false)){
         fmt = JsFormat::JsName;
     }
-    return db.GetInstanceRepository().Delete(key, args, fmt, conflictingProperties);
+    return db.GetInstanceRepository().Delete(key, args, fmt);
 }
 
 //---------------------------------------------------------------------------------------
@@ -1070,22 +1059,11 @@ Napi::Value JsInterop::DeleteInstance(ECDbR db, NapiInfoCR info) {
     auto key = BeJsValue(keyObj);
     auto args = BeJsValue(argsObj);
 
-    std::vector<Utf8String> conflictingProperties;
-    auto rc = DeleteInstanceFromJs(db, key, args, conflictingProperties);
+    auto rc = DeleteInstanceFromJs(db, key, args);
     if (rc != BE_SQLITE_DONE) {
         THROW_JS_BE_SQLITE_EXCEPTION(info.Env(), GetDeleteInstanceErrorMessage(db).c_str(), rc);
     }
-    bool deleted = db.GetModifiedRowCount() > 0;
-    if (args.isObjectMember("expectedOldValues")) {
-        auto result = Napi::Object::New(info.Env());
-        result.Set("deleted", Napi::Value::From(info.Env(), deleted));
-        auto conflicts = Napi::Array::New(info.Env(), conflictingProperties.size());
-        for (size_t i = 0; i < conflictingProperties.size(); ++i)
-            conflicts[i] = Napi::Value::From(info.Env(), conflictingProperties[i]);
-        result.Set("conflictingProperties", conflicts);
-        return result;
-    }
-    return Napi::Value::From(info.Env(), deleted);
+    return Napi::Value::From(info.Env(), db.GetModifiedRowCount() > 0);
 }
 
 //---------------------------------------------------------------------------------------
@@ -1201,10 +1179,6 @@ Napi::Value JsInterop::DeleteInstancesDeferringForeignKeys(ECDbR db, NapiInfoCR 
     }
 
     auto args = BeJsValue(argsObj);
-    // A conflict makes the delete a silent no-op, which the result has no way to report.
-    if (args.isObjectMember("expectedOldValues"))
-        THROW_JS_TYPE_EXCEPTION("deleteInstancesDeferringForeignKeys does not support expectedOldValues")
-
     auto makeResult = [&](Utf8CP status) {
         auto result = Napi::Object::New(env);
         result.Set("status", Napi::String::New(env, status));
@@ -1230,8 +1204,7 @@ Napi::Value JsInterop::DeleteInstancesDeferringForeignKeys(ECDbR db, NapiInfoCR 
     for (uint32_t i = 0; i < keysArray.Length(); ++i) {
         Napi::Object keyObj = keysArray.Get(i).As<Napi::Object>();
         auto key = BeJsValue(keyObj);
-        std::vector<Utf8String> conflictingProperties;
-        auto rc = DeleteInstanceFromJs(db, key, args, conflictingProperties);
+        auto rc = DeleteInstanceFromJs(db, key, args);
         if (rc != BE_SQLITE_DONE) {
             auto message = GetDeleteInstanceErrorMessage(db);
             throwOnError(scope.RollbackToSavepoint(), "roll back savepoint after delete failure");

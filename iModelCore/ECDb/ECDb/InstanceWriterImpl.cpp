@@ -25,80 +25,6 @@ using CachedBinder = MruStatementCache::CachedBinder;
 namespace {
 
 //---------------------------------------------------------------------------------------
-// True if name identifies the instance/class identity (ECInstanceId/ECClassId, in either canonical or JS-cased
-// form). These locate the row being written and are never valid members of expectedOldValues.
-// @bsimethod
-//---------------------------------------------------------------------------------------
-bool IsIdentityPropertyName(Utf8CP name) {
-    return BeStringUtilities::StricmpAscii(name, ECDBSYS_PROP_ECInstanceId) == 0 ||
-           BeStringUtilities::StricmpAscii(name, ECDBSYS_PROP_ECClassId) == 0 ||
-           BeStringUtilities::StricmpAscii(name, ECJsonSystemNames::Id()) == 0 ||
-           BeStringUtilities::StricmpAscii(name, ECJsonSystemNames::ClassName()) == 0 ||
-           BeStringUtilities::StricmpAscii(name, ECJsonSystemNames::ClassFullName()) == 0;
-}
-
-//---------------------------------------------------------------------------------------
-// Finds a property on classMap that can be used in an "expected old value" WHERE comparison (i.e. anything
-// other than an array, which ECSQL cannot compare against a bound value at all).
-// Matches either the ECProperty name, or its default JS member name (first letter lower-cased).
-// @bsimethod
-//---------------------------------------------------------------------------------------
-PropertyMap const* FindCheckableProperty(ClassMapCR classMap, Utf8StringCR name) {
-    for (auto prop : classMap.GetPropertyMaps()) {
-        auto type = prop->GetType();
-        if (type == PropertyMap::Type::PrimitiveArray || type == PropertyMap::Type::StructArray)
-            continue;
-        if (prop->GetName().EqualsIAscii(name))
-            return prop;
-        Utf8String jsName = prop->GetName();
-        if (!jsName.empty()) {
-            jsName[0] = (Utf8Char)tolower(jsName[0]);
-            if (jsName.EqualsIAscii(name))
-                return prop;
-        }
-    }
-    return nullptr;
-}
-
-//---------------------------------------------------------------------------------------
-// Resolves the members of expectedOldValues to checkable properties on classMap, sorted by ECProperty name so
-// that repeated calls with the same set of properties reuse the same cached statement. Members naming the
-// instance/class identity (id/className/ECInstanceId/ECClassId) are silently ignored, since the row is already
-// located via the primary instance/key argument. Returns false (and sets ctx's error) if a member does not
-// resolve to a checkable property.
-// @bsimethod
-//---------------------------------------------------------------------------------------
-bool ResolveCheckProperties(BindContext& ctx, ClassMapCR classMap, BeJsConst expectedOldValues, std::vector<CheckPropertyBinding>& out) {
-    if (!expectedOldValues.isObject()) {
-        ctx.SetError("expectedOldValues must be a JSON object.");
-        return false;
-    }
-
-    bool ok = true;
-    expectedOldValues.ForEachProperty([&](Utf8CP name, BeJsConst) {
-        if (IsIdentityPropertyName(name))
-            return false; // continue; identity properties are ignored, not compared
-
-        auto propMap = FindCheckableProperty(classMap, name);
-        if (propMap == nullptr) {
-            ctx.SetError("Property '%s' cannot be used for an optimistic-concurrency comparison: it does not exist on the class, or is an array property.", name);
-            ok = false;
-            return true; // abort
-        }
-        out.push_back({propMap, Utf8String(name)});
-        return false; // continue
-    });
-
-    if (!ok)
-        return false;
-
-    std::sort(out.begin(), out.end(), [](CheckPropertyBinding const& a, CheckPropertyBinding const& b) {
-        return a.m_propertyMap->GetName() < b.m_propertyMap->GetName();
-    });
-    return true;
-}
-
-//---------------------------------------------------------------------------------------
 // Name of classMap's TimeStampProperty (e.g. LastMod), or an empty string if it has none.
 // The property is managed by the database rather than bound as an inserted/updated value.
 // @bsimethod
@@ -421,7 +347,7 @@ ECSqlStatus MruStatementCache::PrepareInsert(CachedWriteStatement& cachedStmt) {
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-ECSqlStatus MruStatementCache::PrepareUpdate(CachedWriteStatement& cachedStmt, std::vector<Utf8String> const& checkProps) {
+ECSqlStatus MruStatementCache::PrepareUpdate(CachedWriteStatement& cachedStmt) {
     Utf8String ecsql;
     std::vector<PropertyMap const*> props;
 
@@ -450,23 +376,6 @@ ECSqlStatus MruStatementCache::PrepareUpdate(CachedWriteStatement& cachedStmt, s
 
     ecsql.append(" WHERE [ECInstanceId] = ?");
 
-    std::vector<PropertyMap const*> checkPropMaps;
-    for (auto const& checkName : checkProps) {
-        auto propMap = FindCheckableProperty(classMap, checkName);
-        if (propMap == nullptr) {
-            BeAssert(false && "checkProps must already be resolved to canonical, checkable property names");
-            return ECSqlStatus::Error;
-        }
-        // ECSQL's IS operator only allows a literal NULL/NOT NULL on the right (parameterized "col IS ?" is
-        // InvalidECSql), and does not allow a bound parameter on the LEFT either ("? IS NULL" is ALSO
-        // InvalidECSql) - so express null-safe equality as "(col = ?) OR (col IS NULL AND ? = 1)", binding an
-        // integer flag (1 when the expected value is null, 0 otherwise) to the second parameter instead of
-        // re-binding the expected value (see the matching bind logic in Impl::Update).
-        Utf8CP colName = propMap->GetName().c_str();
-        ecsql.append(" AND (([").append(colName).append("] = ?) OR ([").append(colName).append("] IS NULL AND ? = 1))");
-        checkPropMaps.push_back(propMap);
-    }
-
     auto crudWriteToken = m_ecdb.GetImpl().GetSettingsManager().GetCrudWriteToken();
     auto rc = cachedStmt.GetStatement().Prepare(m_ecdb, ecsql.c_str(), crudWriteToken);
     if (!rc.IsSuccess()) {
@@ -480,34 +389,15 @@ ECSqlStatus MruStatementCache::PrepareUpdate(CachedWriteStatement& cachedStmt, s
 
     cachedStmt.m_instanceIdIndex = i++;
 
-    for (auto prop : checkPropMaps) {
-        cachedStmt.GetCheckBinders().emplace_back(*prop, cachedStmt.GetStatement().GetBinder(i++));
-        cachedStmt.GetCheckBinders().emplace_back(*prop, cachedStmt.GetStatement().GetBinder(i++));
-    }
     return rc;
 }
 
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-ECSqlStatus MruStatementCache::PrepareDelete(CachedWriteStatement& cachedStmt, std::vector<Utf8String> const& checkProps) {
+ECSqlStatus MruStatementCache::PrepareDelete(CachedWriteStatement& cachedStmt) {
     Utf8String ecsql;
     ecsql.append("DELETE FROM ").append(cachedStmt.GetClass().GetECSqlName()).append(" WHERE [ECInstanceId] = ?");
-
-    auto& classMap = cachedStmt.GetClassMap();
-    std::vector<PropertyMap const*> checkPropMaps;
-    for (auto const& checkName : checkProps) {
-        auto propMap = FindCheckableProperty(classMap, checkName);
-        if (propMap == nullptr) {
-            BeAssert(false && "checkProps must already be resolved to canonical, checkable property names");
-            return ECSqlStatus::Error;
-        }
-        // See PrepareUpdate: neither "col IS ?" nor "? IS NULL" is valid ECSQL, so use an integer null-flag
-        // bound via "= 1" instead (see the matching bind logic in Impl::Delete).
-        Utf8CP colName = propMap->GetName().c_str();
-        ecsql.append(" AND (([").append(colName).append("] = ?) OR ([").append(colName).append("] IS NULL AND ? = 1))");
-        checkPropMaps.push_back(propMap);
-    }
 
     auto crudWriteToken = m_ecdb.GetImpl().GetSettingsManager().GetCrudWriteToken();
     auto rc = cachedStmt.GetStatement().Prepare(m_ecdb, ecsql.c_str(), crudWriteToken);
@@ -516,18 +406,13 @@ ECSqlStatus MruStatementCache::PrepareDelete(CachedWriteStatement& cachedStmt, s
     }
     cachedStmt.m_instanceIdIndex = 1;
 
-    int i = 2;
-    for (auto prop : checkPropMaps) {
-        cachedStmt.GetCheckBinders().emplace_back(*prop, cachedStmt.GetStatement().GetBinder(i++));
-        cachedStmt.GetCheckBinders().emplace_back(*prop, cachedStmt.GetStatement().GetBinder(i++));
-    }
     return rc;
 }
 
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-std::unique_ptr<CachedWriteStatement> MruStatementCache::Prepare(CacheKey key, std::vector<Utf8String> const& checkProps) {
+std::unique_ptr<CachedWriteStatement> MruStatementCache::Prepare(CacheKey key) {
     auto cls = m_ecdb.Schemas().GetClass(key.GetClassId());
     if (cls == nullptr) {
         return nullptr;
@@ -542,9 +427,9 @@ std::unique_ptr<CachedWriteStatement> MruStatementCache::Prepare(CacheKey key, s
     if (key.GetOp() == WriterOp::Insert) {
         rc = PrepareInsert(*cachedStmt);
     } else if (key.GetOp() == WriterOp::Update) {
-        rc = PrepareUpdate(*cachedStmt, checkProps);
+        rc = PrepareUpdate(*cachedStmt);
     } else if (key.GetOp() == WriterOp::Delete) {
-        rc = PrepareDelete(*cachedStmt, checkProps);
+        rc = PrepareDelete(*cachedStmt);
     };
 
     if (!rc.IsSuccess()) {
@@ -557,11 +442,11 @@ std::unique_ptr<CachedWriteStatement> MruStatementCache::Prepare(CacheKey key, s
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-CachedWriteStatement* MruStatementCache::TryGet(CacheKey key, std::vector<Utf8String> const& checkProps) {
+CachedWriteStatement* MruStatementCache::TryGet(CacheKey key) {
     auto it = m_cache.find(key);
     if (it == m_cache.end()) {
 
-        auto cachedStmt = Prepare(key, checkProps);
+        auto cachedStmt = Prepare(key);
         if (cachedStmt == nullptr)
             return nullptr;
 
@@ -587,7 +472,7 @@ CachedWriteStatement* MruStatementCache::TryGet(CacheKey key, std::vector<Utf8St
 //+---------------+---------------+---------------+---------------+---------------+-
 DbResult MruStatementCache::WithInsert(ECClassId classId, std::function<DbResult(CachedWriteStatement&)> fn) {
     BeMutexHolder _(m_mutex);
-    auto cachedStmt = TryGet(CacheKey(classId, WriterOp::Insert), {});
+    auto cachedStmt = TryGet(CacheKey(classId, WriterOp::Insert));
     if (cachedStmt == nullptr) {
         LOG.errorv("Failed to prepare insert statement for class: %s", classId.ToHexStr().c_str());
         return BE_SQLITE_ERROR;
@@ -598,11 +483,9 @@ DbResult MruStatementCache::WithInsert(ECClassId classId, std::function<DbResult
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-DbResult MruStatementCache::WithUpdate(ECClassId classId, std::vector<Utf8String> const& checkProps, std::function<DbResult(CachedWriteStatement&)> fn) {
+DbResult MruStatementCache::WithUpdate(ECClassId classId, std::function<DbResult(CachedWriteStatement&)> fn) {
     BeMutexHolder _(m_mutex);
-    Utf8String signature;
-    for (auto const& p : checkProps) signature.append(p).append("|");
-    auto cachedStmt = TryGet(CacheKey(classId, WriterOp::Update, signature), checkProps);
+    auto cachedStmt = TryGet(CacheKey(classId, WriterOp::Update));
     if (cachedStmt == nullptr) {
         LOG.errorv("Failed to prepare update statement for class: %s", classId.ToHexStr().c_str());
         return BE_SQLITE_ERROR;
@@ -613,11 +496,9 @@ DbResult MruStatementCache::WithUpdate(ECClassId classId, std::vector<Utf8String
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-DbResult MruStatementCache::WithDelete(ECClassId classId, std::vector<Utf8String> const& checkProps, std::function<DbResult(CachedWriteStatement&)> fn) {
+DbResult MruStatementCache::WithDelete(ECClassId classId, std::function<DbResult(CachedWriteStatement&)> fn) {
     BeMutexHolder _(m_mutex);
-    Utf8String signature;
-    for (auto const& p : checkProps) signature.append(p).append("|");
-    auto cachedStmt = TryGet(CacheKey(classId, WriterOp::Delete, signature), checkProps);
+    auto cachedStmt = TryGet(CacheKey(classId, WriterOp::Delete));
     if (cachedStmt == nullptr) {
         LOG.errorv("Failed to prepare delete statement for class: %s", classId.ToHexStr().c_str());
         return BE_SQLITE_ERROR;
@@ -684,15 +565,19 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
             return binder.BindGuid(guid, IECSqlBinder::MakeCopy::Yes);
         }
 
-        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream && val.isString() && !val.isBinary()) {
+        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream) {
             return ctx.GetECDb().GetImpl().WithSnappyWriter<ECSqlStatus>([&](SnappyToBlob& writer) {
                 ByteStream bs;
-                val.GetBinary(bs);
-                if (SUCCESS != GeomBlobHeader::Compress(bs, writer, bs)) {
+                if (SUCCESS != val.GetBinary(bs)) {
+                    ctx.SetError("Expected binary/base64 for geomstream property (%s)", propertyName);
+                    return ECSqlStatus(BE_SQLITE_ERROR);
+                }
+                ByteStream compressed;
+                if (SUCCESS != GeomBlobHeader::Compress(bs, writer, compressed)) {
                     ctx.SetError("Failed to compress geomstream property (%s)", propertyName);
                     return ECSqlStatus(BE_SQLITE_ERROR);
                 }
-                return binder.BindBlob(bs.GetData(), bs.GetSize(), IECSqlBinder::MakeCopy::Yes);
+                return binder.BindBlob(compressed.GetData(), compressed.GetSize(), IECSqlBinder::MakeCopy::Yes);
             });
         }
 
@@ -1295,8 +1180,7 @@ void Impl::CaptureUniqueConstraintConflict(Options const& options, ClassMapCR cl
     m_conflictDetail["kind"] = "UniqueConstraint";
     auto propsJson = m_conflictDetail["uniqueConstraintProperties"];
     propsJson.toArray();
-    // Reported per root property rather than per column, matching the granularity of the properties reported
-    // for an expectedOldValues mismatch. Several columns of one property can take part in the same index.
+    // Reported per root property rather than per column; several columns of one property can take part in the same index.
     std::vector<Utf8String> rootPropertyNames;
     for (auto leaf : leaves) {
         auto name = GetJsMemberName(leaf->GetPath().Front().GetProperty(), true);
@@ -1451,84 +1335,7 @@ DbResult Impl::Insert(BeJsConst inst, InstanceWriter::InsertOptions const& optio
 }
 
 //----------------------------------------------------------------------------------
-// Reports the (JSON member) names of checkBindings' properties whose current value in the row (classId, id)
-// no longer matches its expected value. If the row itself no longer exists, every checked property is
-// reported as conflicting instead, since there is no more granular difference to compare against.
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
-std::vector<Utf8String> Impl::FindConflictingProperties(BindContext& ctx, ECClassId classId, ECInstanceId id, BeJsConst expectedOldValues, std::vector<CheckPropertyBinding> const& checkBindings) {
-    std::vector<Utf8String> conflicts;
-    auto cls = ctx.GetECDb().Schemas().GetClass(classId);
-    if (cls == nullptr || checkBindings.empty())
-        return conflicts;
-
-    Utf8String existsEcsql;
-    existsEcsql.append("SELECT 1 FROM ").append(cls->GetECSqlName()).append(" WHERE [ECInstanceId] = ?");
-    ECSqlStatement existsStmt;
-    if (ECSqlStatus::Success == existsStmt.Prepare(ctx.GetECDb(), existsEcsql.c_str())) {
-        existsStmt.BindId(1, id);
-        if (existsStmt.Step() != BE_SQLITE_ROW) {
-            for (auto const& binding : checkBindings)
-                conflicts.push_back(binding.m_jsonMemberName);
-            return conflicts;
-        }
-    }
-
-    Utf8String ecsql;
-    for (auto const& binding : checkBindings) {
-        if (!ecsql.empty())
-            ecsql.append(" UNION ALL ");
-        Utf8CP colName = binding.m_propertyMap->GetName().c_str();
-        // Unlike the match in PrepareUpdate/PrepareDelete, this must never evaluate to NULL (e.g. a non-null column
-        // against an expected null), since negating NULL would silently hide the mismatch. Bound as: is-null flag,
-        // is-null flag, expected value.
-        ecsql.append("SELECT '").append(colName).append("' FROM ").append(cls->GetECSqlName())
-            .append(" WHERE [ECInstanceId] = ? AND (([").append(colName).append("] IS NULL AND ? = 0) OR ([")
-            .append(colName).append("] IS NOT NULL AND (? = 1 OR NOT ([").append(colName).append("] = ?))))");
-    }
-
-    ECSqlStatement stmt;
-    if (ECSqlStatus::Success != stmt.Prepare(ctx.GetECDb(), ecsql.c_str()))
-        return conflicts;
-
-    int i = 1;
-    for (auto const& binding : checkBindings) {
-        stmt.BindId(i++, id);
-        auto memberVal = expectedOldValues[binding.m_jsonMemberName.c_str()];
-        int isNull = memberVal.isNull() ? 1 : 0;
-        auto bindStatus = stmt.GetBinder(i++).BindInt(isNull);
-        if (bindStatus.IsSuccess())
-            bindStatus = stmt.GetBinder(i++).BindInt(isNull);
-        if (bindStatus.IsSuccess())
-            bindStatus = BindRootProperty(ctx, *binding.m_propertyMap, stmt.GetBinder(i++), memberVal);
-        if (!bindStatus.IsSuccess())
-            return conflicts;
-    }
-
-    while (stmt.Step() == BE_SQLITE_ROW) {
-        Utf8CP ecName = stmt.GetValueText(0);
-        for (auto const& binding : checkBindings) {
-            if (binding.m_propertyMap->GetName().EqualsIAscii(ecName)) {
-                conflicts.push_back(binding.m_jsonMemberName);
-                break;
-            }
-        }
-    }
-    return conflicts;
-}
-
-//----------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
 DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& options) {
-    std::vector<Utf8String> conflictingProperties;
-    return Update(inst, options, conflictingProperties);
-}
-//----------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
-DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& options, std::vector<Utf8String>& conflictingProperties) {
-    conflictingProperties.clear();
     m_conflictDetail.SetNull();
     BindContext ctx = BindContext(*this, inst, options);
     if (!inst.isObject()) {
@@ -1553,25 +1360,7 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
         return BE_SQLITE_ERROR;
     }
 
-    bool hasCheck = options.HasExpectedOldValues();
-    std::vector<CheckPropertyBinding> checkBindings;
-    std::vector<Utf8String> checkNames;
-    if (hasCheck) {
-        auto cls = m_cache.GetECDb().Schemas().GetClass(classId);
-        auto classMap = cls != nullptr ? m_cache.GetECDb().Schemas().Main().GetClassMap(*cls) : nullptr;
-        if (classMap == nullptr) {
-            ctx.SetError("Failed to resolve class map for expectedOldValues comparison.");
-            return BE_SQLITE_ERROR;
-        }
-        if (!ResolveCheckProperties(ctx, *classMap, options.GetExpectedOldValues(), checkBindings)) {
-            return BE_SQLITE_ERROR;
-        }
-        for (auto const& b : checkBindings) {
-            checkNames.push_back(b.m_propertyMap->GetName());
-        }
-    }
-
-    auto rc = m_cache.WithUpdate(classId, checkNames, [&](CachedWriteStatement& stmt) {
+    auto rc = m_cache.WithUpdate(classId, [&](CachedWriteStatement& stmt) {
         ECSqlStatus bindStatus = ECSqlStatus::Success;
         // m_cache.GetECDb().GetInstanceRepository().Read(ECInstanceKey(classId, id), )
         if (options.GetUseIncrementalUpdate()) {
@@ -1635,22 +1424,6 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
         auto& binder = stmt.GetStatement().GetBinder(stmt.GetInstanceIdParameterIndex());
         binder.BindId(id);
 
-        if (hasCheck) {
-            auto const& checkBinders = stmt.GetCheckBinders();
-            for (size_t i = 0; i < checkBindings.size(); ++i) {
-                auto memberVal = options.GetExpectedOldValues()[checkBindings[i].m_jsonMemberName.c_str()];
-                // Each checked property has two binders (see PrepareUpdate): the first is bound to the
-                // expected value itself; the second is an integer flag (1 if that value is null, else 0).
-                bindStatus = BindRootProperty(ctx, checkBinders[2 * i].GetPropertyMap(), checkBinders[2 * i].GetBinder(), memberVal);
-                if (bindStatus.IsSuccess())
-                    bindStatus = checkBinders[2 * i + 1].GetBinder().BindInt(memberVal.isNull() ? 1 : 0);
-                if (!bindStatus.IsSuccess()) {
-                    ctx.PrependError("Failed to bind expected old value.");
-                    return BE_SQLITE_ERROR;
-                }
-            }
-        }
-
         auto rc = stmt.GetStatement().Step();
         if (rc != BE_SQLITE_DONE) {
             Utf8String sqliteError = m_cache.GetECDb().GetLastError();
@@ -1675,8 +1448,6 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
                 }
                 CaptureUniqueConstraintConflict(options, stmt.GetClassMap(), inst, currentRow, sqliteError, id);
             }
-        } else if (hasCheck && m_cache.GetECDb().GetModifiedRowCount() == 0) {
-            conflictingProperties = FindConflictingProperties(ctx, classId, id, options.GetExpectedOldValues(), checkBindings);
         } else if (m_cache.GetECDb().GetModifiedRowCount() == 0) {
             ctx.SetError("No row was updated. This usually indicates the instance does not exist.");
             return BE_SQLITE_NOTFOUND;
@@ -1690,14 +1461,6 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
 DbResult Impl::Delete(ECInstanceKeyCR key, InstanceWriter::DeleteOptions const& options) {
-    std::vector<Utf8String> conflictingProperties;
-    return Delete(key, options, conflictingProperties);
-}
-//----------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
-DbResult Impl::Delete(ECInstanceKeyCR key, InstanceWriter::DeleteOptions const& options, std::vector<Utf8String>& conflictingProperties) {
-    conflictingProperties.clear();
     m_conflictDetail.SetNull();
     BindContext ctx = BindContext(*this, BeJsDocument::Null(), options);
     if (m_cache.GetECDb().IsReadonly()) {
@@ -1705,43 +1468,9 @@ DbResult Impl::Delete(ECInstanceKeyCR key, InstanceWriter::DeleteOptions const& 
         return BE_SQLITE_READONLY;
     }
 
-    bool hasCheck = options.HasExpectedOldValues();
-    std::vector<CheckPropertyBinding> checkBindings;
-    std::vector<Utf8String> checkNames;
-    if (hasCheck) {
-        auto cls = m_cache.GetECDb().Schemas().GetClass(key.GetClassId());
-        auto classMap = cls != nullptr ? m_cache.GetECDb().Schemas().Main().GetClassMap(*cls) : nullptr;
-        if (classMap == nullptr) {
-            ctx.SetError("Failed to resolve class map for expectedOldValues comparison.");
-            return BE_SQLITE_ERROR;
-        }
-        if (!ResolveCheckProperties(ctx, *classMap, options.GetExpectedOldValues(), checkBindings)) {
-            return BE_SQLITE_ERROR;
-        }
-        for (auto const& b : checkBindings) {
-            checkNames.push_back(b.m_propertyMap->GetName());
-        }
-    }
-
-    auto rc = m_cache.WithDelete(key.GetClassId(), checkNames, [&](CachedWriteStatement& stmt) {
+    auto rc = m_cache.WithDelete(key.GetClassId(), [&](CachedWriteStatement& stmt) {
         auto& binder = stmt.GetStatement().GetBinder(1);
         binder.BindId(key.GetInstanceId());
-
-        if (hasCheck) {
-            auto const& checkBinders = stmt.GetCheckBinders();
-            for (size_t i = 0; i < checkBindings.size(); ++i) {
-                auto memberVal = options.GetExpectedOldValues()[checkBindings[i].m_jsonMemberName.c_str()];
-                // Each checked property has two binders (see PrepareDelete): the first is bound to the
-                // expected value itself; the second is an integer flag (1 if that value is null, else 0).
-                auto bindStatus = BindRootProperty(ctx, checkBinders[2 * i].GetPropertyMap(), checkBinders[2 * i].GetBinder(), memberVal);
-                if (bindStatus.IsSuccess())
-                    bindStatus = checkBinders[2 * i + 1].GetBinder().BindInt(memberVal.isNull() ? 1 : 0);
-                if (!bindStatus.IsSuccess()) {
-                    ctx.PrependError("Failed to bind expected old value.");
-                    return BE_SQLITE_ERROR;
-                }
-            }
-        }
 
         auto rc = stmt.GetStatement().Step();
         if (rc != BE_SQLITE_DONE) {
@@ -1749,8 +1478,6 @@ DbResult Impl::Delete(ECInstanceKeyCR key, InstanceWriter::DeleteOptions const& 
             if (!ctx.HasError()) {
                 ctx.SetError("Failed to delete instance");
             }
-        } else if (hasCheck && m_cache.GetECDb().GetModifiedRowCount() == 0) {
-            conflictingProperties = FindConflictingProperties(ctx, key.GetClassId(), key.GetInstanceId(), options.GetExpectedOldValues(), checkBindings);
         }
         return rc;
     });
@@ -1761,13 +1488,6 @@ DbResult Impl::Delete(ECInstanceKeyCR key, InstanceWriter::DeleteOptions const& 
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
 DbResult Impl::Delete(BeJsConst inst, InstanceWriter::DeleteOptions const& options) {
-    std::vector<Utf8String> conflictingProperties;
-    return Delete(inst, options, conflictingProperties);
-}
-//----------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
-DbResult Impl::Delete(BeJsConst inst, InstanceWriter::DeleteOptions const& options, std::vector<Utf8String>& conflictingProperties) {
     BindContext ctx = BindContext(*this, inst, options);
     if (!inst.isObject()) {
         ctx.SetError("Expected instance to be of type object");
@@ -1784,7 +1504,7 @@ DbResult Impl::Delete(BeJsConst inst, InstanceWriter::DeleteOptions const& optio
         ctx.SetError("Failed to get ECInstanceId/id and ECClassId/className/classFullName.");
         return BE_SQLITE_ERROR;
     }
-    return Delete(key, options, conflictingProperties);
+    return Delete(key, options);
 }
 
 //----------------------------------------------------------------------------------
@@ -1838,33 +1558,14 @@ DbResult InstanceWriter::Update(BeJsConst inst, UpdateOptions const& options) {
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-DbResult InstanceWriter::Update(BeJsConst inst, UpdateOptions const& options, std::vector<Utf8String>& conflictingProperties) {
-    return m_pImpl->Update(inst, options, conflictingProperties);
-}
-
-//----------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
 DbResult InstanceWriter::Delete(BeJsConst inst, DeleteOptions const& options) {
     return m_pImpl->Delete(inst, options);
 }
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-DbResult InstanceWriter::Delete(BeJsConst inst, DeleteOptions const& options, std::vector<Utf8String>& conflictingProperties) {
-    return m_pImpl->Delete(inst, options, conflictingProperties);
-}
-//----------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
 DbResult InstanceWriter::Delete(ECInstanceKeyCR key, DeleteOptions const& options) {
     return m_pImpl->Delete(key, options);
-}
-//----------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+-
-DbResult InstanceWriter::Delete(ECInstanceKeyCR key, DeleteOptions const& options, std::vector<Utf8String>& conflictingProperties) {
-    return m_pImpl->Delete(key, options, conflictingProperties);
 }
 //----------------------------------------------------------------------------------
 // @bsimethod
