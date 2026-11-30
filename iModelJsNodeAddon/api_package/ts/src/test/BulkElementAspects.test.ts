@@ -332,6 +332,19 @@ describe("bulk element aspects", () => {
       expect(ids.map((id) => readAspect(id).className)).to.deep.equal([multiClass, multiClass]);
       expect(calls.filter((c) => c.method === "onInsert").map((c) => c.className)).to.deep.equal([multiClass, multiClass]);
     });
+
+    it("ignores a __proto__ key in the props", () => {
+      const e1 = insertOwner();
+      const props = multiProps(e1, "a");
+      Object.defineProperty(props, "__proto__", { value: { className: "Bad.Nope", intProp: 7 }, enumerable: true, writable: true, configurable: true });
+      const [id] = db.insertElementAspects([props]);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "a" });
+
+      const update = { ...multiProps(e1, "b"), id };
+      Object.defineProperty(update, "__proto__", { value: { className: "Bad.Nope", intProp: 8 }, enumerable: true, writable: true, configurable: true });
+      db.updateElementAspects([update]);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "b" });
+    });
   });
 
   describe("updateElementAspects", () => {

@@ -935,13 +935,14 @@ struct AspectBatch {
     }
 };
 
-// Copies the own properties of obj except those in skip.
+// Copies the properties of obj except those in skip. A "__proto__" key is also skipped, because setting it would change
+// the copy's prototype, and the writer would then read the members the copy inherits.
 Napi::Object copyProps(Napi::Object obj, std::initializer_list<Utf8CP> skip) {
     auto copy = Napi::Object::New(obj.Env());
     Napi::Array names = obj.GetPropertyNames();
     for (uint32_t i = 0; i < names.Length(); ++i) {
         Utf8String name = names.Get(i).ToString().Utf8Value();
-        if (std::none_of(skip.begin(), skip.end(), [&](Utf8CP s) { return name.Equals(s); }))
+        if (!name.Equals("__proto__") && std::none_of(skip.begin(), skip.end(), [&](Utf8CP s) { return name.Equals(s); }))
             copy.Set(name.c_str(), obj.Get(name.c_str()));
     }
     return copy;
