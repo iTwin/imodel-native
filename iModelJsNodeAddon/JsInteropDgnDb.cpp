@@ -1112,7 +1112,7 @@ void JsInterop::DeleteElementAspects(DgnDbR db, Napi::Array input) {
 
         auto hookArg = batch.MakeHookArg(*owner);
         hookArg.Set("aspectId", Napi::String::New(input.Env(), aspectId.ToHexStr().c_str()));
-        hookArg.Set("element", Napi::String::New(input.Env(), owner->GetElementId().ToHexStr().c_str()));
+        hookArg.Set("elementId", Napi::String::New(input.Env(), owner->GetElementId().ToHexStr().c_str()));
         db.CallJsHandlerMethod(classId, "onDelete", hookArg);
 
         batch.Processed(owner->GetElementId(), classId, hookArg, [&batch, &writer, classId, aspectId]() {
