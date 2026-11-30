@@ -972,8 +972,10 @@ Napi::Array JsInterop::InsertElementAspects(DgnDbR db, Napi::Array input) {
         bool isUnique = aspectClass.Is(BIS_ECSCHEMA_NAME, BIS_CLASS_ElementUniqueAspect);
 
         // Write the owner with its relationship class, because the writer binds a null relationship class unless it is given
-        // one. Like the single-aspect insert, the EC name "Element" is accepted for the owner and is not written.
-        Napi::Object row = copyProps(obj, {json_element(), "Element"});
+        // one. Like the single-aspect insert, the EC name "Element" is accepted for the owner and is not written. Write the
+        // validated class, since the writer prefers className and a handler may have changed the props.
+        Napi::Object row = copyProps(obj, {json_element(), "Element", DgnElement::json_classFullName(), "className"});
+        row.Set(DgnElement::json_classFullName(), Napi::String::New(input.Env(), aspectClass.GetFullName()));
         auto element = Napi::Object::New(input.Env());
         element.Set("id", Napi::String::New(input.Env(), related.m_id.ToHexStr().c_str()));
         if (ECClassCP relClass = related.m_relClassId.IsValid() ? db.Schemas().GetClass(related.m_relClassId) : nullptr)

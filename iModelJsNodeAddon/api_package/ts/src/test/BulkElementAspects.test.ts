@@ -317,6 +317,21 @@ describe("bulk element aspects", () => {
       db.updateElementAspects([{ ...multiProps(e1, "m-new"), id, Element: { id: e2 } } as TestAspectProps]);
       expect(readAspect(id)).to.deep.include({ element: e1, strProp: "m-new" });
     });
+
+    it("writes the class from classFullName, ignoring className and changes made by onInsert", () => {
+      const e1 = insertOwner();
+      const { mockJsDb, calls } = makeMockJsDb(undefined, (c) => {
+        if (c.method === "onInsert")
+          c.arg.props.classFullName = derivedMultiClass;
+      });
+      db.setIModelDb(mockJsDb);
+      const ids = db.insertElementAspects([
+        { ...multiProps(e1, "a"), className: derivedMultiClass } as TestAspectProps,
+        multiProps(e1, "b"),
+      ]);
+      expect(ids.map((id) => readAspect(id).className)).to.deep.equal([multiClass, multiClass]);
+      expect(calls.filter((c) => c.method === "onInsert").map((c) => c.className)).to.deep.equal([multiClass, multiClass]);
+    });
   });
 
   describe("updateElementAspects", () => {
