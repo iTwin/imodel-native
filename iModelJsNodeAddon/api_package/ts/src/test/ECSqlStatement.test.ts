@@ -239,13 +239,13 @@ describe("ECSqlStatement", () => {
         SELECT 0, 'child', level + 1 FROM tree WHERE level < 1
       )
       SELECT authoringId, label, level FROM tree ORDER BY level`;
-    for (const useJsName of [false, true]) {
+    for (const useJsNames of [false, true]) {
       assert.equal(stmt.prepare(db, query).status, DbResult.BE_SQLITE_OK);
       assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
       const rootId = stmt.getValue(0).getId();
-      assert.deepEqual(stmt.toRow({ useJsName }).data, [rootId, "root", 0]);
+      assert.deepEqual(stmt.toRow({ useJsNames }).data, [rootId, "root", 0]);
       assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
-      assert.deepEqual(stmt.toRow({ useJsName }).data, [0, "child", 1]);
+      assert.deepEqual(stmt.toRow({ useJsNames }).data, [0, "child", 1]);
       assert.equal(stmt.step(), DbResult.BE_SQLITE_DONE);
       stmt.dispose();
     }
