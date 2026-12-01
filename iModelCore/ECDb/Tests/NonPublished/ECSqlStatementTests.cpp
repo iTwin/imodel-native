@@ -14230,6 +14230,8 @@ TEST_F(ECSqlStatementTestFixture, ExtendedCast_SyntaxAndSpecialNames)
 
     EXPECT_EQ(ECSqlStatus::Success, h.PrepareStatus("SELECT CAST(1 AS Id)")) << h.LastIssue();
     EXPECT_EQ(ECSqlStatus::Success, h.PrepareStatus("SELECT CAST(1 AS ClassName)")) << h.LastIssue();
+    EXPECT_EQ(ECSqlStatus::InvalidECSql, h.PrepareStatus("SELECT CAST(1 AS ClassName[])")) << h.LastIssue();
+    EXPECT_EQ(ECSqlStatus::InvalidECSql, h.PrepareStatus("SELECT ?::ClassName[]")) << h.LastIssue();
     EXPECT_EQ(ECSqlStatus::Success, h.PrepareStatus("SELECT CAST(? AS INTEGER)")) << h.LastIssue();
 
     EXPECT_STREQ("7", h.Text("SELECT CAST(7.9 AS INTEGER)").c_str());
@@ -14343,6 +14345,9 @@ TEST_F(ECSqlStatementTestFixture, ExtendedCast_SyntaxAndPrimitives)
     // DATE drops the time of day
     EXPECT_STREQ("y", h.Text("SELECT IIF(CAST('2020-01-02T03:04:05' AS DATE) = DATE '2020-01-02', 'y', 'n')").c_str());
     EXPECT_STREQ("y", h.Text("SELECT IIF(CAST(TIMESTAMP '2020-01-02T23:59:59' AS DATE) = DATE '2020-01-02', 'y', 'n')").c_str());
+    EXPECT_STREQ("y", h.Text("SELECT IIF(TIMESTAMP '2020-01-02T23:59:59'::DATE = DATE '2020-01-02', 'y', 'n')").c_str());
+    EXPECT_TRUE(h.Text("SELECT DATE '2020-01-02'::TEXT").StartsWith("2020-01-02"));
+    EXPECT_EQ(ECSqlStatus::Success, h.PrepareStatus("SELECT CURRENT_TIMESTAMP::DATE, CURRENT_DATE::TEXT")) << h.LastIssue();
         {
         ECSqlStatement stmt;
         ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT IIF(CAST(? AS DATE) = DATE '2020-01-02', 'y', 'n')")) << h.LastIssue();
@@ -14562,6 +14567,8 @@ TEST_F(ECSqlStatementTestFixture, ExtendedCast_ECDataToText)
                     <ECProperty propertyName="Bin" typeName="binary" />
                     <ECStructProperty propertyName="S" typeName="Inner" />
                     <ECArrayProperty propertyName="IntArr" typeName="int" />
+                    <ECArrayProperty propertyName="GuidArr" typeName="binary" extendedTypeName="BeGuid" />
+                    <ECArrayProperty propertyName="IdArr" typeName="long" extendedTypeName="Id" />
                     <ECStructArrayProperty propertyName="SArr" typeName="Inner" />
                     <ECNavigationProperty propertyName="Parent" relationshipName="ParentHasChildren" direction="Backward" />
               </ECEntityClass>
@@ -14679,6 +14686,27 @@ TEST_F(ECSqlStatementTestFixture, ExtendedCast_ECDataToText)
 
     // struct/point to text through a derived table
     EXPECT_STREQ(R"({"X":1.0,"Y":2.0})", h.Text("SELECT t FROM (SELECT P2D::TEXT t FROM ts.Child WHERE P2D IS NOT NULL)").c_str());
+
+    // array casts with special targets (Guid[], Id[]) pass through rather than calling scalar cast functions
+        {
+        BeGuid guid;
+        ASSERT_EQ(SUCCESS, guid.FromString("407bfa18-944d-11ee-b9d1-0242ac120002"));
+        ECSqlStatement updStmt;
+        ASSERT_EQ(ECSqlStatus::Success, updStmt.Prepare(m_ecdb, "UPDATE ts.Child SET GuidArr = ?, IdArr = ? WHERE P2D IS NOT NULL")) << h.LastIssue();
+        ASSERT_EQ(ECSqlStatus::Success, updStmt.GetBinder(1).AddArrayElement().BindGuid(guid, IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(ECSqlStatus::Success, updStmt.GetBinder(2).AddArrayElement().BindId(parentKey.GetInstanceId()));
+        ASSERT_EQ(BE_SQLITE_DONE, updStmt.Step());
+
+        ECSqlStatement arrStmt;
+        ASSERT_EQ(ECSqlStatus::Success, arrStmt.Prepare(m_ecdb, "SELECT GuidArr::Guid[], (SELECT IdArr FROM ts.Child WHERE IdArr IS NOT NULL)::Id[] FROM ts.Child WHERE GuidArr IS NOT NULL")) << h.LastIssue();
+        ASSERT_EQ(BE_SQLITE_ROW, arrStmt.Step());
+        ASSERT_FALSE(arrStmt.IsValueNull(0));
+        ASSERT_EQ(1, arrStmt.GetValue(0).GetArrayLength());
+        EXPECT_EQ(guid, (*arrStmt.GetValue(0).GetArrayIterable().begin()).GetGuid());
+        ASSERT_FALSE(arrStmt.IsValueNull(1));
+        ASSERT_EQ(1, arrStmt.GetValue(1).GetArrayLength());
+        EXPECT_EQ(parentKey.GetInstanceId(), (*arrStmt.GetValue(1).GetArrayIterable().begin()).GetId<ECInstanceId>());
+        }
 
     // unsupported
     EXPECT_EQ(ECSqlStatus::InvalidECSql, h.PrepareStatus("SELECT P2D::Point3d FROM ts.Child")) << h.LastIssue();
@@ -14859,6 +14887,15 @@ TEST_F(ECSqlStatementTestFixture, ExtendedCast_CteWhereAndPredicates)
     EXPECT_STREQ("0", h.Text("SELECT COUNT(*) FROM meta.ECClassDef c WHERE c.ECInstanceId::ClassName = 'ffo:ss'").c_str());
     EXPECT_STREQ(all.c_str(), h.Text("SELECT COUNT(*) FROM meta.ECClassDef WHERE ECInstanceId::ClassName <> 'x:y'").c_str());
     EXPECT_STREQ("1", h.Text("SELECT COUNT(*) FROM meta.ECClassDef WHERE ECInstanceId::ClassName IN ('ECDbMeta:ECClassDef', 'x:y')").c_str());
+    EXPECT_STREQ("1", h.Text("SELECT COUNT(*) FROM meta.ECClassDef WHERE Name LIKE 'ECClassDef'::TEXT").c_str());
+    EXPECT_STREQ("1", h.Text("SELECT COUNT(*) FROM meta.ECClassDef WHERE Name LIKE Name::TEXT AND Name = 'ECClassDef'").c_str());
+        {
+        ECSqlStatement likeStmt;
+        ASSERT_EQ(ECSqlStatus::Success, likeStmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM meta.ECClassDef WHERE Name LIKE ?::TEXT")) << h.LastIssue();
+        ASSERT_EQ(ECSqlStatus::Success, likeStmt.BindText(1, "ECClassDef", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(BE_SQLITE_ROW, likeStmt.Step());
+        EXPECT_EQ(1, likeStmt.GetValueInt(0));
+        }
     EXPECT_STREQ("3", h.Text("SELECT COUNT(*) FROM meta.ECClassDef WHERE ECInstanceId::LONG BETWEEN 1 AND 3").c_str());
     EXPECT_STREQ("1", h.Text("SELECT COUNT(*) FROM meta.ECClassDef WHERE ECInstanceId IN (SELECT 1::Id)").c_str());
     EXPECT_STREQ(all.c_str(), h.Text("SELECT COUNT(*) FROM meta.ECClassDef WHERE EXISTS (SELECT 1 FROM meta.ECSchemaDef WHERE '1'::INTEGER = 1)").c_str());

@@ -2816,7 +2816,7 @@ BentleyStatus ECSqlParser::ParseLikePredicate(std::unique_ptr<BooleanExp>& exp, 
 BentleyStatus ECSqlParser::ParseLikePredicatePart2(std::unique_ptr<ComputedExp>& exp, BooleanSqlOperator& likeOperator, OSQLParseNode const* parseNode) const
     {
     //character_like_predicate_part_2: sql_not SQL_TOKEN_LIKE string_value_exp opt_escape
-    //other_like_predicate_part_2: sql_not SQL_TOKEN_LIKE value_exp_primary opt_escape
+    //other_like_predicate_part_2: sql_not SQL_TOKEN_LIKE num_primary opt_escape
     if (!SQL_ISRULE(parseNode, character_like_predicate_part_2) && !SQL_ISRULE(parseNode, other_like_predicate_part_2))
         {
         BeAssert(false && "Invalid grammar. Expecting character_like_predicate_part_2 or other_like_predicate_part_2");
@@ -3695,6 +3695,13 @@ BentleyStatus ECSqlParser::ParseValueExp(std::unique_ptr<ValueExp>& valueExp, OS
                     return ParseConcatenation(valueExp, parseNode);
                 case OSQLParseNode::datetime_value_exp:
                     return ParseDatetimeValueExp(valueExp, parseNode);
+                case OSQLParseNode::datetime_primary:
+                    {
+                    OSQLParseNode const* valueFctNode = parseNode->getByRule(OSQLParseNode::datetime_value_fct);
+                    if (valueFctNode == nullptr)
+                        return ERROR;
+                    return ParseDatetimeValueFct(valueExp, *valueFctNode);
+                    }
                 case OSQLParseNode::factor:
                     return ParseFactor(valueExp, parseNode);
                 case OSQLParseNode::aggregate_fct:

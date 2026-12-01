@@ -741,7 +741,13 @@ BentleyStatus CastExp::ResolveTargetType(ECSqlParseContext& ctx)
                     SetTypeInfo(ECSqlTypeInfo::CreatePrimitive(ECN::PRIMITIVETYPE_Long, m_castTargetIsArray, extendedTypeName));
                     return SUCCESS;
                 case SpecialTarget::ClassName:
-                    SetTypeInfo(ECSqlTypeInfo::CreatePrimitive(ECN::PRIMITIVETYPE_String, m_castTargetIsArray));
+                    if (m_castTargetIsArray)
+                        {
+                        ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECSQL, ECDbIssueId::ECDb_0267,
+                            "Invalid CAST target type '%s[]'. ClassName cannot be an array type.", m_castTargetTypeName.c_str());
+                        return ERROR;
+                        }
+                    SetTypeInfo(ECSqlTypeInfo::CreatePrimitive(ECN::PRIMITIVETYPE_String));
                     return SUCCESS;
                 case SpecialTarget::Json:
                     SetTypeInfo(ECSqlTypeInfo::CreatePrimitive(ECN::PRIMITIVETYPE_String, m_castTargetIsArray, extendedTypeName));

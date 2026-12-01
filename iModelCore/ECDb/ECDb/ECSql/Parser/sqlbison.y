@@ -1143,7 +1143,7 @@ character_like_predicate_part_2:
         }
     ;
 other_like_predicate_part_2:
-    sql_not SQL_TOKEN_LIKE value_exp_primary opt_escape
+    sql_not SQL_TOKEN_LIKE num_primary opt_escape
         {
             $$ = SQL_NEW_RULE; // like_predicate: rule 1
             $$->append($1);
@@ -2209,6 +2209,13 @@ postfix_cast_spec:
             $$->append($3);
         }
     |   char_primary SQL_DOUBLE_COLON cast_target
+        {
+            $$ = SQL_NEW_RULE;
+            $$->append($1);
+            $$->append($2);
+            $$->append($3);
+        }
+    |   datetime_primary SQL_DOUBLE_COLON cast_target
         {
             $$ = SQL_NEW_RULE;
             $$->append($1);

@@ -835,6 +835,9 @@ ECSqlStatus ECSqlExpPreparer::PrepareCastExp(NativeSqlBuilder::List& nativeSqlSn
         return ECSqlStatus::Success;
         };
 
+    if (targetType.IsStruct() || targetType.IsArray())
+        return passThrough();
+
     Utf8StringCR first = operandSnippets[0].GetSql();
     Utf8String sql;
     // Computed values can be text or integral reals even when typed as integers (e.g. compound selects), so they are converted.
@@ -876,7 +879,7 @@ ECSqlStatus ECSqlExpPreparer::PrepareCastExp(NativeSqlBuilder::List& nativeSqlSn
 
     const bool isDateOnlyTarget = targetType.IsDateTime() && targetType.GetDateTimeInfo().IsValid() && targetType.GetDateTimeInfo().GetComponent() == DateTime::Component::Date;
     // Enum parameters still need membership validation and DATE parameters truncation after binding.
-    if ((isParameter && !targetType.IsEnum() && !isDateOnlyTarget) || targetType.IsStruct() || targetType.IsArray())
+    if (isParameter && !targetType.IsEnum() && !isDateOnlyTarget)
         return passThrough();
 
     BeAssert(targetType.IsPrimitive());
