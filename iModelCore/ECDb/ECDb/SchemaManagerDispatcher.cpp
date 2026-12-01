@@ -13,7 +13,7 @@ Utf8String ECSchemaOwnershipClaimAppData::s_key = "ecdb.owned_by";
 /*---------------------------------------------------------------------------------------
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-BentleyStatus MainSchemaManager::UpdateDbSchema(bool doNotTrackDDLChanges, DbMapValidationMode validationMode) const{
+BentleyStatus MainSchemaManager::UpdateDbSchema(bool doNotTrackDDLChanges, DbMapValidationMode validationMode, bool repopulateCacheTables) const{
     ECDB_PERF_LOG_SCOPE("Updating sqlite schema");
     STATEMENT_DIAGNOSTICS_LOGCOMMENT("Begin MainSchemaManager::UpdateDbSchema");
 
@@ -25,7 +25,7 @@ BentleyStatus MainSchemaManager::UpdateDbSchema(bool doNotTrackDDLChanges, DbMap
     m_ecdb.ClearECDbCache();
     m_ecdb.GetImpl().RefreshProfileVersion();
 
-    if (SUCCESS != mainDisp.RepopulateCacheTables()) {
+    if (repopulateCacheTables && SUCCESS != mainDisp.RepopulateCacheTables()) {
         return ERROR;
     }
 
@@ -72,9 +72,14 @@ ECSchemaPtr VirtualSchemaManager::_LocateSchema(SchemaKeyR key, SchemaMatchType 
 /*---------------------------------------------------------------------------------------
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-BentleyStatus VirtualSchemaManager::AddAndValidateVirtualSchema(Utf8StringCR schemaXml, bool validate) const{
+BentleyStatus VirtualSchemaManager::AddAndValidateVirtualSchema(Utf8StringCR schemaXml, bool validate, bool createConversionContext) const{
    // BeMutexHolder lock(m_ecdb.GetImpl().GetMutex());
-    auto readerContext = ECSchemaReadContext::CreateContext();
+    struct BuiltInSchemaReadContext final : ECSchemaReadContext {
+        BuiltInSchemaReadContext() : ECSchemaReadContext(nullptr, false, false) {}
+    };
+    ECSchemaReadContextPtr readerContext = createConversionContext
+        ? ECSchemaReadContext::CreateContext()
+        : new BuiltInSchemaReadContext();
     readerContext->AddSchemaLocater(const_cast<VirtualSchemaManager&>(*this));
     ECSchemaPtr schema;
     if (ECN::ECSchema::ReadFromXmlString(schema, schemaXml.c_str(), *readerContext) != SchemaReadStatus::Success) {
@@ -167,7 +172,8 @@ void VirtualSchemaManager::AddECDbVirtualSchema() const{
             <ECCustomAttributeClass typeName="VirtualSchema" modifier="Sealed" appliesTo="Schema"/>
             <ECCustomAttributeClass typeName="AnyPrimitiveType" modifier="Sealed" appliesTo="PrimitiveProperty"/>
         </ECSchema>)xml";
-    if (AddAndValidateVirtualSchema(schemaXml, false) != SUCCESS) {
+    // Embedded schemas need no legacy conversion or conversion-schema filesystem searches.
+    if (AddAndValidateVirtualSchema(schemaXml, false, false) != SUCCESS) {
         throw std::runtime_error("unable to load ECDbVirtual schema");
     }
 }
@@ -211,7 +217,7 @@ void VirtualSchemaManager::AddSystemVirtualSchemas() const{
                 <ECProperty propertyName="path" typeName="string"/>
             </ECEntityClass>
         </ECSchema>)xml";
-    if (Add(schemaXml) != SUCCESS) {
+    if (AddAndValidateVirtualSchema(schemaXml, true, false) != SUCCESS) {
         throw std::runtime_error("unable to load json1 schema");
     }
 }
@@ -309,7 +315,14 @@ ECClassCP VirtualSchemaManager::FindClass(Utf8StringCR className, size_t& number
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
 BentleyStatus VirtualSchemaManager::Add(Utf8StringCR schemaXml) const{
-    return AddAndValidateVirtualSchema(schemaXml, true);
+    return AddAndValidateVirtualSchema(schemaXml, true, true);
+}
+
+/*---------------------------------------------------------------------------------------
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+BentleyStatus VirtualSchemaManager::AddBuiltIn(Utf8StringCR schemaXml) const{
+    return AddAndValidateVirtualSchema(schemaXml, true, false);
 }
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -1030,7 +1043,14 @@ Nullable<ECDerivedClassesList> TableSpaceSchemaManager::GetAllDerivedClasses(ECN
         return nullptr;
         }
 
-    return Nullable<ECDerivedClassesList>(m_reader.GetAllDerivedClasses(id));
+    ECDerivedClassesList derivedClasses;
+    if (SUCCESS != m_reader.GetAllDerivedClasses(derivedClasses, id))
+        {
+        LOG.errorv("SchemaManager::GetAllDerivedClasses failed for ECClass %s. Its subclasses could not be loaded.", baseClass.GetFullName());
+        return nullptr;
+        }
+
+    return Nullable<ECDerivedClassesList>(derivedClasses);
     }
 
 //---------------------------------------------------------------------------------------
@@ -1560,6 +1580,13 @@ SchemaImportResult MainSchemaManager::MapSchemas(SchemaImportContext& ctx, bvect
     }
 #endif
 
+    // Instances of a class need a row in each overflow table it maps a property to. Insert any
+    // that are missing before the data transform: it moves remapped values into these rows, and
+    // would otherwise clear values that it found no row to move into.
+    if (ctx.MaintainsDataTables() && BE_SQLITE_OK != UpgradeExistingECInstancesWithNewPropertiesMapToOverflowTable(m_ecdb, nullptr)){
+        return failedToMap();
+    }
+
     if (!ctx.GetDataTransform().IsEmpty()) {
         if (!ctx.AllowDataTransform()) {
             ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0590, "Import ECSchema failed. Data transform is required which is rejected by default unless explicitly allowed.");
@@ -1573,10 +1600,6 @@ SchemaImportResult MainSchemaManager::MapSchemas(SchemaImportContext& ctx, bvect
         if (BE_SQLITE_OK != ctx.GetDataTransform().Execute(m_ecdb)) {
             return failedToMap();
         }
-    }
-
-    if (ctx.MaintainsDataTables() && BE_SQLITE_OK != UpgradeExistingECInstancesWithNewPropertiesMapToOverflowTable(m_ecdb, nullptr)){
-        return failedToMap();
     }
 
     // Persisted mappings must be reloaded after mapping and data transforms complete.
@@ -1844,7 +1867,11 @@ ClassMappingStatus MainSchemaManager::MapDerivedClasses(SchemaImportContext& ctx
     {
     const bool baseClassIsMixin = baseClass.IsEntityClass() && baseClass.GetEntityClassCP()->IsMixin();
 
-    for (ECClassCP derivedClass : baseClass.GetDerivedClasses())
+    // Iterate a copy: mapping a derived class can lazily load more subclasses of baseClass
+    // (e.g. via navigation property relationship constraints), which appends to and may
+    // reallocate baseClass's derived class list.
+    const ECDerivedClassesList derivedClasses = baseClass.GetDerivedClasses();
+    for (ECClassCP derivedClass : derivedClasses)
         {
         const bool derivedIsMixin = derivedClass->IsEntityClass() && derivedClass->GetEntityClassCP()->IsMixin();
         //Only map mixin hierarchy but stop if you find a non-mixin class.
@@ -2669,6 +2696,17 @@ BentleyStatus MainSchemaManager::SaveDbSchema(SchemaImportContext& ctx) const
             }
         }
 
+    for (auto& kvPair : m_classMapDictionary)
+        {
+        ClassMap& classMap = *kvPair.second;
+        if (SUCCESS != classMap.SaveUnpersistedInheritedPropertyMaps())
+            {
+            Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0290,
+                "Failed to save the inherited property maps of ECClass %s: %s", classMap.GetClass().GetFullName(), m_ecdb.GetLastError().c_str());
+            return ERROR;
+            }
+        }
+
     m_lightweightCache.Clear();
     return SUCCESS;
     }
@@ -2706,6 +2744,21 @@ BentleyStatus MainSchemaManager::RepopulateCacheTables() const
     if (SUCCESS != DbSchemaPersistenceManager::RepopulateClassHasTableCacheTable(m_ecdb))
         {
         LOG.error("Failed to repopulate ECDb's cache table '" TABLE_ClassHasTablesCache "'.");
+        return ERROR;
+        }
+
+    return SUCCESS;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+BentleyStatus MainSchemaManager::ClearCacheTables() const
+    {
+    BeMutexHolder lock(m_mutex);
+    if (SUCCESS != DbSchemaPersistenceManager::ClearCacheTables(m_ecdb))
+        {
+        LOG.error("Failed to clear ECDb's cache tables '" TABLE_ClassHierarchyCache "' and '" TABLE_ClassHasTablesCache "'.");
         return ERROR;
         }
 
@@ -2770,7 +2823,9 @@ void MainSchemaManager::GatherRootClasses(
 //---------------------------------------------------------------------------------------
 DbResult ECDbModule::_OnRegister() {
     auto& vm = GetECDb().Schemas().Main().GetVirtualSchemaManager();
-    if (SUCCESS != vm.Add(m_ecSchema)) {
+    // Only internal modules (see friends of ECDbModule) set this; names do not establish trust.
+    const BentleyStatus status = m_hasBuiltInSchema ? vm.AddBuiltIn(m_ecSchema) : vm.Add(m_ecSchema);
+    if (SUCCESS != status) {
         return BE_SQLITE_ERROR;
     }
     return BE_SQLITE_OK;

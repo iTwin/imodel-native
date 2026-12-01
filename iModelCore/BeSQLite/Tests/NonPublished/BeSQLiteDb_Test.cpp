@@ -4,6 +4,8 @@
 *--------------------------------------------------------------------------------------------*/
 #include "BeSQLiteNonPublishedTests.h"
 #include "BeSQLite/ChangeSet.h"
+#include "BeSQLite/ChangesetFile.h"
+#include <cstring>
 #include <map>
 #include <vector>
 //---------------------------------------------------------------------------------------
@@ -892,6 +894,160 @@ TEST(BeSQLiteDb, AssignBriefcaseId)
     EXPECT_TRUE(newId == db.GetBriefcaseId());
     }
 
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST(BeSQLiteDb, SetChangeTrackerVeto)
+    {
+    struct CountingChangeTracker : ChangeTracker
+        {
+        int m_commitCount = 0;
+        explicit CountingChangeTracker(Utf8CP name) : ChangeTracker(name) {}
+        OnCommitStatus _OnCommit(bool isCommit, Utf8CP operation) override
+            {
+            ++m_commitCount;
+            return OnCommitStatus::Commit;
+            }
+        };
+
+    struct GuardedTrackerDb : Db
+        {
+        bool m_rejectChanges = false;
+        int m_changingCalls = 0;
+        DbResult _OnChangeTrackerChanging(ChangeTracker* tracker) override
+            {
+            ++m_changingCalls;
+            return m_rejectChanges ? BE_SQLITE_ERROR : BE_SQLITE_OK;
+            }
+        };
+
+    GuardedTrackerDb guardedDb;
+    Db& db = guardedDb;
+
+    RefCountedPtr<CountingChangeTracker> tracker1 = new CountingChangeTracker("Tracker1");
+    RefCountedPtr<CountingChangeTracker> tracker2 = new CountingChangeTracker("Tracker2");
+
+    // Closed Db must reject SetChangeTracker before invoking the virtual hook.
+    EXPECT_EQ(BE_SQLITE_ERROR_NOTOPEN, db.SetChangeTracker(tracker1.get()));
+    EXPECT_EQ(0, guardedDb.m_changingCalls);
+
+    ASSERT_EQ(BE_SQLITE_OK, SetupDb(db, L"setchangetrackerveto.db"));
+    ASSERT_EQ(BE_SQLITE_OK, db.SetChangeTracker(tracker1.get()));
+    EXPECT_EQ(1, guardedDb.m_changingCalls);
+
+    // Re-setting the same tracker is a no-op and does not invoke _OnChangeTrackerChanging.
+    guardedDb.m_rejectChanges = true;
+    EXPECT_EQ(BE_SQLITE_OK, db.SetChangeTracker(tracker1.get()));
+    EXPECT_EQ(1, guardedDb.m_changingCalls);
+
+    // Vetoing replacement with another tracker or nullptr preserves tracker1.
+    EXPECT_EQ(BE_SQLITE_ERROR, db.SetChangeTracker(tracker2.get()));
+    EXPECT_EQ(2, guardedDb.m_changingCalls);
+    EXPECT_EQ(BE_SQLITE_ERROR, db.SetChangeTracker(nullptr));
+    EXPECT_EQ(3, guardedDb.m_changingCalls);
+
+    ASSERT_EQ(BE_SQLITE_OK, db.SaveChanges());
+    EXPECT_EQ(1, tracker1->m_commitCount);
+    EXPECT_EQ(0, tracker2->m_commitCount);
+
+    guardedDb.m_rejectChanges = false;
+    ASSERT_EQ(BE_SQLITE_OK, db.SetChangeTracker(nullptr));
+    db.CloseDb();
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST(BeSQLiteDb, ResetBriefcaseIdFailureContracts)
+    {
+    struct GuardedBriefcaseIdDb : Db
+        {
+        DbResult m_validateResult = BE_SQLITE_OK;
+        int m_validateCalls = 0;
+        int m_beforeCalls = 0;
+        int m_afterCalls = 0;
+
+        DbResult _ValidateBriefcaseIdChange(BeBriefcaseId newId) override
+            {
+            ++m_validateCalls;
+            return m_validateResult;
+            }
+        void _OnBeforeSetBriefcaseId(BeBriefcaseId newId) override { ++m_beforeCalls; }
+        void _OnAfterSetBriefcaseId() override { ++m_afterCalls; }
+        };
+
+    GuardedBriefcaseIdDb guardedDb;
+    Db& db = guardedDb;
+    ASSERT_EQ(BE_SQLITE_OK, SetupDb(db, L"resetbriefcaseidfailures.db"));
+    Utf8String dbPath(db.GetDbFileName());
+
+    BeBriefcaseId const initialId = BeBriefcaseId(BeBriefcaseId::FirstValidBriefcaseId());
+    BeBriefcaseId const nextId = BeBriefcaseId(initialId.GetValue() + 1);
+    ASSERT_EQ(BE_SQLITE_OK, db.ResetBriefcaseId(initialId));
+    ASSERT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl("CREATE TABLE TestItems(Id INTEGER PRIMARY KEY)"));
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl("CREATE TABLE TestParents(Id INTEGER PRIMARY KEY)"));
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl("CREATE TABLE TestChildren(ParentId INTEGER REFERENCES TestParents(Id) DEFERRABLE INITIALLY DEFERRED)"));
+    ASSERT_EQ(BE_SQLITE_OK, db.SaveChanges());
+
+    // 1. Virtual veto rejects the change before committing pending changes.
+    guardedDb.m_validateCalls = 0;
+    guardedDb.m_beforeCalls = 0;
+    guardedDb.m_afterCalls = 0;
+    guardedDb.m_validateResult = BE_SQLITE_ERROR;
+
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteSql("INSERT INTO TestItems(Id) VALUES(1)"));
+    EXPECT_EQ(BE_SQLITE_ERROR, db.ResetBriefcaseId(nextId));
+    EXPECT_EQ(1, guardedDb.m_validateCalls);
+    EXPECT_EQ(0, guardedDb.m_beforeCalls);
+    EXPECT_EQ(0, guardedDb.m_afterCalls);
+    EXPECT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+
+    {
+    Db reader;
+    ASSERT_EQ(BE_SQLITE_OK, reader.OpenBeSQLiteDb(dbPath.c_str(), Db::OpenParams(Db::OpenMode::Readonly)));
+    Statement stmt;
+    ASSERT_EQ(BE_SQLITE_OK, stmt.Prepare(reader, "SELECT COUNT(*) FROM TestItems"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(0, stmt.GetValueInt(0)) << "Pending insert must remain uncommitted when _ValidateBriefcaseIdChange vetoes.";
+    }
+    ASSERT_EQ(BE_SQLITE_OK, db.AbandonChanges());
+
+    // 2. Failed pre-save leaves the briefcase ID unchanged and skips before/after hooks.
+    guardedDb.m_validateCalls = 0;
+    guardedDb.m_beforeCalls = 0;
+    guardedDb.m_afterCalls = 0;
+    guardedDb.m_validateResult = BE_SQLITE_OK;
+
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteSql("INSERT INTO TestChildren(ParentId) VALUES(999)"));
+    EXPECT_EQ(BE_SQLITE_CONSTRAINT_FOREIGNKEY, db.ResetBriefcaseId(nextId));
+    EXPECT_EQ(1, guardedDb.m_validateCalls);
+    EXPECT_EQ(0, guardedDb.m_beforeCalls);
+    EXPECT_EQ(0, guardedDb.m_afterCalls);
+    EXPECT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+    ASSERT_EQ(BE_SQLITE_OK, db.AbandonChanges());
+
+    // 3. Failed SaveBriefcaseId write propagates the error, restores the cached ID, and skips _OnAfterSetBriefcaseId.
+    ASSERT_EQ(BE_SQLITE_OK, db.ExecuteDdl(
+        "CREATE TRIGGER BlockBriefcaseIdWrite BEFORE INSERT ON " BEDB_TABLE_Local
+        " WHEN NEW.Name = 'be_repositoryid'"
+        " BEGIN SELECT RAISE(ABORT, 'block briefcase id write'); END"));
+    ASSERT_EQ(BE_SQLITE_OK, db.SaveChanges());
+
+    guardedDb.m_validateCalls = 0;
+    guardedDb.m_beforeCalls = 0;
+    guardedDb.m_afterCalls = 0;
+
+    EXPECT_EQ(BE_SQLITE_CONSTRAINT_TRIGGER, db.ResetBriefcaseId(nextId));
+    EXPECT_EQ(1, guardedDb.m_validateCalls);
+    EXPECT_EQ(1, guardedDb.m_beforeCalls);
+    EXPECT_EQ(0, guardedDb.m_afterCalls);
+    EXPECT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
+
+    db.CloseDb();
+    }
+
 // #include "BeSQLitePublishedTests.h"
 // #include "BeSQLite/ChangeSet.h"
 // #include <vector>
@@ -1317,6 +1473,32 @@ TEST_F(BeSQLiteDbTests, AttachDb)
     EXPECT_EQ (BE_SQLITE_OK, m_result);
     db2.SaveChanges();
     m_db.SaveChanges();
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(BeSQLiteDbTests, AttachDbAndVacuumIntoTreatInputsAsData)
+    {
+    SetupDb(L"AttachInputs.db");
+
+    // A path with a quote stays one string literal
+    BeFileName quotedPath = getDbFilePath(L"it's.db");
+    if (quotedPath.DoesPathExist())
+        quotedPath.BeDeleteFile();
+
+    ASSERT_EQ(BE_SQLITE_OK, m_db.VacuumInto(quotedPath.GetNameUtf8().c_str()));
+    ASSERT_TRUE(quotedPath.DoesPathExist());
+    ASSERT_EQ(BE_SQLITE_OK, m_db.AttachDb(quotedPath.GetNameUtf8().c_str(), "quoted"));
+    EXPECT_EQ(BE_SQLITE_OK, m_db.DetachDb("quoted"));
+
+    // Aliases must be plain identifiers
+    EXPECT_EQ(BE_SQLITE_ERROR, m_db.AttachDb(quotedPath.GetNameUtf8().c_str(), "x; CREATE TABLE pwned(a)"));
+    EXPECT_EQ(BE_SQLITE_ERROR, m_db.AttachDb(quotedPath.GetNameUtf8().c_str(), "a]b"));
+    EXPECT_EQ(BE_SQLITE_ERROR, m_db.AttachDb(quotedPath.GetNameUtf8().c_str(), "1abc"));
+    EXPECT_EQ(BE_SQLITE_ERROR, m_db.DetachDb("main; CREATE TABLE pwned(a)"));
+    EXPECT_FALSE(m_db.TableExists("pwned"));
+    m_db.CloseDb();
     }
 
 //---------------------------------------------------------------------------------------
@@ -2461,6 +2643,40 @@ TEST_F (BeSQLiteDbTests, GetColumn)
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
+TEST_F(BeSQLiteDbTests, GetColumnsQuotesTableName)
+    {
+    SetupDb(L"getColumnsQuotesTableName.db");
+    ASSERT_TRUE(m_db.IsDbOpen());
+    ASSERT_EQ(BE_SQLITE_OK, m_db.CreateTable("TestTable1", "id NUMERIC, name TEXT"));
+
+    bvector<Utf8String> columns;
+    ASSERT_TRUE(m_db.GetColumns(columns, "main.TestTable1"));
+    ASSERT_EQ(2, columns.size());
+    EXPECT_STREQ("id", columns[0].c_str());
+    EXPECT_STREQ("name", columns[1].c_str());
+
+    ASSERT_TRUE(m_db.GetColumns(columns, "TestTable1]); CREATE TABLE pwned(x); --"));
+    EXPECT_TRUE(columns.empty());
+    EXPECT_FALSE(m_db.TableExists("pwned"));
+
+    EXPECT_FALSE(m_db.GetColumns(columns, "nosuchdb.TestTable1"));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_db.ExecuteSql("CREATE TABLE \"we\"\"ird\"(a INTEGER)"));
+    ASSERT_TRUE(m_db.GetColumns(columns, "main.we\"ird"));
+    ASSERT_EQ(1, columns.size());
+    EXPECT_STREQ("a", columns[0].c_str());
+
+    // A table with this name shadows the table-valued pragma_table_info()
+    ASSERT_EQ(BE_SQLITE_OK, m_db.ExecuteSql("CREATE TABLE pragma_table_info(x)"));
+    ASSERT_TRUE(m_db.GetColumns(columns, "TestTable1"));
+    EXPECT_EQ(2, columns.size());
+    m_db.AbandonChanges();
+    m_db.CloseDb();
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
 TEST_F (BeSQLiteDbTests, SaveCreationDate)
 {
     bool result=false;
@@ -2865,3 +3081,315 @@ TEST_F (BeSQLiteDbTests, nocase_latin1_ascii_support)
 
     m_db.SaveChanges();
 }
+
+struct TestChangesetFileWriter : ChangesetFileWriter
+    {
+    using ChangesetFileWriter::ChangesetFileWriter;
+
+    DbResult Append(Byte const* data, int size)
+        {
+        return (DbResult) ChangeStream::AppendCallback(this, data, size);
+        }
+    };
+
+static bvector<Byte> MakeChangesetTestBytes(size_t size, Byte seed)
+    {
+    bvector<Byte> bytes(size);
+    for (size_t index = 0; index < size; ++index)
+        bytes[index] = (Byte) ((index * 31 + seed) & 0xff);
+    return bytes;
+    }
+
+static BeFileName GetChangesetTestPath(WCharCP name)
+    {
+    BeFileName path;
+    BeTest::GetHost().GetOutputRoot(path);
+    path.AppendToPath(name);
+    return path;
+    }
+
+static void AppendChangesetTestBytes(TestChangesetFileWriter& writer, bvector<Byte> const& bytes, bvector<Byte>& expected)
+    {
+    EXPECT_EQ(BE_SQLITE_OK, writer.Append(bytes.data(), (int) bytes.size()));
+    expected.insert(expected.end(), bytes.begin(), bytes.end());
+    }
+
+static void VerifyChangesetTestFile(BeFileNameCR path, bvector<Byte> const& expectedBody, bool expectedSchemaChanges, DdlChangesCR expectedDdl)
+    {
+    bvector<BeFileName> files;
+    files.push_back(path);
+    ChangesetFileReaderBase changeset(files);
+    auto reader = changeset.MakeReader();
+
+    bool containsSchemaChanges = false;
+    DdlChanges ddlChanges;
+    ASSERT_EQ(BE_SQLITE_OK, reader->GetSchemaChanges(containsSchemaChanges, ddlChanges));
+    EXPECT_EQ(expectedSchemaChanges, containsSchemaChanges);
+    bvector<Utf8String> expectedDdls = expectedDdl.GetDDLs();
+    bvector<Utf8String> actualDdls = ddlChanges.GetDDLs();
+    EXPECT_EQ(expectedDdls.size(), actualDdls.size());
+    if (expectedDdls.size() == actualDdls.size())
+        for (size_t index = 0; index < expectedDdls.size(); ++index)
+            EXPECT_STREQ(expectedDdls[index].c_str(), actualDdls[index].c_str());
+
+    bvector<Byte> actualBody;
+    bvector<Byte> buffer(64 * 1024);
+    while (actualBody.size() < expectedBody.size())
+        {
+        int readSize = (int) (expectedBody.size() - actualBody.size());
+        if (readSize > (int) buffer.size())
+            readSize = (int) buffer.size();
+        DbResult result = reader->_Read(buffer.data(), &readSize);
+        EXPECT_EQ(BE_SQLITE_OK, result);
+        if (result != BE_SQLITE_OK || readSize <= 0)
+            break;
+        actualBody.insert(actualBody.end(), buffer.begin(), buffer.begin() + readSize);
+        }
+
+    EXPECT_EQ(expectedBody.size(), actualBody.size());
+    if (!expectedBody.empty() && expectedBody.size() == actualBody.size())
+        EXPECT_EQ(0, memcmp(expectedBody.data(), actualBody.data(), expectedBody.size()));
+
+    int readSize = static_cast<int>(buffer.size());
+    EXPECT_EQ(BE_SQLITE_OK, reader->_Read(buffer.data(), &readSize));
+    EXPECT_EQ(0, readSize);
+    }
+
+static void RunChangesetFileWriterBatchTest(bool supportRandomAccess, WCharCP fileName)
+    {
+    const size_t batchSize = 256 * 1024;
+    BeSQLite::LzmaEncoder::LzmaParams params(1 << 16, supportRandomAccess, 1, 1);
+    DdlChanges emptyDdl;
+    TestChangesetFileWriter writer(GetChangesetTestPath(fileName), false, emptyDdl, nullptr, params);
+    ASSERT_EQ(BE_SQLITE_OK, writer.Initialize());
+
+    bvector<Byte> expectedBody;
+    bvector<Byte> bytes = MakeChangesetTestBytes(batchSize - 5, 1);
+    AppendChangesetTestBytes(writer, bytes, expectedBody);
+    bytes = MakeChangesetTestBytes(2, 2); // Overflow the pending batch by one byte.
+    AppendChangesetTestBytes(writer, bytes, expectedBody);
+    bytes = MakeChangesetTestBytes(batchSize - 2, 3); // Fill the pending batch exactly.
+    AppendChangesetTestBytes(writer, bytes, expectedBody);
+    bytes = MakeChangesetTestBytes(13, 6);
+    AppendChangesetTestBytes(writer, bytes, expectedBody);
+    bytes = MakeChangesetTestBytes(batchSize + 7, 4); // Flush pending bytes, then encode a large callback directly.
+    AppendChangesetTestBytes(writer, bytes, expectedBody);
+    bytes = MakeChangesetTestBytes(17, 5);
+    AppendChangesetTestBytes(writer, bytes, expectedBody);
+
+    ASSERT_EQ(BE_SQLITE_OK, writer.Finish());
+    EXPECT_EQ(BE_SQLITE_OK, writer.Finish());
+    VerifyChangesetTestFile(GetChangesetTestPath(fileName), expectedBody, false, emptyDdl);
+    }
+
+TEST(BeSQLiteDb, ChangesetFileWriterBatching)
+    {
+    RunChangesetFileWriterBatchTest(false, L"ChangesetFileWriterBatching.changeset");
+    RunChangesetFileWriterBatchTest(true, L"ChangesetFileWriterRandomAccess.changeset");
+    }
+
+TEST(BeSQLiteDb, ChangesetFileWriterPrefixOnly)
+    {
+    BeFileName path = GetChangesetTestPath(L"ChangesetFileWriterPrefixOnly.changeset");
+    DdlChanges ddlChanges;
+    ddlChanges.AddDDL("CREATE TABLE prefix_test(id INTEGER);");
+    TestChangesetFileWriter writer(path, true, ddlChanges, nullptr);
+    ASSERT_EQ(BE_SQLITE_OK, writer.Initialize());
+    ASSERT_EQ(BE_SQLITE_OK, writer.Finish());
+    EXPECT_EQ(BE_SQLITE_OK, writer.Finish());
+
+    bvector<Byte> emptyBody;
+    VerifyChangesetTestFile(path, emptyBody, true, ddlChanges);
+    }
+
+TEST(BeSQLiteDb, ChangesetFileWriterDestructorFallback)
+    {
+    BeFileName path = GetChangesetTestPath(L"ChangesetFileWriterDestructorFallback.changeset");
+    bvector<Byte> expectedBody = MakeChangesetTestBytes(23, 9);
+    DdlChanges ddlChanges;
+    ddlChanges.AddDDL("CREATE TABLE buffered_prefix_test(id INTEGER);");
+    {
+    TestChangesetFileWriter writer(path, true, ddlChanges, nullptr);
+    ASSERT_EQ(BE_SQLITE_OK, writer.Initialize());
+    ASSERT_EQ(BE_SQLITE_OK, writer.Append(expectedBody.data(), (int) expectedBody.size()));
+    }
+    VerifyChangesetTestFile(path, expectedBody, true, ddlChanges);
+    }
+
+TEST(BeSQLiteDb, ChangesetFileWriterStickyError)
+    {
+    BeFileName path = GetChangesetTestPath(L"ChangesetFileWriterStickyError.changeset");
+    DdlChanges emptyDdl;
+    TestChangesetFileWriter writer(path, false, emptyDdl, nullptr);
+    ASSERT_EQ(BE_SQLITE_OK, writer.Initialize());
+    EXPECT_EQ(BE_SQLITE_ERROR, writer.Append(nullptr, 1));
+    Byte byte = 0x42;
+    EXPECT_EQ(BE_SQLITE_ERROR, writer.Append(&byte, 1));
+    EXPECT_EQ(BE_SQLITE_ERROR, writer.Finish());
+    EXPECT_EQ(BE_SQLITE_ERROR, writer.Finish());
+    }
+
+//---------------------------------------------------------------------------------------
+// Writes a changeset file whose decompressed stream is exactly 'stream', so that malformed prefixes can be crafted.
+//---------------------------------------------------------------------------------------
+static void WriteRawChangesetTestFile(BeFileNameCR path, bvector<Byte> const& stream)
+    {
+    // Borrow a valid header from a file produced by the real writer. The header starts with its own size as a uint16_t.
+    BeFileName templatePath = GetChangesetTestPath(L"ChangesetHeaderTemplate.changeset");
+    DdlChanges emptyDdl;
+    {
+    TestChangesetFileWriter writer(templatePath, false, emptyDdl, nullptr);
+    ASSERT_EQ(BE_SQLITE_OK, writer.Initialize());
+    ASSERT_EQ(BE_SQLITE_OK, writer.Finish());
+    }
+
+    bvector<Byte> templateBytes;
+    {
+    BeFile templateFile;
+    ASSERT_EQ(BeFileStatus::Success, templateFile.Open(templatePath.GetName(), BeFileAccess::Read));
+    ASSERT_EQ(BeFileStatus::Success, templateFile.ReadEntireFile(templateBytes));
+    }
+    uint16_t headerSize = 0;
+    ASSERT_GE(templateBytes.size(), sizeof(headerSize));
+    memcpy(&headerSize, templateBytes.data(), sizeof(headerSize));
+    ASSERT_LE((size_t) headerSize, templateBytes.size());
+
+    BeFileLzmaOutStream outStream;
+    ASSERT_EQ(BeFileStatus::Success, outStream.CreateOutputFile(path, true));
+    uint32_t bytesWritten = 0;
+    ASSERT_EQ(ZIP_SUCCESS, outStream._Write(templateBytes.data(), headerSize, bytesWritten));
+    LzmaEncoder encoder;
+    ASSERT_EQ(ZIP_SUCCESS, encoder.StartCompress(outStream));
+    if (!stream.empty())
+        ASSERT_EQ(ZIP_SUCCESS, encoder.CompressNextPage(stream.data(), stream.size()));
+    ASSERT_EQ(ZIP_SUCCESS, encoder.FinishCompress());
+    }
+
+static bvector<Byte> MakeChangesetTestStream(uint32_t declaredPrefixSize, bvector<Byte> const& prefixBytes, bvector<Byte> const& body)
+    {
+    bvector<Byte> stream;
+    stream.push_back((Byte) ((declaredPrefixSize >> 24) & 0xff));
+    stream.push_back((Byte) ((declaredPrefixSize >> 16) & 0xff));
+    stream.push_back((Byte) ((declaredPrefixSize >> 8) & 0xff));
+    stream.push_back((Byte) (declaredPrefixSize & 0xff));
+    stream.insert(stream.end(), prefixBytes.begin(), prefixBytes.end());
+    stream.insert(stream.end(), body.begin(), body.end());
+    return stream;
+    }
+
+static DbResult ReadChangesetTestPrefix(BeFileNameCR path, Utf8StringR prefix)
+    {
+    bvector<BeFileName> files;
+    files.push_back(path);
+    ChangesetFileReaderBase changeset(files);
+    auto reader = changeset.MakeReader();
+    DbResult result = BE_SQLITE_ERROR;
+    prefix = reader->GetPrefix(result);
+    return result;
+    }
+
+//---------------------------------------------------------------------------------------
+// A prefix that is not NUL-terminated must be read using its declared length only.
+// Covers both the inline (stack) and heap-allocated buffer sizes used by the reader previously.
+//---------------------------------------------------------------------------------------
+TEST(BeSQLiteDb, ChangesetPrefixWithoutNulTerminator)
+    {
+    for (size_t prefixSize : {(size_t) 1, (size_t) 100, (size_t) 511, (size_t) 512, (size_t) 4096, (size_t) (200 * 1024)})
+        {
+        BeFileName path = GetChangesetTestPath(L"ChangesetPrefixWithoutNulTerminator.changeset");
+        bvector<Byte> prefixBytes(prefixSize, (Byte) 'A');
+        bvector<Byte> body = MakeChangesetTestBytes(37, 11);
+        WriteRawChangesetTestFile(path, MakeChangesetTestStream((uint32_t) prefixSize, prefixBytes, body));
+
+        Utf8String prefix;
+        ASSERT_EQ(BE_SQLITE_OK, ReadChangesetTestPrefix(path, prefix)) << prefixSize;
+        EXPECT_EQ(prefixSize, prefix.size());
+        EXPECT_STREQ(std::string(prefixSize, 'A').c_str(), prefix.c_str());
+
+        // The body must start immediately after the declared prefix.
+        bvector<BeFileName> files;
+        files.push_back(path);
+        ChangesetFileReaderBase changeset(files);
+        auto reader = changeset.MakeReader();
+        bvector<Byte> actualBody;
+        bvector<Byte> buffer(body.size() + 16);
+        for (;;)
+            {
+            int readSize = (int) buffer.size();
+            ASSERT_EQ(BE_SQLITE_OK, reader->_Read(buffer.data(), &readSize));
+            if (readSize <= 0)
+                break;
+            actualBody.insert(actualBody.end(), buffer.begin(), buffer.begin() + readSize);
+            }
+        ASSERT_EQ(body.size(), actualBody.size());
+        EXPECT_EQ(0, memcmp(body.data(), actualBody.data(), body.size()));
+
+        uint32_t compressSize = 0, uncompressSize = 0, revisionPrefixSize = 0;
+        ASSERT_EQ(SUCCESS, RevisionUtility::GetUncompressSize(path.GetNameUtf8().c_str(), compressSize, uncompressSize, revisionPrefixSize));
+        EXPECT_EQ((uint32_t) prefixSize, revisionPrefixSize);
+        EXPECT_EQ((uint32_t) body.size(), uncompressSize);
+
+        BeFileName recompressedPath = GetChangesetTestPath(L"ChangesetPrefixWithoutNulTerminator.recompressed.changeset");
+        ASSERT_EQ(SUCCESS, RevisionUtility::RecompressRevision(path.GetNameUtf8().c_str(), recompressedPath.GetNameUtf8().c_str(), LzmaEncoder::LzmaParams()));
+        Utf8String recompressedPrefix;
+        ASSERT_EQ(BE_SQLITE_OK, ReadChangesetTestPrefix(recompressedPath, recompressedPrefix));
+        EXPECT_STREQ(prefix.c_str(), recompressedPrefix.c_str());
+        }
+    }
+
+//---------------------------------------------------------------------------------------
+// Embedded NULs keep the historical behavior of truncating the prefix at the first NUL.
+//---------------------------------------------------------------------------------------
+TEST(BeSQLiteDb, ChangesetPrefixWithEmbeddedNul)
+    {
+    BeFileName path = GetChangesetTestPath(L"ChangesetPrefixWithEmbeddedNul.changeset");
+    bvector<Byte> prefixBytes = {'a', 'b', 'c', 0, 'd', 'e', 'f'};
+    WriteRawChangesetTestFile(path, MakeChangesetTestStream((uint32_t) prefixBytes.size(), prefixBytes, bvector<Byte>()));
+
+    Utf8String prefix;
+    ASSERT_EQ(BE_SQLITE_OK, ReadChangesetTestPrefix(path, prefix));
+    EXPECT_STREQ("abc", prefix.c_str());
+    }
+
+//---------------------------------------------------------------------------------------
+// A declared prefix size larger than the available data must fail rather than loop forever.
+//---------------------------------------------------------------------------------------
+TEST(BeSQLiteDb, ChangesetPrefixTruncated)
+    {
+    for (uint32_t declaredSize : {(uint32_t) 11, (uint32_t) 1000, (uint32_t) (1024 * 1024)})
+        {
+        BeFileName path = GetChangesetTestPath(L"ChangesetPrefixTruncated.changeset");
+        bvector<Byte> prefixBytes(10, (Byte) 'B');
+        WriteRawChangesetTestFile(path, MakeChangesetTestStream(declaredSize, prefixBytes, bvector<Byte>()));
+
+        Utf8String prefix;
+        EXPECT_EQ(BE_SQLITE_ERROR, ReadChangesetTestPrefix(path, prefix)) << declaredSize;
+        EXPECT_TRUE(prefix.empty());
+
+        uint32_t compressSize = 0, uncompressSize = 0, revisionPrefixSize = 0;
+        EXPECT_EQ(ERROR, RevisionUtility::GetUncompressSize(path.GetNameUtf8().c_str(), compressSize, uncompressSize, revisionPrefixSize));
+
+        BeFileName recompressedPath = GetChangesetTestPath(L"ChangesetPrefixTruncated.recompressed.changeset");
+        EXPECT_EQ(ERROR, RevisionUtility::RecompressRevision(path.GetNameUtf8().c_str(), recompressedPath.GetNameUtf8().c_str(), LzmaEncoder::LzmaParams()));
+        }
+    }
+
+//---------------------------------------------------------------------------------------
+// Declared prefix sizes that do not fit in a signed int must be rejected without allocating.
+//---------------------------------------------------------------------------------------
+TEST(BeSQLiteDb, ChangesetPrefixInvalidSize)
+    {
+    for (uint32_t declaredSize : {(uint32_t) 0x80000000, (uint32_t) 0xFFFFFFFF})
+        {
+        BeFileName path = GetChangesetTestPath(L"ChangesetPrefixInvalidSize.changeset");
+        bvector<Byte> prefixBytes(16, (Byte) 'C');
+        WriteRawChangesetTestFile(path, MakeChangesetTestStream(declaredSize, prefixBytes, bvector<Byte>()));
+
+        Utf8String prefix;
+        EXPECT_EQ(BE_SQLITE_ERROR, ReadChangesetTestPrefix(path, prefix)) << declaredSize;
+        EXPECT_TRUE(prefix.empty());
+
+        uint32_t compressSize = 0, uncompressSize = 0, revisionPrefixSize = 0;
+        EXPECT_EQ(ERROR, RevisionUtility::GetUncompressSize(path.GetNameUtf8().c_str(), compressSize, uncompressSize, revisionPrefixSize));
+        }
+    }

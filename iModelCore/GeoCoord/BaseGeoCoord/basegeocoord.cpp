@@ -26,6 +26,7 @@
 #include <pugixml/src/BePugiXml.h>
 #include <algorithm>
 #include <cctype>
+#include <memory>
 
 // cs_wkt requires __CPP__ to be defined and the class TrcWktElement to be defined (what's up with that?)
 #define __CPP__
@@ -58,6 +59,7 @@ BEGIN_EXTERN_C
  extern struct cs_Ostn97_ *cs_Ostn97Ptr;
  extern struct cs_Ostn02_ *cs_Ostn02Ptr;
  extern struct cs_Ostn15_ *cs_Ostn15Ptr;
+ extern int csVertconUSCnt;
 
 //=======================================================================================
 // @bsiclass
@@ -77,7 +79,7 @@ struct _csFile {
     virtual int putc(int character) = 0;
     virtual int puts(const char* str) = 0;
     virtual int truncate(long writePosition) = 0;
-    virtual int printf(Utf8CP format...) = 0;
+    virtual int vprintf(Utf8CP format, va_list args) = 0;
     virtual ~_csFile() {}
     };
 
@@ -101,6 +103,15 @@ namespace GeoCoordinates {
 
 BaseGCSPtr BaseGCS::s_LL84GCS(nullptr);
 VerticalDatumDictionaryPtr  VerticalDatumDictionary::s_verticalDatumDictionary = nullptr;
+static bool s_verticalDatumDictionaryNeedsRefresh = false;
+
+using ScopedDatum = std::unique_ptr<Datum const, void (*)(DatumCP)>;
+
+static ScopedDatum& Wgs84DatumCache()
+    {
+    static ScopedDatum datum(nullptr, [](DatumCP value) { value->Destroy(); });
+    return datum;
+    }
 
 bool operator& (const WKTOptionsFlags& lhs, const WKTOptionsFlags& rhs) { return static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs); }
 WKTOptionsFlags operator| (const WKTOptionsFlags& lhs, const WKTOptionsFlags& rhs) { return static_cast<WKTOptionsFlags>(static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs)); }
@@ -10157,7 +10168,25 @@ bool VerticalDatumInfo::operator== (const VerticalDatumInfo& other) const
     return true;
 }
 
-VerticalDatumInfoPtr VerticalDatumInfo::CreateFromJson(BeJsConst jsonVerticalCRS, bool addToDictionary, StatusInt& status)
+VerticalDatumInfoPtr VerticalDatumInfo::CreateAndRegisterFromJson(BeJsConst jsonVerticalCRS, StatusInt& status)
+{
+    VerticalDatumInfoPtr vdatumInfo = CreateFromJson(jsonVerticalCRS, status);
+    if (vdatumInfo.IsValid())
+    {
+        vdatumInfo->RegisterTransforms();
+        status = VerticalDatumDictionary::Get()->AddVerticalDatumInfo(vdatumInfo);
+    }
+
+    return vdatumInfo;
+}
+
+void VerticalDatumInfo::RegisterTransforms()
+{
+    for (auto& transform : m_transforms)
+        VerticalDatumDictionary::Get()->AddVerticalDatumTransform(transform);
+}
+
+VerticalDatumInfoPtr VerticalDatumInfo::CreateFromJson(BeJsConst jsonVerticalCRS, StatusInt& status)
 {
     VerticalDatumInfoPtr vdatumInfo = nullptr;
     status = ERROR;
@@ -10230,11 +10259,15 @@ VerticalDatumInfoPtr VerticalDatumInfo::CreateFromJson(BeJsConst jsonVerticalCRS
 
     if (vdatumInfo->m_extent.IsNull()
         || (vdatumInfo->m_extent.low.x < -180.0)
+        || (vdatumInfo->m_extent.low.x > 180.0)
+        || (vdatumInfo->m_extent.high.x < -180.0)
         || (vdatumInfo->m_extent.high.x > 180.0)
         || (vdatumInfo->m_extent.low.y < -90.0)
-        || (vdatumInfo->m_extent.high.y > 90.0))
+        || (vdatumInfo->m_extent.low.y > 90.0)
+        || (vdatumInfo->m_extent.high.y < -90.0)
+        || (vdatumInfo->m_extent.high.y > 90.0)
+        || (vdatumInfo->m_extent.low.y > vdatumInfo->m_extent.high.y))
     {
-        // SK TODO: range can traverse -180.0/180.0
         status = GEOCOORDERR_CoordinateRange;
         vdatumInfo = nullptr;
         return nullptr;
@@ -10265,11 +10298,6 @@ VerticalDatumInfoPtr VerticalDatumInfo::CreateFromJson(BeJsConst jsonVerticalCRS
                     return nullptr;
                 }                    
                 
-                VerticalDatumDictionary::Get()->AddVerticalDatumTransform(transform); // Note: even if we are not adding the item to the dictionary we need to save the transform
-
-                // keep a list of the transforms in the VerticalDatumInfo too so we can compare whether two VerticalDatums
-                // are equal which included if their transforms are equal, transforms are used from the VerticalDatumDictionary
-                // and not directly from here, ths is only for comparison
                 vdatumInfo->AddTransform(transform);
             }
             else
@@ -10313,14 +10341,7 @@ VerticalDatumInfoPtr VerticalDatumInfo::CreateFromJson(BeJsConst jsonVerticalCRS
         }
     }
 
-    if (!vdatumInfo.IsNull())
-    {
-        if (addToDictionary)
-            status = VerticalDatumDictionary::Get()->AddVerticalDatumInfo(vdatumInfo);
-        else
-            status = SUCCESS;
-    }
-
+    status = SUCCESS;
     return vdatumInfo;
 }
 
@@ -10338,7 +10359,10 @@ StatusInt VerticalDatumInfo::ToJson(BeJsValue jsonValue) const
     jsonValue["crsName"] = Utf8String(m_crsName);
     jsonValue["datumName"] = Utf8String(m_datumName);
     jsonValue["type"] = Utf8String(m_type);
-    jsonValue["epsg"] = m_epsgCode;
+    if (EPSGCodeIsValid())
+        jsonValue["epsg"] = m_epsgCode;
+    else
+        jsonValue.removeMember("epsg");
     jsonValue["description"] = Utf8String(m_description);
     jsonValue["areaOfUse"] = Utf8String(m_areaOfUse);
     jsonValue["remarks"] = Utf8String(m_remarks);
@@ -10510,12 +10534,19 @@ StatusInt VerticalDatumDictionary::SetStatus(StatusInt status)
 
 bool VerticalDatumDictionary::IsInitialized()
 {
+    Get();
     return (s_verticalDatumDictionary.IsValid()) && (SUCCESS == s_verticalDatumDictionary->GetStatus()) 
         && (s_verticalDatumDictionary->m_verticalDatumInfos.size() > 0) && (s_verticalDatumDictionary->m_verticalDatumTransforms.size() > 0);
 }
 
 VerticalDatumDictionaryPtr VerticalDatumDictionary::Get()
 {
+    if (s_verticalDatumDictionaryNeedsRefresh)
+        {
+        s_verticalDatumDictionaryNeedsRefresh = false;
+        if (s_verticalDatumDictionary.IsValid())
+            ClearAndReinitialize();
+        }
     return s_verticalDatumDictionary;
 }
 
@@ -10538,6 +10569,7 @@ StatusInt VerticalDatumDictionary::Initialize(const WString& dictionaryPath, con
     if (s_verticalDatumDictionary.IsValid())
         return SUCCESS; // already initialized
 
+    s_verticalDatumDictionaryNeedsRefresh = false;
     s_verticalDatumDictionary = new VerticalDatumDictionary(dataDirectory);
     if (!s_verticalDatumDictionary.IsValid())
         return ERROR;
@@ -10563,6 +10595,7 @@ StatusInt VerticalDatumDictionary::ClearAndReinitialize()
 
 StatusInt VerticalDatumDictionary::Uninitialize()
 {
+    s_verticalDatumDictionaryNeedsRefresh = false;
     if (!s_verticalDatumDictionary.IsValid())
         return GEOCOORDERR_NoDictionary;
 
@@ -10644,7 +10677,7 @@ StatusInt VerticalDatumDictionary::AddVerticalDatumsFromJsonString(const Utf8Str
         if (!verticalCRSArray[i].isMember("verticalCRS"))
             return GeoCoordParse_ParseError;
 
-        VerticalDatumInfoPtr vdatumInfo = VerticalDatumInfo::CreateFromJson(verticalCRSArray[i]["verticalCRS"], true, createStatus);
+        VerticalDatumInfoPtr vdatumInfo = VerticalDatumInfo::CreateAndRegisterFromJson(verticalCRSArray[i]["verticalCRS"], createStatus);
         if (!vdatumInfo.IsValid())
             return createStatus;
     }
@@ -10732,6 +10765,24 @@ struct TransformsFrom
     }
 };
 
+static bool IsVerticalDatumApplicableAtPoint(VerticalDatumInfo const& info, const GeoPoint* latLong)
+{
+    if (nullptr == latLong)
+        return true;
+
+    DRange2d extent;
+    info.GetExtent(extent);
+    if (extent.low.x > extent.high.x)
+    {
+        DRange2d extentWest = extent;
+        extentWest.high.x = 180.0;
+        extent.low.x = -180.0;
+        return extent.Contains(latLong->longitude, latLong->latitude) || extentWest.Contains(latLong->longitude, latLong->latitude);
+    }
+
+    return extent.Contains(latLong->longitude, latLong->latitude);
+}
+
 /*---------------------------------------------------------------------------------**//**
 * utility function
 * This utility function searches the provided list of all defined transforms provided in allTransforms
@@ -10756,25 +10807,7 @@ void RecursiveGetTransformsFromTo(bool& foundTarget, TransformsFrom& transformsF
                 if (!info.IsValid())
                     break;
 
-                DRange2d extent;
-                info->GetExtent(extent);
-                bool inRange = (latLong == nullptr);
-
-                if (nullptr != latLong)
-                {
-                    if (extent.low.x > extent.high.x) // extent crosses anti-meridian
-                    {
-                        DRange2d extentWest = extent;
-                        extentWest.high.x = 180.0;
-                        extent.low.x = -180;
-                        if (extent.Contains(latLong->longitude, latLong->latitude) || (extentWest.Contains(latLong->longitude, latLong->latitude)))
-                            inRange = true;
-                    }
-                    else if (extent.Contains(latLong->longitude, latLong->latitude))
-                        inRange = true;
-                }
-
-                if (!inRange)
+                if (!IsVerticalDatumApplicableAtPoint(*info, latLong))
                     continue; // transform not applicable for the given lat long
 
                 TransformsFrom* t = new TransformsFrom(transform->GetTarget());
@@ -10850,9 +10883,21 @@ StatusInt VerticalDatumDictionary::GetVerticalDatumTransforms(bvector<VerticalTr
     if (0 == from.CompareToI(to))
         return SUCCESS; // nothing to do, from and to are the same
 
+    auto isApplicable = [this, latLong](Utf8StringCR name)
+    {
+        if (nullptr == latLong)
+            return true;
+
+        StatusInt status;
+        auto info = GetVerticalDatumInfoFromName(name, status);
+        return !info.IsValid() || IsVerticalDatumApplicableAtPoint(*info, latLong);
+    };
+    if (!isApplicable(from))
+        return GEOCOORDERR_NoTransforms;
+
     // first look for a direct transform from the named transform to named target
     VerticalTransformPtr directTransform = GetDirectVerticalDatumTransform(from, to);
-    if (directTransform.IsValid())
+    if (directTransform.IsValid() && isApplicable(to))
     {
         transforms.push_back(directTransform);
         return SUCCESS;
@@ -10870,7 +10915,7 @@ StatusInt VerticalDatumDictionary::GetVerticalDatumTransforms(bvector<VerticalTr
             for (int i = 0; i < path.size()-1; i++)
             {
                 directTransform = GetDirectVerticalDatumTransform(path[i], path[i+1]);
-                if (directTransform.IsValid())
+                if (directTransform.IsValid() && isApplicable(path[i+1]))
                     transforms.push_back(directTransform);
                 else
                 {
@@ -10895,7 +10940,7 @@ StatusInt VerticalDatumDictionary::GetVerticalDatumTransforms(bvector<VerticalTr
                 for (int i = (int)path.size()-1; i > 0; i--)
                 {
                     directTransform = GetDirectVerticalDatumTransform(path[i], path[i-1]);
-                    if (directTransform.IsValid())
+                    if (directTransform.IsValid() && isApplicable(path[i-1]))
                         transforms.push_back(directTransform);
                     else
                     {
@@ -11777,6 +11822,7 @@ public:
     StatusInt   ConvertElevation(GeoPointR outLatLong, GeoPointCR inLatLongDestDatum, GeoPointCR inLatLongSourceDatum);
     bool        IsNullTransform() const;
     bool        IsEquivalent(VerticalDatumConverterCR compareTo) const;
+    VerticalDatumConverter_Legacy* GetLegacyConverter() const { return m_legacyConverter; }
 
     /*---------------------------------------------------------------------------------**//**
     * Indicates if a geodetic datum related elevation change is required in csmap.
@@ -11837,10 +11883,6 @@ VerticalDatumConverter* VerticalDatumConverter::Create(const BaseGCS& fromGCS, c
     else
     {
         converter->m_legacyConverter =  VerticalDatumConverter_Legacy::GetVerticalDatumConverterFromCode(fromIsNAD27, fromVDC, toVDC);
-        // If either vertical datum codes are NGVD29 or NAVD88 then we init
-        // the VERTCON american vertical datum system
-        if (fromVDC == vdcNGVD29 || fromVDC == vdcNAVD88 || toVDC == vdcNGVD29 || toVDC == vdcNAVD88)
-            CSvrtconInit();
     }
     
     return converter;
@@ -11851,7 +11893,7 @@ VerticalDatumConverter* VerticalDatumConverter::Create(const BaseGCS& fromGCS, c
 +---------------+---------------+---------------+---------------+---------------+------*/
 VerticalDatumConverter::VerticalDatumConverter (bool inputIsInNAD27, VertDatumCode inputVdc, VertDatumCode outputVdc)
 {
-    m_legacyConverter = new VerticalDatumConverter_Legacy(inputIsInNAD27, inputVdc, outputVdc);
+    m_legacyConverter = VerticalDatumConverter_Legacy::GetVerticalDatumConverterFromCode(inputIsInNAD27, inputVdc, outputVdc);
     m_initializedTransformsValid = false;
     m_ellipsoidHeightConverter = nullptr;
 }
@@ -11861,7 +11903,7 @@ VerticalDatumConverter::VerticalDatumConverter (bool inputIsInNAD27, VertDatumCo
 +---------------+---------------+---------------+---------------+---------------+------*/
 VerticalDatumConverter::VerticalDatumConverter(DatumCR from, DatumCR to, VertDatumCode inputVdc, VertDatumCode outputVdc)
 {
-    m_legacyConverter = new VerticalDatumConverter_Legacy(from, to, inputVdc, outputVdc);
+    m_legacyConverter = VerticalDatumConverter_Legacy::GetVerticalDatumConverterFromCode(from.IsNAD27(), inputVdc, outputVdc);
     m_initializedTransformsValid = false;
     m_ellipsoidHeightConverter = nullptr;
 }
@@ -12269,20 +12311,12 @@ struct WorkspaceDb : RefCountedBase, NonCopyableClass {
         }
         return m_db->IsDbOpen() ? m_db : nullptr;
     }
-    bool ContainsResource(Utf8CP resourceName) {
-        auto db = GetDb();
-        if (nullptr == db)
-            return false;
-
-        Statement stmt;
-        stmt.Prepare(*db, "SELECT 1 FROM blobs WHERE id=? COLLATE NOCASE");
-        stmt.BindText(1, resourceName, Statement::MakeCopy::No);
-        return BE_SQLITE_ROW == stmt.Step();
-    }
     WorkspaceDb(int priority, Utf8StringCR dbName, CloudContainerP container) : m_priority(priority), m_dbName(dbName), m_container(container) {
         if (m_container) {
             // set up a listener for the container being disconnected and remove this entry (closes Db)
             m_container->m_onDisconnect.AddOnce([&](CloudContainerP) {
+                Wgs84DatumCache().reset();
+                s_verticalDatumDictionaryNeedsRefresh = true;
                 s_workspaceDbs.remove_if([&](WorkspaceDbPtr const& other) { return other.get() == this; });
             });
         }
@@ -12354,7 +12388,7 @@ struct WorkspaceResource : _csFile {
     virtual int puts(const char* str) override { return readonly(); }
     virtual size_t write(const void* ptr, size_t size, size_t count) override { return readonly(); }
     virtual int truncate(long writePosition) override { return readonly(); }
-    virtual int printf(Utf8CP format...) override { return readonly(); }
+    virtual int vprintf(Utf8CP format, va_list args) override { return readonly(); }
 };
 
 //=======================================================================================
@@ -12421,7 +12455,11 @@ struct GeoCoordWorkspaces {
 };
 
 static bool s_loadLocalFiles = true;
-void BaseGCS::EnableLocalGcsFiles(bool yesNo) { s_loadLocalFiles = yesNo; }
+void BaseGCS::EnableLocalGcsFiles(bool yesNo) {
+    if (s_loadLocalFiles != yesNo)
+        Wgs84DatumCache().reset();
+    s_loadLocalFiles = yesNo;
+}
 
 /** Add a new entry to the list of gcs WorkspaceDbs */
 bool BaseGCS::AddWorkspaceDb(Utf8String dbName, CloudContainerP container, int priority) {
@@ -12434,14 +12472,14 @@ bool BaseGCS::AddWorkspaceDb(Utf8String dbName, CloudContainerP container, int p
     for (auto it=s_workspaceDbs.begin(); it != s_workspaceDbs.end(); ++it) {
         if (priority > (*it)->m_priority) {
             s_workspaceDbs.emplace(it, newDb);
-            if (VerticalDatumDictionary::Get().IsValid() && newDb->ContainsResource("VerticalDatumDefinitions.json"))
-                VerticalDatumDictionary::ClearAndReinitialize();
+            Wgs84DatumCache().reset();
+            s_verticalDatumDictionaryNeedsRefresh = true;
             return true;
         }
     }
     s_workspaceDbs.emplace_back(newDb);
-    if (VerticalDatumDictionary::Get().IsValid() && newDb->ContainsResource("VerticalDatumDefinitions.json"))
-        VerticalDatumDictionary::ClearAndReinitialize();
+    Wgs84DatumCache().reset();
+    s_verticalDatumDictionaryNeedsRefresh = true;
     return true;
 }
 
@@ -12483,7 +12521,13 @@ StatusInt BaseGCS::Initialize(Utf8CP dataDirectory) {
  @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
 void BaseGCS::Shutdown() {
-    s_workspaceDbs.clear();
+    Wgs84DatumCache().reset();
+    s_LL84GCS = nullptr;
+    VerticalDatumDictionary::Uninitialize();
+    CS_geoidCls();
+    while (csVertconUSCnt > 0)
+        CSvrtconCls();
+    CS_recvr();
 
     if (nullptr != cs_Ostn15Ptr)
         {
@@ -12503,8 +12547,7 @@ void BaseGCS::Shutdown() {
         cs_Ostn97Ptr = nullptr;
         }
 
-    VerticalDatumDictionary::Uninitialize();
-
+    s_workspaceDbs.clear();
     s_geoCoordInitialized = false;
 }
 
@@ -13118,10 +13161,11 @@ StatusInt BaseGCS::FromJson(BeJsConst jsonValue, Utf8StringR errorMessage) {
     if (SUCCESS != (result = FromHorizontalJson(jsonValue["horizontalCRS"], errorMessage)))
         return result;
 
-    if (!jsonValue["verticalCRS"].isNull() && (SUCCESS != (result = FromVerticalJson(jsonValue["verticalCRS"], errorMessage))))
+    if (!jsonValue["additionalTransform"].isNull() && (SUCCESS != (result = FromLocalTransformerJson(jsonValue["additionalTransform"], errorMessage))))
         return result;
 
-    if (!jsonValue["additionalTransform"].isNull() && (SUCCESS != (result = FromLocalTransformerJson(jsonValue["additionalTransform"], errorMessage))))
+    // Applying a vertical datum publishes its transforms, so validate the other portions first.
+    if (!jsonValue["verticalCRS"].isNull() && (SUCCESS != (result = FromVerticalJson(jsonValue["verticalCRS"], errorMessage))))
         return result;
 
     return result;
@@ -14634,45 +14678,71 @@ StatusInt BaseGCS::FromVerticalJson(BeJsConst jsonValue, Utf8StringR errorMessag
 
     // Create vertical datum from full Json if available, if not try using just the legacy ID
     StatusInt status = ERROR;
-    VerticalDatumInfoPtr verticalDatumInfo = VerticalDatumInfo::CreateFromJson(jsonValue, false, status); // don't add to dictionary
+    VerticalDatumInfoPtr verticalDatumInfo = VerticalDatumInfo::CreateFromJson(jsonValue, status);
 
-    if ((SUCCESS != status || !verticalDatumInfo.IsValid()) && !jsonValue["crsName"].isNull())
+    BeJsConst crsNameJson = jsonValue["crsName"];
+    BeJsConst epsgJson = jsonValue["epsg"];
+    bool hasCrsName = !crsNameJson.isNull();
+    bool hasEpsg = !epsgJson.isNull();
+
+    if ((SUCCESS != status || !verticalDatumInfo.IsValid()) && hasCrsName)
     {
-        VerticalDatumDictionaryPtr verticalDatumDictionary = VerticalDatumDictionary::Get();
-        if (verticalDatumDictionary.IsValid())
+        if (!crsNameJson.isString())
+            status = GEOCOORDERR_BadArg;
+        else
         {
-            Utf8String verticalDatumName = jsonValue["crsName"].asString();
-            verticalDatumInfo = verticalDatumDictionary->GetVerticalDatumInfoFromName(verticalDatumName, status);
+            VerticalDatumDictionaryPtr verticalDatumDictionary = VerticalDatumDictionary::Get();
+            if (verticalDatumDictionary.IsValid())
+                verticalDatumInfo = verticalDatumDictionary->GetVerticalDatumInfoFromName(crsNameJson.asString(), status);
+            else
+                status = GEOCOORDERR_NoDictionary;
         }
     }
 
-    if ((SUCCESS != status || !verticalDatumInfo.IsValid()) && !jsonValue["epsg"].isNull())
+    if ((SUCCESS != status || !verticalDatumInfo.IsValid()) && hasEpsg)
     {
-        VerticalDatumDictionaryPtr verticalDatumDictionary = VerticalDatumDictionary::Get();
-        if (verticalDatumDictionary.IsValid())
+        if (!epsgJson.isNumeric() || epsgJson.asInt() <= 0)
+            status = GEOCOORDERR_BadArg;
+        else
         {
-            int epsgCode = jsonValue["epsg"].asInt();
-            if (epsgCode > 0)
-                verticalDatumInfo = verticalDatumDictionary->GetVerticalDatumInfoFromEPSGCode(epsgCode, status);
-        }
-    }
-
-    if (SUCCESS == status && verticalDatumInfo.IsValid())
-    {
-        VerticalDatumPtr verticalDatum = VerticalDatum::Create(status, verticalDatumInfo);
-        if (SUCCESS == status)
-        {
-            status = SetVerticalDatum(verticalDatum);
-            if (SUCCESS == status)
-            {
-                AlignVerticalDatumLegacyCodeWithCurrentVerticalDatum();
-                SetModified(true);
-            }
+            VerticalDatumDictionaryPtr verticalDatumDictionary = VerticalDatumDictionary::Get();
+            if (verticalDatumDictionary.IsValid())
+                verticalDatumInfo = verticalDatumDictionary->GetVerticalDatumInfoFromEPSGCode(epsgJson.asInt(), status);
+            else
+                status = GEOCOORDERR_NoDictionary;
         }
     }
 
     if (SUCCESS == status)
+    {
+        if (verticalDatumInfo.IsValid())
+        {
+            VerticalDatumPtr verticalDatum = VerticalDatum::Create(status, verticalDatumInfo);
+            if (SUCCESS == status)
+                status = SetVerticalDatum(verticalDatum);
+
+            if (SUCCESS == status)
+            {
+                verticalDatumInfo->RegisterTransforms();
+                AlignVerticalDatumLegacyCodeWithCurrentVerticalDatum();
+                SetModified(true);
+            }
+
+            return status;
+        }
+    }
+    if (hasCrsName || hasEpsg)
+    {
+        if (SUCCESS == status)
+            status = GEOCOORDERR_BadArg;
+
+        // A requested named identity must not silently degrade to the legacy id.
+        if (hasCrsName)
+            errorMessage.Sprintf("Unable to resolve vertical CRS crsName %s (status %d)", crsNameJson.Stringify().c_str(), status);
+        else
+            errorMessage.Sprintf("Unable to resolve vertical CRS EPSG code %s (status %d)", epsgJson.Stringify().c_str(), status);
         return status;
+    }
 
     VertDatumCode vertCode = vdcFromDatum;
 
@@ -19504,7 +19574,7 @@ StatusInt BaseGCS::SetVerticalDatumFromJsonString(const Utf8String jsonString)
 StatusInt BaseGCS::SetVerticalDatumFromJson(BeJsConst verticalCRS)
 {
     StatusInt status = ERROR;
-    VerticalDatumInfoPtr verticalDatumInfo = VerticalDatumInfo::CreateFromJson(verticalCRS["verticalCRS"], false, status); // don't add to dictionary
+    VerticalDatumInfoPtr verticalDatumInfo = VerticalDatumInfo::CreateFromJson(verticalCRS["verticalCRS"], status);
 
     if (SUCCESS == status)
     {
@@ -19514,6 +19584,7 @@ StatusInt BaseGCS::SetVerticalDatumFromJson(BeJsConst verticalCRS)
             status = SetVerticalDatum(verticalDatum);
             if (SUCCESS == status)
             {
+                verticalDatumInfo->RegisterTransforms();
                 AlignVerticalDatumLegacyCodeWithCurrentVerticalDatum();
                 SetModified(true);
             }
@@ -20474,11 +20545,13 @@ bool shallowCompare
                         DatumCP datum1raw = Datum::CreateDatum(datum1.key_nm);
                         DatumCP datum2raw = Datum::CreateDatum(datum2.key_nm);
 
-                        bool deprecated1 = datum1raw->IsDeprecated();
-                        bool deprecated2 = datum2raw->IsDeprecated();
+                        bool deprecated1 = (nullptr != datum1raw) && datum1raw->IsDeprecated();
+                        bool deprecated2 = (nullptr != datum2raw) && datum2raw->IsDeprecated();
 
-                        datum1raw->Destroy();
-                        datum2raw->Destroy();
+                        if (nullptr != datum1raw)
+                            datum1raw->Destroy();
+                        if (nullptr != datum2raw)
+                            datum2raw->Destroy();
                         oneIsDeprecated = deprecated1 || deprecated2; // This flag is used below for testing geodetic path.
                         if (!deprecated1 && !deprecated2)
                             return false;  // None are deprecated ... we consider different.
@@ -20497,11 +20570,13 @@ bool shallowCompare
                         DatumCP datum1raw = Datum::CreateDatum(datum1.key_nm);
                         DatumCP datum2raw = Datum::CreateDatum(datum2.key_nm);
 
-                        bool deprecated1 = datum1raw->IsDeprecated();
-                        bool deprecated2 = datum2raw->IsDeprecated();
+                        bool deprecated1 = (nullptr != datum1raw) && datum1raw->IsDeprecated();
+                        bool deprecated2 = (nullptr != datum2raw) && datum2raw->IsDeprecated();
 
-                        datum1raw->Destroy();
-                        datum2raw->Destroy();
+                        if (nullptr != datum1raw)
+                            datum1raw->Destroy();
+                        if (nullptr != datum2raw)
+                            datum2raw->Destroy();
                         oneIsDeprecated = deprecated1 || deprecated2; // This flag is used below for testing geodetic path.
                         if (!deprecated1 && !deprecated2)
                             return false;  // None are deprecated ... we consider different.
@@ -23062,12 +23137,12 @@ DPoint3dCR      inXYZ
         // Elevation is not ellipsoid based which is the result of the previous function
         // We must convert
 
-        // If elevation datum is NGVD29 based then we need to initialize the vertical datum conversion.
-        if (vdcNGVD29 == elevationDatumCode)
-            if (0 != CSvrtconInit())
-                return REPROJECT_CSMAPERR_VerticalDatumConversionError;
-
         VerticalDatumConverter* vertConverter =  new VerticalDatumConverter (IsNAD27(), vdcEllipsoid, elevationDatumCode);
+        if (nullptr == vertConverter->GetLegacyConverter())
+            {
+            delete vertConverter;
+            return REPROJECT_CSMAPERR_VerticalDatumConversionError;
+            }
 
         GeoPoint inLatLong = {outLatLong.longitude, outLatLong.latitude, outLatLong.elevation};
 
@@ -23125,12 +23200,12 @@ GeoPointCR      inLatLong
         // Elevation is not local ellipsoid based which is the required input of the geocentric function
         // We must convert
 
-        // If elevation datum is NGVD29 based then we need to initialize the vertical datum conversion.
-        if (vdcNGVD29 == elevationDatumCode)
-            if (0 != CSvrtconInit())
-                return REPROJECT_CSMAPERR_VerticalDatumConversionError;
-
         VerticalDatumConverter* vertConverter =  new VerticalDatumConverter (IsNAD27(), elevationDatumCode, vdcEllipsoid);
+        if (nullptr == vertConverter->GetLegacyConverter())
+            {
+            delete vertConverter;
+            return REPROJECT_CSMAPERR_VerticalDatumConversionError;
+            }
 
         vertConverter->ConvertElevation (effectInLatLong, inLatLong, inLatLong);
 
@@ -24858,6 +24933,18 @@ DatumCP             Datum::CreateDatum (Utf8CP keyName)
     return new Datum (keyName);
     }
 
+static DatumCP GetWgs84Datum()
+    {
+    auto& datum = Wgs84DatumCache();
+    if (nullptr == datum)
+        {
+        datum.reset(Datum::CreateDatum("WGS84"));
+        if (nullptr != datum && !datum->IsValid())
+            datum.reset();
+        }
+    return datum.get();
+    }
+
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
@@ -25360,7 +25447,7 @@ StatusInt         Datum::ToJson(BeJsValue jsonValue, bool expandEllipsoid, bool 
         return ERROR;
 
     // Now we need to obtain the geodetic transformation to WGS84
-    static DatumCP wgs84Datum = Datum::CreateDatum("WGS84");
+    DatumCP wgs84Datum = GetWgs84Datum();
 
     if (wgs84Datum == nullptr)
         return ERROR;
@@ -25625,7 +25712,10 @@ bvector<GeodeticTransformPathCP> const & Datum::GetAdditionalGeodeticTransformPa
                 if (nullptr != currentDatum)
                     {
                     if (excludeDeprecated && currentDatum->IsDeprecated())
+                        {
+                        currentDatum->Destroy();
                         continue;
+                        }
 
                     GeodeticTransformPathCP newPath = GeodeticTransformPath::Create(*this, *currentDatum);
                     if (nullptr != newPath)
@@ -25923,15 +26013,18 @@ bool            Datum::IsWGS84Coincident () const
         return true;
 
     // Now we need to obtain the geodetic transformation to WGS84
-    static DatumCP wgs84Datum;
-    if (nullptr == wgs84Datum)
-        wgs84Datum = Datum::CreateDatum("WGS84");
+    DatumCP wgs84Datum = GetWgs84Datum();
 
     if (nullptr == wgs84Datum || !wgs84Datum->IsValid())
         return false; // Can only occur if dictionary files absent
 
+    CSDatum* datum = GetCSDatum();
+    CSDatum* wgs84CsDatum = wgs84Datum->GetCSDatum();
+    if (nullptr == datum || nullptr == wgs84CsDatum)
+        return false;
+
     // We do a datum compare
-    if (DatumEquivalent(*(GetCSDatum()), *(wgs84Datum->GetCSDatum()), true, true, false))
+    if (DatumEquivalent(*datum, *wgs84CsDatum, true, true, false))
         return true;
 
     // This call forces extraction of geodetic transforms from system dictionary
@@ -26721,14 +26814,6 @@ bool            Datum::IsEquivalent (DatumCR compareTo, bool looselyCompare) con
         return false;
 
     // Now we obtain the DatumTransform to WGS84 for both
-
-    // Now we need to obtain the geodetic transformation to WGS84
-    static DatumCP wgs84Datum;
-    if (nullptr == wgs84Datum)
-        wgs84Datum = Datum::CreateDatum("WGS84");
-
-    if (wgs84Datum == nullptr)
-        return false;
 
     // This call forces extraction of geodetic transforms from system dictionary
     if (nullptr != GetGeodeticTransformPathToWGS84() && nullptr != compareTo.GetGeodeticTransformPathToWGS84() &&
@@ -29830,7 +29915,7 @@ GeodeticTransformPathP         GeodeticTransformPath::CreateToWgs84
     if (!BaseGCS::IsLibraryInitialized())
         return NULL;
 
-    static DatumCP wgs84Datum = Datum::CreateDatum("WGS84");
+    DatumCP wgs84Datum = GetWgs84Datum();
     if (nullptr == wgs84Datum)
         return nullptr;
 
@@ -30726,9 +30811,7 @@ struct AssetDirFile : _csFile {
 #endif
 #endif
     }
-    virtual int printf(Utf8CP format...) override {
-        va_list args;
-        va_start(args, format);
+    virtual int vprintf(Utf8CP format, va_list args) override {
         return vfprintf(m_file, format, args);
     }
     virtual ~AssetDirFile() {}
@@ -30757,7 +30840,9 @@ int CS_truncate(_csFile* stream, long writePosition) { return stream->truncate(w
 int CS_fprintf(_csFile* stream, Utf8CP format...) {
     va_list args;
     va_start(args, format);
-    return stream->printf(format, args);
+    int result = stream->vprintf(format, args);
+    va_end(args);
+    return result;
 }
 cs_Time_ CS_fileModTime(Utf8CP filePath) {
     auto row = BentleyApi::GeoCoordinates::GeoCoordWorkspaces::GetRow(filePath);

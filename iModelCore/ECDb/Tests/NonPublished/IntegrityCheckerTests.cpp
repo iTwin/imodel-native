@@ -831,6 +831,132 @@ TEST_F(IntegrityCheckerFixture, check_diverged_prop_maps_across_overflow_table) 
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(IntegrityCheckerFixture, inherited_override_storage_projection) {
+    ASSERT_EQ(SUCCESS, SetupECDb("inherited_override_storage_projection.ecdb", SchemaItem(R"xml(
+    <ECSchema schemaName="ProjectionTest" alias="pt" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+        <ECEntityClass typeName="Element">
+            <ECCustomAttributes>
+                <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                <JoinedTablePerDirectSubclass xmlns="ECDbMap.02.00.00"/>
+                <ShareColumns xmlns="ECDbMap.02.00.00">
+                    <MaxSharedColumnsBeforeOverflow>0</MaxSharedColumnsBeforeOverflow>
+                    <ApplyToSubclassesOnly>true</ApplyToSubclassesOnly>
+                </ShareColumns>
+            </ECCustomAttributes>
+        </ECEntityClass>
+        <ECEntityClass typeName="Device">
+            <BaseClass>Element</BaseClass>
+            <ECProperty propertyName="ServiceName" typeName="string"/>
+        </ECEntityClass>
+        <ECEntityClass typeName="Instrument">
+            <BaseClass>Device</BaseClass>
+        </ECEntityClass>
+        <ECEntityClass typeName="PipingComponent">
+            <BaseClass>Instrument</BaseClass>
+            <ECProperty propertyName="ServiceName" typeName="string"/>
+            <ECProperty propertyName="DesignLength" typeName="string"/>
+        </ECEntityClass>
+        <ECEntityClass typeName="Flange">
+            <BaseClass>PipingComponent</BaseClass>
+        </ECEntityClass>
+        <ECEntityClass typeName="ThreadedFlange">
+            <BaseClass>Flange</BaseClass>
+        </ECEntityClass>
+        <ECEntityClass typeName="AReducingThreadedFlange">
+            <BaseClass>ThreadedFlange</BaseClass>
+            <ECProperty propertyName="ServiceName" typeName="string"/>
+            <ECProperty propertyName="DesignLength" typeName="string"/>
+        </ECEntityClass>
+    </ECSchema>)xml")));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteECSql(
+        "INSERT INTO pt.ThreadedFlange(ServiceName,DesignLength) VALUES('SERVICE_VALUE','LENGTH_VALUE')"));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    const Utf8String serviceColumn = GetMappedColumn(m_ecdb, "ThreadedFlange", "ServiceName");
+    const Utf8String lengthColumn = GetMappedColumn(m_ecdb, "ThreadedFlange", "DesignLength");
+    ASSERT_NE(serviceColumn, lengthColumn);
+    ASSERT_LT(m_ecdb.Schemas().GetClassId("pt", "AReducingThreadedFlange"),
+        m_ecdb.Schemas().GetClassId("pt", "ThreadedFlange"));
+    Utf8CP queries[] = {
+        "SELECT ServiceName,DesignLength FROM ONLY pt.ThreadedFlange",
+        "SELECT ServiceName,DesignLength FROM pt.ThreadedFlange"
+    };
+    Utf8String expectedNativeSql[2];
+    auto verify = [&](bool captureNativeSql) {
+        for (size_t i = 0; i < 2; ++i) {
+            ECSqlStatement stmt;
+            ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, queries[i]));
+            if (captureNativeSql)
+                expectedNativeSql[i] = stmt.GetNativeSql();
+            else
+                EXPECT_EQ(expectedNativeSql[i], stmt.GetNativeSql());
+            ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+            EXPECT_STREQ("SERVICE_VALUE", stmt.GetValueText(0));
+            EXPECT_STREQ("LENGTH_VALUE", stmt.GetValueText(1));
+            EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+        }
+    };
+    verify(true);
+
+    // An empty, lower-id descendant must not supply storage for an ONLY query on its parent.
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(R"sql(
+        UPDATE ec_PropertyMap SET ColumnId=CASE
+        WHEN PropertyPathId IN (SELECT Id FROM ec_PropertyPath WHERE AccessString='ServiceName') THEN (
+            SELECT pm.ColumnId FROM ec_PropertyMap pm
+            JOIN ec_PropertyPath pp ON pp.Id=pm.PropertyPathId
+            JOIN ec_Class c ON c.Id=pm.ClassId
+            WHERE c.Name='ThreadedFlange' AND pp.AccessString='DesignLength')
+        ELSE (
+            SELECT pm.ColumnId FROM ec_PropertyMap pm
+            JOIN ec_PropertyPath pp ON pp.Id=pm.PropertyPathId
+            JOIN ec_Class c ON c.Id=pm.ClassId
+            WHERE c.Name='ThreadedFlange' AND pp.AccessString='ServiceName') END
+        WHERE ClassId IN (SELECT Id FROM ec_Class WHERE Name='AReducingThreadedFlange')
+            AND PropertyPathId IN (SELECT Id FROM ec_PropertyPath WHERE AccessString IN ('ServiceName','DesignLength'))
+    )sql"));
+    ASSERT_EQ(2, m_ecdb.GetModifiedRowCount());
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb());
+    EXPECT_EQ(serviceColumn, GetMappedColumn(m_ecdb, "ThreadedFlange", "ServiceName"));
+    EXPECT_EQ(lengthColumn, GetMappedColumn(m_ecdb, "AReducingThreadedFlange", "ServiceName"));
+    ASSERT_TRUE(EnableECSqlExperimentalFeatures(m_ecdb, true));
+    EXPECT_NE(ParseJSON("[]"), RunPropertyMapDivergenceCheck(m_ecdb));
+    verify(false);
+
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteECSql(
+        "INSERT INTO pt.AReducingThreadedFlange(ServiceName,DesignLength) VALUES('CHILD_SERVICE','CHILD_LENGTH')"));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb());
+    {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb,
+            "SELECT ServiceName,DesignLength FROM ONLY pt.AReducingThreadedFlange"));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("CHILD_SERVICE", stmt.GetValueText(0));
+        EXPECT_STREQ("CHILD_LENGTH", stmt.GetValueText(1));
+        EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+    {
+        // Divergent populated storage is still invalid: a parent projection cannot use both mappings.
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb,
+            "SELECT ServiceName,DesignLength FROM pt.ThreadedFlange WHERE ECClassId IS (pt.AReducingThreadedFlange)"));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("CHILD_LENGTH", stmt.GetValueText(0));
+        EXPECT_STREQ("CHILD_SERVICE", stmt.GetValueText(1));
+        EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+    {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, queries[0]));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("SERVICE_VALUE", stmt.GetValueText(0));
+        EXPECT_STREQ("LENGTH_VALUE", stmt.GetValueText(1));
+        EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+}
+
 TEST_F(IntegrityCheckerFixture, check_diverged_prop_maps_property_override) {
     ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("check_diverged_prop_maps_override.ecdb", SchemaItem(R"xml(<?xml version="1.0" encoding="UTF-8"?>
     <ECSchema schemaName="TestSchema" alias="ts" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
@@ -908,6 +1034,87 @@ TEST_F(IntegrityCheckerFixture, check_diverged_prop_maps_property_override) {
         ]
     )json", baseColumn.c_str(), divergedColumn.c_str());
     ASSERT_STREQ(ParseJSON(expectedJSON.c_str()).c_str(), RunPropertyMapDivergenceCheck(m_ecdb).c_str()) << "a divergence on an overridden property must be reported";
+    m_ecdb.AbandonChanges();
+}
+
+//---------------------------------------------------------------------------------------
+// An override that a later schema import adds to a class is mapped through its own property
+// path, while the base class keeps the path of the overridden property. Before the column
+// factory reused the base class' column for such an override, the import could map it to a
+// new column, so the class read and wrote a different column than queries through its base.
+// That divergence must be reported although the class and its base use different paths.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(IntegrityCheckerFixture, check_diverged_prop_maps_override_added_by_later_import) {
+    Utf8CP const schemaXml = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+    <ECSchema schemaName="TestSchema" alias="ts" version="01.00.%s" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+        <ECEntityClass typeName="Parent">
+            <ECCustomAttributes>
+                <ClassMap xmlns="ECDbMap.02.00.00">
+                    <MapStrategy>TablePerHierarchy</MapStrategy>
+                </ClassMap>
+                <ShareColumns xmlns="ECDbMap.02.00.00"/>
+            </ECCustomAttributes>
+            <ECProperty propertyName="Name" typeName="string"/>
+        </ECEntityClass>
+        <ECEntityClass typeName="Sub">
+            <BaseClass>Parent</BaseClass>
+            %s
+            <ECProperty propertyName="SubProp" typeName="string"/>
+        </ECEntityClass>
+        <ECEntityClass typeName="SubSub">
+            <BaseClass>Sub</BaseClass>
+        </ECEntityClass>
+    </ECSchema>)xml";
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("check_diverged_prop_maps_later_override.ecdb", SchemaItem(Utf8PrintfString(schemaXml, "00", "").c_str())));
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(Utf8PrintfString(schemaXml, "01", R"xml(<ECProperty propertyName="Name" typeName="string"/>)xml").c_str())));
+    ASSERT_TRUE(EnableECSqlExperimentalFeatures(m_ecdb, true));
+
+    const auto getPathRootClass = [&](Utf8CP className) {
+        Statement stmt;
+        EXPECT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb, R"sql(
+            SELECT rootClass.Name FROM ec_PropertyMap pm
+                JOIN ec_PropertyPath pp ON pp.Id = pm.PropertyPathId
+                JOIN ec_Property rootProp ON rootProp.Id = pp.RootPropertyId
+                JOIN ec_Class rootClass ON rootClass.Id = rootProp.ClassId
+                WHERE pm.ClassId = (SELECT Id FROM ec_Class WHERE Name = ?) AND pp.AccessString = 'Name')sql"));
+        stmt.BindText(1, className, Statement::MakeCopy::No);
+        return BE_SQLITE_ROW == stmt.Step() ? Utf8String(stmt.GetValueText(0)) : Utf8String();
+    };
+    ASSERT_STREQ("Parent", getPathRootClass("Parent").c_str());
+    ASSERT_STREQ("Sub", getPathRootClass("Sub").c_str()) << "Sub must map the override it gained in the second import through its own property path";
+
+    const Utf8String baseColumn = GetMappedColumn(m_ecdb, "Parent", "Name");
+    ASSERT_STREQ(baseColumn.c_str(), GetMappedColumn(m_ecdb, "Sub", "Name").c_str());
+    ASSERT_STREQ(baseColumn.c_str(), GetMappedColumn(m_ecdb, "SubSub", "Name").c_str());
+    ASSERT_STREQ(ParseJSON("[]").c_str(), RunPropertyMapDivergenceCheck(m_ecdb).c_str()) << "an override with its own property path that uses the base class' column is not a divergence";
+
+    // Move Sub's map of the override to another column, as the import did before the fix.
+    const Utf8String divergedColumn = GetMappedColumn(m_ecdb, "Sub", "SubProp");
+    ASSERT_EQ(BE_SQLITE_OK, DivergePropertyMap(m_ecdb, "Sub", "Sub", "Name", "SubProp"));
+
+    const auto expectedJSON = Utf8PrintfString(R"json(
+        [
+            {
+                "sno": 1,
+                "derivedClassName": "TestSchema:Sub",
+                "baseClassName": "TestSchema:Parent",
+                "propertyName": "Name",
+                "baseColumn": "%s",
+                "divergedColumn": "%s"
+            },
+            {
+                "sno": 2,
+                "derivedClassName": "TestSchema:SubSub",
+                "baseClassName": "TestSchema:Sub",
+                "propertyName": "Name",
+                "baseColumn": "%s",
+                "divergedColumn": "%s"
+            }
+        ]
+    )json", baseColumn.c_str(), divergedColumn.c_str(), divergedColumn.c_str(), baseColumn.c_str());
+    ASSERT_STREQ(ParseJSON(expectedJSON.c_str()).c_str(), RunPropertyMapDivergenceCheck(m_ecdb).c_str()) << "a divergence on an override with its own property path must be reported";
     m_ecdb.AbandonChanges();
 }
 
