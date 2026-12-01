@@ -419,6 +419,7 @@ private:
     BeSQLite::SnappyToBlob   m_snappyTo;
     TxnRelationshipLinkTables m_rlt;
     bool m_allowSaveChangesDuringRebase = false;
+    bool m_propagationFailed = false;
     int m_txnErrors = 0;
     bool m_fatalValidationError;
     bool m_initTableHandlers;

@@ -1184,6 +1184,15 @@ void TxnManager::OnRollback(ChangeStreamCR changeSet) {
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
 ChangeTracker::OnCommitStatus TxnManager::_OnCommit(bool isCommit, Utf8CP operation) {
+    // A failed propagation has already discarded the tracked changes, but they are still in the open SQLite transaction.
+    // Committing them now would leave them out of the Txn, so only abandoning them is allowed.
+    if (!isCommit) {
+        m_propagationFailed = false;
+    } else if (m_propagationFailed) {
+        LOG.error("Changes must be abandoned after a failed propagation");
+        return OnCommitStatus::PropagateChangesFailed;
+    }
+
     auto conf = PullMergeConf::Load(m_dgndb);
 
     // During PullMergeEnd() we donot allow COMMIT but we do let be_Local which is untracked to be saved.
@@ -1292,6 +1301,7 @@ ChangeTracker::OnCommitStatus TxnManager::_OnCommit(bool isCommit, Utf8CP operat
 
         const auto status = PropagateChanges();   // Propagate to generate indirect changes
         if (BE_SQLITE_OK != status) {
+            m_propagationFailed = true;
             return OnCommitStatus::PropagateChangesFailed;
         }
 

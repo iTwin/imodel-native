@@ -564,9 +564,15 @@ describe("elementDependency", () => {
     assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
 
     // e1 --> e2 --> e1 is a cycle, propagation fails
-    for (const rel of [makeEDE(e1id, e2id), makeEDE(e2id, e1id)])
-      db.insertLinkTableRelationship(rel);
+    const ede_1_2 = makeEDE(e1id, e2id);
+    const ede_2_1 = makeEDE(e2id, e1id);
+    for (const rel of [ede_1_2, ede_2_1])
+      rel.id = db.insertLinkTableRelationship(rel);
 
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+
+    // The failed save discarded the tracked changes, so even a corrected state cannot be saved until the changes are abandoned
+    db.deleteLinkTableRelationship(ede_2_1);
     assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
     assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
 
