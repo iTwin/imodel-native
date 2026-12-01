@@ -10,8 +10,6 @@
 #include <ECDb/IECSqlValue.h>
 #include <ECDb/SchemaManager.h>
 #include <list>
-#include <optional>
-#include <vector>
 
 BEGIN_BENTLEY_SQLITE_EC_NAMESPACE
 struct PropertyBinder final {

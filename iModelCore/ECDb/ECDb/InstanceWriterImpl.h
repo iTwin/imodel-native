@@ -33,6 +33,7 @@ struct InstanceWriter::Impl final {
         private:
             ECClassId m_classId;
             WriterOp m_op;
+
         public:
             CacheKey(ECClassId classId, WriterOp op) : m_classId(classId), m_op(op) {}
             CacheKey(CacheKey const&) = default;
@@ -42,13 +43,14 @@ struct InstanceWriter::Impl final {
             ECClassId GetClassId() const { return m_classId; }
             WriterOp GetOp() const { return m_op; }
 
-            bool operator()(CacheKey const& rhs) const { return *this < rhs; }
+            bool operator()(CacheKey const& rhs) const {
+                return m_classId < rhs.m_classId || (m_classId == rhs.m_classId && (int)m_op < (int)rhs.m_op);
+            }
             bool operator<(CacheKey const& rhs) const {
-                if (m_classId != rhs.m_classId) return m_classId < rhs.m_classId;
-                return (int)m_op < (int)rhs.m_op;
+                return m_classId < rhs.m_classId || (m_classId == rhs.m_classId && (int)m_op < (int)rhs.m_op);
             }
             bool operator>(CacheKey const& rhs) const {
-                return rhs < *this;
+                return m_classId > rhs.m_classId || (m_classId == rhs.m_classId && (int)m_op > (int)rhs.m_op);
             }
             bool operator==(CacheKey const& rhs) const {
                 return m_classId == rhs.m_classId && m_op == rhs.m_op;
@@ -172,6 +174,7 @@ struct InstanceWriter::Impl final {
 private:
     MruStatementCache m_cache;
     Utf8String m_error;
+
     static ECSqlStatus BindDataProperty(BindContext& ctx, ECPropertyCR propMap, IECSqlBinder& binder, BeJsConst val);
     static ECSqlStatus BindNavigationProperty(BindContext& ctx, NavigationECPropertyCR prop, IECSqlBinder& binder, BeJsConst val);
     static ECSqlStatus BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBinder& binder, BeJsConst val, Utf8CP propertyName, Utf8StringCR extendType);
@@ -185,6 +188,7 @@ private:
 
     static bool TryGetECClassId(BindContext& ctx, BeJsConst val, ECClassId& id);
     static bool TryGetECInstanceId(BindContext& ctx, BeJsConst val, ECInstanceId& id);
+
 public:
     Impl(ECDbCR ecdb, uint32_t cacheSize) : m_cache(ecdb, cacheSize) {}
     Impl(Impl const&) = delete;
