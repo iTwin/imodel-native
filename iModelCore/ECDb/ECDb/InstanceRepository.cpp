@@ -90,9 +90,67 @@ DbResult InstanceRepository::Delete(ECInstanceKeyCR key, BeJsConst userOptions, 
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-bool InstanceRepository::TryGetLastWriteConflictDetail(BeJsValue out) const {
+DbResult InstanceRepository::GetUniqueIndexClassScope(Utf8CP indexName, BeJsValue out) const {
     BeMutexHolder _(m_mutex);
-    return m_ecdb.GetInstanceWriter().TryGetLastWriteConflictDetail(out);
+    m_lastError.clear();
+    auto const& schemas = m_ecdb.Schemas().Main();
+    auto const& dbSchema = schemas.GetDbSchema();
+    if (SUCCESS != dbSchema.LoadIndexDefs()) {
+        m_lastError = "Failed to load index definitions";
+        return BE_SQLITE_ERROR;
+    }
+
+    DbIndex const* index = nullptr;
+    for (auto table : dbSchema.Tables()) {
+        for (auto const& candidate : table->GetIndexes()) {
+            if (candidate->GetName().EqualsIAscii(indexName)) {
+                index = candidate.get();
+                break;
+            }
+        }
+        if (index != nullptr)
+            break;
+    }
+    if (index == nullptr || !index->GetIsUnique()) {
+        m_lastError.Sprintf("Unique index not found: %s", indexName);
+        return BE_SQLITE_NOTFOUND;
+    }
+
+    Utf8String whereClause, classFilter;
+    if (SUCCESS != DbSchemaPersistenceManager::GenerateIndexWhereClause(whereClause, m_ecdb, *index, &classFilter)) {
+        m_lastError.Sprintf("Failed to determine class scope of index %s", indexName);
+        return BE_SQLITE_ERROR;
+    }
+
+    Statement filter;
+    if (!classFilter.empty()) {
+        Utf8PrintfString sql("SELECT 1 FROM (SELECT ? AS [%s]) WHERE %s",
+                             index->GetTable().GetECClassIdColumn().GetName().c_str(), classFilter.c_str());
+        DbResult rc = filter.Prepare(m_ecdb, sql.c_str());
+        if (rc != BE_SQLITE_OK) {
+            m_lastError.Sprintf("Failed to prepare class scope for index %s", indexName);
+            return rc;
+        }
+    }
+
+    out.toArray();
+    for (auto classId : schemas.GetLightweightCache().GetClassesForTable(index->GetTable())) {
+        if (!classFilter.empty()) {
+            filter.Reset();
+            filter.ClearBindings();
+            DbResult rc = filter.BindId(1, classId);
+            if (rc == BE_SQLITE_OK)
+                rc = filter.Step();
+            if (rc == BE_SQLITE_DONE)
+                continue;
+            if (rc != BE_SQLITE_ROW) {
+                m_lastError.Sprintf("Failed to evaluate class scope for index %s", indexName);
+                return rc;
+            }
+        }
+        out.appendValue() = classId.ToHexStr();
+    }
+    return BE_SQLITE_OK;
 }
 
 //---------------------------------------------------------------------------------------

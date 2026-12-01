@@ -69,9 +69,9 @@ private:
     static void DoAppendForeignKeyDdl(Utf8StringR ddl, ForeignKeyDbConstraint const&);
     static void AppendColumnNamesToDdl(Utf8StringR ddl, std::vector<DbColumn const*> const&);
 
-    static BentleyStatus GenerateIndexWhereClause(Utf8StringR ddl, ECDbCR, DbIndex const&);
-
 public:
+
+    static BentleyStatus GenerateIndexWhereClause(Utf8StringR ddl, ECDbCR, DbIndex const&, Utf8String* classIdFilter = nullptr);
 
     static BentleyStatus RunPragmaTableInfo(std::vector<SqliteColumnInfo>& colInfos, ECDbCR, Utf8StringCR tableName, Utf8CP tableSpace = nullptr);
 

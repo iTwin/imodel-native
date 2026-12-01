@@ -459,19 +459,6 @@ export declare namespace IModelJsNative {
     classFullName: string;
   }
 
-  /**
-   * Attached as `conflictDetail` to the error thrown by `insertInstance`/`updateInstance` when the write failed
-   * with a UNIQUE constraint violation (`errorNumber` of `DbResult.BE_SQLITE_CONSTRAINT_UNIQUE`). SQLite reports
-   * only the first index that was violated, so exactly one constraint is ever described.
-   */
-  interface UniqueConstraintConflictDetail {
-    kind: "UniqueConstraint";
-    /** The JS-cased names of the root properties making up the violated unique index. */
-    uniqueConstraintProperties: string[];
-    /** The pre-existing instance that the write collided with. Absent if it could not be identified. */
-    conflictingInstance?: NodeJS.Dict<any>;
-  }
-
   /** @see `FontType` from `@itwin/core-common` */
   type FontType = CoreFontType;
 
@@ -714,9 +701,11 @@ export declare namespace IModelJsNative {
     public getIModelProps(when?: "pullMerge"): IModelProps;
     public resolveInstanceKey(args: ResolveInstanceKeyArgs): ResolveInstanceKeyResult;
     public readInstance(key: NodeJS.Dict<any>, args: NodeJS.Dict<any>): NodeJS.Dict<any>;
-    /** Throws on failure. A UNIQUE constraint violation additionally carries a [[UniqueConstraintConflictDetail]] as `conflictDetail`. */
+    /** Return the classes whose rows participate in an ECDb-managed unique index. */
+    public getUniqueIndexClassScope(indexName: string): Id64String[];
+    /** Throws on failure. */
     public insertInstance(inst: NodeJS.Dict<any>, args: NodeJS.Dict<any>): Id64String;
-    /** Throws on failure. A UNIQUE constraint violation additionally carries a [[UniqueConstraintConflictDetail]] as `conflictDetail`. */
+    /** Throws on failure. */
     public updateInstance(inst: NodeJS.Dict<any>, args: NodeJS.Dict<any>): boolean;
     public deleteInstance(key: NodeJS.Dict<any>, args: NodeJS.Dict<any>): boolean;
     /** Delete the instances identified by `keys` (each `{ id, classFullName }`), in order, with foreign key checks deferred
@@ -947,9 +936,11 @@ export declare namespace IModelJsNative {
     public getFilePath(): string;
     public resolveInstanceKey(args: ResolveInstanceKeyArgs): ResolveInstanceKeyResult;
     public readInstance(key: NodeJS.Dict<any>, args: NodeJS.Dict<any>): NodeJS.Dict<any>;
-    /** Throws on failure. A UNIQUE constraint violation additionally carries a [[UniqueConstraintConflictDetail]] as `conflictDetail`. */
+    /** Return the classes whose rows participate in an ECDb-managed unique index. */
+    public getUniqueIndexClassScope(indexName: string): Id64String[];
+    /** Throws on failure. */
     public insertInstance(inst: NodeJS.Dict<any>, args: NodeJS.Dict<any>): Id64String;
-    /** Throws on failure. A UNIQUE constraint violation additionally carries a [[UniqueConstraintConflictDetail]] as `conflictDetail`. */
+    /** Throws on failure. */
     public updateInstance(inst: NodeJS.Dict<any>, args: NodeJS.Dict<any>): boolean;
     public deleteInstance(key: NodeJS.Dict<any>, args: NodeJS.Dict<any>): boolean;
     /** Import V8-serialized CSV rows using one prepared ECSQL statement.

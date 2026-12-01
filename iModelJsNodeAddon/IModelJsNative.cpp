@@ -475,6 +475,9 @@ public:
         auto& db = GetOpenedDb(info);
         return JsInterop::InsertInstance(db, info);
     }
+    Napi::Value GetUniqueIndexClassScope(NapiInfoCR info) {
+        return JsInterop::GetUniqueIndexClassScope(GetOpenedDb(info), info);
+    }
     Napi::Value UpdateInstance(NapiInfoCR info) {
         auto& db = GetOpenedDb(info);
         return JsInterop::UpdateInstance(db, info);
@@ -696,6 +699,7 @@ public:
             InstanceMethod("openDb", &NativeECDb::OpenDb),
             InstanceMethod("readInstance", &NativeECDb::ReadInstance),
             InstanceMethod("insertInstance", &NativeECDb::InsertInstance),
+            InstanceMethod("getUniqueIndexClassScope", &NativeECDb::GetUniqueIndexClassScope),
             InstanceMethod("updateInstance", &NativeECDb::UpdateInstance),
             InstanceMethod("deleteInstance", &NativeECDb::DeleteInstance),
             InstanceMethod("importCSVData", &NativeECDb::ImportCSVData),
@@ -2767,6 +2771,9 @@ struct NativeDgnDb : BeObjectWrap<NativeDgnDb>, SQLiteOps<DgnDb>
         auto& db = GetWritableDb(info);
         return JsInterop::InsertInstance(db, info);
     }
+    Napi::Value GetUniqueIndexClassScope(NapiInfoCR info) {
+        return JsInterop::GetUniqueIndexClassScope(GetOpenedDb(info), info);
+    }
     Napi::Value UpdateInstance(NapiInfoCR info) {
         auto& db = GetWritableDb(info);
         return JsInterop::UpdateInstance(db, info);
@@ -3414,6 +3421,7 @@ struct NativeDgnDb : BeObjectWrap<NativeDgnDb>, SQLiteOps<DgnDb>
             InstanceMethod("resolveInstanceKey", &NativeDgnDb::ResolveInstanceKey),
             InstanceMethod("readInstance", &NativeDgnDb::ReadInstance),
             InstanceMethod("insertInstance", &NativeDgnDb::InsertInstance),
+            InstanceMethod("getUniqueIndexClassScope", &NativeDgnDb::GetUniqueIndexClassScope),
             InstanceMethod("updateInstance", &NativeDgnDb::UpdateInstance),
             InstanceMethod("deleteInstance", &NativeDgnDb::DeleteInstance),
             InstanceMethod("deleteInstancesDeferringForeignKeys", &NativeDgnDb::DeleteInstancesDeferringForeignKeys),

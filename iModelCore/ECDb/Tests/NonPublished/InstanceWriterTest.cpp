@@ -1164,6 +1164,17 @@ struct UniqueConstraintConflictTests {
         </ECEntityClass>
         <ECEntityClass typeName="SpecialElement" modifier="None">
             <BaseClass>Element</BaseClass>
+            <ECCustomAttributes>
+                <DbIndexList xmlns="ECDbMap.02.00">
+                    <Indexes>
+                        <DbIndex>
+                            <IsUnique>True</IsUnique>
+                            <Name>uix_special_extra</Name>
+                            <Properties><string>Extra</string></Properties>
+                        </DbIndex>
+                    </Indexes>
+                </DbIndexList>
+            </ECCustomAttributes>
             <ECProperty propertyName="Extra" typeName="string"/>
         </ECEntityClass>
         <ECRelationshipClass typeName="OwnerOwnsElements" strength="referencing" modifier="Sealed">
@@ -1173,83 +1184,30 @@ struct UniqueConstraintConflictTests {
     </ECSchema>)xml";
 };
 
-//---------------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+------
-TEST_F(InstanceWriterFixture, UniqueConstraintConflictDetailOnInsert) {
+TEST_F(InstanceWriterFixture, UniqueIndexClassScope) {
     ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(UniqueConstraintConflictTests::schemaXml)));
+    auto element = m_ecdb.Schemas().GetClass("TestSchema", "Element");
+    auto special = m_ecdb.Schemas().GetClass("TestSchema", "SpecialElement");
+    ASSERT_NE(nullptr, element);
+    ASSERT_NE(nullptr, special);
 
-    ASSERT_EQ(BE_SQLITE_DONE, insertInstance(R"json({ "id": "0x100", "className": "TestSchema.Owner", "name": "Acme" })json"));
-    ASSERT_EQ(BE_SQLITE_DONE, insertInstance(R"json({ "id": "0x200", "className": "TestSchema.Element", "code": "A", "label": "first", "owner": { "id": "0x100" } })json"));
-    m_ecdb.SaveChanges();
+    auto& repo = m_ecdb.GetInstanceRepository();
+    BeJsDocument scope;
+    ASSERT_EQ(BE_SQLITE_OK, repo.GetUniqueIndexClassScope("uix_element_code_owner", scope)) << repo.GetLastError();
+    ASSERT_EQ(2, scope.size());
+    std::set<Utf8String> classes;
+    for (unsigned i = 0; i < scope.size(); ++i)
+        classes.insert(scope[i].asString());
+    EXPECT_EQ(1, classes.count(element->GetId().ToHexStr()));
+    EXPECT_EQ(1, classes.count(special->GetId().ToHexStr()));
 
-    // A different class in the same table, but the same values for the unique index.
-    ASSERT_EQ(BE_SQLITE_CONSTRAINT_UNIQUE, insertInstance(R"json({ "id": "0x201", "className": "TestSchema.SpecialElement", "code": "A", "owner": { "id": "0x100" }, "extra": "e" })json"));
+    BeJsDocument specialScope;
+    ASSERT_EQ(BE_SQLITE_OK, repo.GetUniqueIndexClassScope("uix_special_extra", specialScope)) << repo.GetLastError();
+    ASSERT_EQ(1, specialScope.size());
+    EXPECT_STREQ(special->GetId().ToHexStr().c_str(), specialScope[0u].asCString());
 
-    BeJsDocument detail;
-    ASSERT_TRUE(m_ecdb.GetInstanceWriter().TryGetLastWriteConflictDetail(detail)) << detail.Stringify();
-    EXPECT_STREQ("UniqueConstraint", detail["kind"].asCString());
-
-    auto const& properties = detail["uniqueConstraintProperties"];
-    ASSERT_EQ(2, properties.size());
-    EXPECT_STREQ("code", properties[0u].asCString());
-    EXPECT_STREQ("owner", properties[1u].asCString());
-
-    ASSERT_TRUE(detail.isMember("conflictingInstance"));
-    auto const& conflictingInstance = detail["conflictingInstance"];
-    EXPECT_STREQ("0x200", conflictingInstance["id"].asCString());
-    EXPECT_STREQ("TestSchema.Element", conflictingInstance["classFullName"].asCString());
-    EXPECT_STREQ("first", conflictingInstance["label"].asCString());
-}
-
-//---------------------------------------------------------------------------------------
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+------
-TEST_F(InstanceWriterFixture, UniqueConstraintConflictDetailOnUpdate) {
-    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(UniqueConstraintConflictTests::schemaXml)));
-
-    ASSERT_EQ(BE_SQLITE_DONE, insertInstance(R"json({ "id": "0x100", "className": "TestSchema.Owner", "name": "Acme" })json"));
-    ASSERT_EQ(BE_SQLITE_DONE, insertInstance(R"json({ "id": "0x200", "className": "TestSchema.Element", "code": "A", "label": "first", "owner": { "id": "0x100" } })json"));
-    ASSERT_EQ(BE_SQLITE_DONE, insertInstance(R"json({ "id": "0x201", "className": "TestSchema.Element", "code": "B", "label": "second", "owner": { "id": "0x100" } })json"));
-    m_ecdb.SaveChanges();
-
-    // Only Code is written; Owner.Id comes from the row's current state via the incremental update.
-    BeJsDocument update;
-    update.Parse(R"json({ "id": "0x201", "className": "TestSchema.Element", "code": "A" })json");
-    auto options = InstanceWriter::UpdateOptions();
-    options.UseJsNames(true);
-    ASSERT_EQ(BE_SQLITE_CONSTRAINT_UNIQUE, UpdateInstance(m_ecdb, update, options));
-
-    BeJsDocument detail;
-    ASSERT_TRUE(m_ecdb.GetInstanceWriter().TryGetLastWriteConflictDetail(detail)) << detail.Stringify();
-
-    auto const& properties = detail["uniqueConstraintProperties"];
-    ASSERT_EQ(2, properties.size());
-    EXPECT_STREQ("code", properties[0u].asCString());
-    EXPECT_STREQ("owner", properties[1u].asCString());
-
-    // The row being updated is never its own conflicting row.
-    EXPECT_STREQ("0x200", detail["conflictingInstance"]["id"].asCString());
-}
-
-//---------------------------------------------------------------------------------------
-// The conflict detail is derived from SQLite's error text, so a vendored SQLite upgrade that reworded it would
-// silently stop reporting which columns were involved. Guard the exact format here.
-// @bsimethod
-//+---------------+---------------+---------------+---------------+---------------+------
-TEST_F(InstanceWriterFixture, UniqueConstraintErrorMessageFormat) {
-    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(UniqueConstraintConflictTests::schemaXml)));
-
-    ASSERT_EQ(BE_SQLITE_DONE, insertInstance(R"json({ "id": "0x100", "className": "TestSchema.Owner", "name": "Acme" })json"));
-    ASSERT_EQ(BE_SQLITE_DONE, insertInstance(R"json({ "id": "0x200", "className": "TestSchema.Element", "code": "A", "owner": { "id": "0x100" } })json"));
-    m_ecdb.SaveChanges();
-
-    ASSERT_EQ(BE_SQLITE_CONSTRAINT_UNIQUE, insertInstance(R"json({ "id": "0x201", "className": "TestSchema.Element", "code": "A", "owner": { "id": "0x100" } })json"));
-
-    Utf8StringCR error = m_ecdb.GetInstanceWriter().GetLastError();
-    EXPECT_TRUE(error.Contains("UNIQUE constraint failed: ")) << error;
-    EXPECT_TRUE(error.Contains("ts_Element.Code")) << error;
-    EXPECT_TRUE(error.Contains("ts_Element.OwnerId")) << error;
+    BeJsDocument missing;
+    EXPECT_EQ(BE_SQLITE_NOTFOUND, repo.GetUniqueIndexClassScope("missing", missing));
 }
 
 //---------------------------------------------------------------------------------------

@@ -966,8 +966,7 @@ DbResult JsInterop::ImportSchemas(DgnDbR dgndb, bvector<Utf8String> const& schem
     }
 
 //---------------------------------------------------------------------------------------
-// Throws the JS error for a failed instance write. On a UNIQUE constraint violation the error additionally
-// carries a "conflictDetail" object describing the violated constraint and the row that was collided with.
+// Throws the JS error for a failed instance write.
 // @bsimethod
 //---------------------------------------------------------------------------------------
 [[noreturn]] static void ThrowInstanceWriteException(Napi::Env env, InstanceRepository const& repo, Utf8CP fallbackMessage, DbResult rc) {
@@ -975,11 +974,17 @@ DbResult JsInterop::ImportSchemas(DgnDbR dgndb, bvector<Utf8String> const& schem
     err.Value()["errorNumber"] = (int)rc;
     iTwinErrorId{"be-sqlite", BeSQLiteLib::GetErrorName(rc)}.setITwinErrorId(err);
 
-    BeJsNapiObject conflictDetail(env);
-    if (repo.TryGetLastWriteConflictDetail(conflictDetail))
-        err.Value()["conflictDetail"] = (Napi::Object)conflictDetail;
-
     throw err;
+}
+
+Napi::Value JsInterop::GetUniqueIndexClassScope(ECDbR db, NapiInfoCR info) {
+    REQUIRE_ARGUMENT_STRING(0, indexName);
+    auto& repo = db.GetInstanceRepository();
+    BeJsNapiObject result(info.Env());
+    DbResult rc = repo.GetUniqueIndexClassScope(indexName.c_str(), result["classIds"]);
+    if (rc != BE_SQLITE_OK)
+        ThrowInstanceWriteException(info.Env(), repo, "Failed to determine index scope", rc);
+    return ((Napi::Object)result).Get("classIds");
 }
 
 //---------------------------------------------------------------------------------------

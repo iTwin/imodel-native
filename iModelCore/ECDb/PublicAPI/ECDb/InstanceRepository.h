@@ -33,10 +33,10 @@ public:
     ECDB_EXPORT DbResult Read(BeJsConst key, BeJsValue out, BeJsConst userOptions, JsFormat fmt) const;
     ECDB_EXPORT DbResult Read(ECInstanceKeyCR key, BeJsValue out, BeJsConst userOptions, JsFormat fmt) const;
 
-    Utf8StringCR GetLastError() const { return m_lastError; }
+    //! Return the classes whose rows participate in an ECDb-managed unique index.
+    ECDB_EXPORT DbResult GetUniqueIndexClassScope(Utf8CP indexName, BeJsValue out) const;
 
-    //! See InstanceWriter::TryGetLastWriteConflictDetail.
-    ECDB_EXPORT bool TryGetLastWriteConflictDetail(BeJsValue out) const;
+    Utf8StringCR GetLastError() const { return m_lastError; }
 
 };
 
