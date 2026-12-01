@@ -1173,8 +1173,9 @@ public:
     }
 
     DbResult StopDeferring() {
-        if (m_db.HasDeferredForeignKeyViolations())
-            return BE_SQLITE_CONSTRAINT_FOREIGNKEY;
+        DbResult deferredFKStatus = m_db.QueryDeferredForeignKeyDbStatus();
+        if (deferredFKStatus != BE_SQLITE_OK)
+            return deferredFKStatus;
         if (!m_wasDeferring) {
             auto rc = Exec("PRAGMA defer_foreign_keys = false");
             if (BE_SQLITE_OK != rc)
@@ -1207,7 +1208,7 @@ Napi::Value JsInterop::DeleteInstancesDeferringForeignKeys(ECDbR db, NapiInfoCR 
     };
 
     // Pending violations from earlier work would be discarded when we turn deferral off, so don't touch anything.
-    if (db.HasDeferredForeignKeyViolations())
+    if (db.QueryDeferredForeignKeyDbStatus() != BE_SQLITE_OK)
         return makeResult("pending-violations");
 
     // Without an open transaction, releasing our savepoint would commit, which BeSQLite forbids.
@@ -1229,7 +1230,7 @@ Napi::Value JsInterop::DeleteInstancesDeferringForeignKeys(ECDbR db, NapiInfoCR 
         if (rc != BE_SQLITE_DONE) {
             auto message = GetDeleteInstanceErrorMessage(db);
             throwOnError(scope.RollbackToSavepoint(), "roll back savepoint after delete failure");
-            if (db.HasDeferredForeignKeyViolations())
+            if (db.QueryDeferredForeignKeyDbStatus() != BE_SQLITE_OK)
                 throwOnError(BE_SQLITE_CONSTRAINT_FOREIGNKEY, "clear deferred foreign key violations after delete failure");
             throwOnError(scope.ReleaseSavepoint(), "release savepoint after delete failure");
             throwOnError(scope.StopDeferring(), "stop deferring foreign keys after delete failure");
@@ -1238,7 +1239,7 @@ Napi::Value JsInterop::DeleteInstancesDeferringForeignKeys(ECDbR db, NapiInfoCR 
     }
 
     // Must be checked while deferral is still on: turning it off resets the counters.
-    if (!db.HasDeferredForeignKeyViolations()) {
+    if (db.QueryDeferredForeignKeyDbStatus() == BE_SQLITE_OK) {
         throwOnError(scope.ReleaseSavepoint(), "release savepoint");
         throwOnError(scope.StopDeferring(), "stop deferring foreign keys");
         return makeResult("deleted");
