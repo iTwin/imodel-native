@@ -1832,10 +1832,182 @@ TEST_F(InstanceWriterFixture, LongStringBoundaries) {
 
     // Decimal values outside int64 are rejected, even those that fit in 64 bits in hex.
     for (Utf8CP value : {"9223372036854775808", "-9223372036854775809", "18446744073709551615", "0x10000000000000000",
-                         "", "+1", " 1", "1 ", "1.5", "1e3", "-0x1", "0x", "0xg", "-"}) {
+                         "", "+1", " 1", "1 ", "1.5", "1e3", "-0x1", "0x", "0xg", "-",
+                         // JSON-escaped embedded NULs: the whole string must be digits, not just the part before the NUL.
+                         "12\\u0000", "12\\u0000abc", "0x1f\\u0000zz", "\\u000012"}) {
         EXPECT_EQ(BE_SQLITE_ERROR, update(value)) << value;
         EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Expected long")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
         EXPECT_EQ(31, readLong()) << value;
+    }
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(InstanceWriterFixture, MalformedBase64BinaryIsRejected) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECEntityClass typeName="P">
+                <ECProperty propertyName="bin" typeName="binary" />
+            </ECEntityClass>
+        </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    ECInstanceKey key;
+    {
+        BeJsDocument doc;
+        doc.Parse(R"json({ "className": "TestSchema.P", "bin": "encoding=base64;AQID" })json");
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, opt, key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+    const auto readBinary = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT bin FROM ts.P WHERE ECInstanceId=?"));
+        stmt.BindId(1, key.GetInstanceId());
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        int size = 0;
+        Byte const* data = static_cast<Byte const*>(stmt.GetValueBlob(0, &size));
+        return std::vector<Byte>(data, data + size);
+    };
+    const auto update = [&](Utf8CP value) {
+        BeJsDocument doc;
+        doc.Parse(Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "bin": "%s" })json", key.GetInstanceId().ToHexStr().c_str(), value));
+        InstanceWriter::UpdateOptions opt;
+        opt.UseJsNames(true);
+        return UpdateInstance(m_ecdb, doc, opt);
+    };
+
+    const std::vector<std::pair<Utf8CP, std::vector<Byte>>> accepted = {
+        {"encoding=base64;AQI", {1, 2}},
+        {"encoding=base64;AQI=", {1, 2}},
+        {"encoding=base64;AQ==", {1}},
+        {"encoding=base64;AQIDBA==", {1, 2, 3, 4}},
+    };
+    for (auto const& [value, expected] : accepted) {
+        EXPECT_EQ(BE_SQLITE_DONE, update(value)) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(expected, readBinary()) << value;
+    }
+
+    // Each of these previously decoded only the part before the first invalid character and stored a truncated blob.
+    const std::vector<Byte> lastStored = {1, 2, 3, 4};
+    for (Utf8CP value : {"encoding=base64;AQ!D", "encoding=base64;AQID A==", "encoding=base64;AQ-_", "encoding=base64;AQIDB",
+                         "encoding=base64;AQ=D", "encoding=base64;AQ==AQID", "encoding=base64;AQI==", "encoding=base64;AQ===",
+                         "encoding=base64;AQID\\u0000AQ", "encoding=base64;\\u0000"}) {
+        EXPECT_EQ(BE_SQLITE_ERROR, update(value)) << value;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Invalid base64 string for property")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(lastStored, readBinary()) << value;
+    }
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.04" alias="ecdbmap" />
+            <ECEntityClass typeName="P">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.04">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                </ECCustomAttributes>
+                <ECProperty propertyName="S" typeName="string" />
+                <ECNavigationProperty propertyName="Parent" relationshipName="POwnsChildPs" direction="Backward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="POwnsChildPs" strength="embedding" modifier="Sealed">
+                <Source multiplicity="(0..1)" roleLabel="owns" polymorphic="true">
+                    <Class class="P"/>
+                </Source>
+                <Target multiplicity="(0..*)" roleLabel="is owned by" polymorphic="true">
+                    <Class class="P"/>
+                </Target>
+            </ECRelationshipClass>
+        </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    ECInstanceKey parentKey, childKey;
+    for (ECInstanceKey* key : {&parentKey, &childKey}) {
+        BeJsDocument doc;
+        doc.Parse(R"json({ "className": "TestSchema.P", "s": "initial" })json");
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, opt, *key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+    const Utf8String parentId = parentKey.GetInstanceId().ToHexStr();
+    const Utf8String childId = childKey.GetInstanceId().ToHexStr();
+    const Utf8String classId = childKey.GetClassId().ToHexStr();
+    const Utf8String relClassId = m_ecdb.Schemas().GetClassId("TestSchema", "POwnsChildPs").ToHexStr();
+    ASSERT_FALSE(relClassId.empty());
+
+    const auto readS = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT S FROM ts.P WHERE ECInstanceId=?"));
+        stmt.BindId(1, childKey.GetInstanceId());
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        return Utf8String(stmt.GetValueText(0));
+    };
+    const auto update = [&](bool useJsNames, Utf8StringCR json) {
+        BeJsDocument doc;
+        doc.Parse(json);
+        EXPECT_FALSE(doc.hasParseError()) << json;
+        InstanceWriter::UpdateOptions opt;
+        opt.UseJsNames(useJsNames);
+        return UpdateInstance(m_ecdb, doc, opt);
+    };
+
+    // Each case puts nulSuffix after one id. Previously, only the part before the NUL was checked, so the id before it was used.
+    // The same JSON without the suffix must still be accepted.
+    Utf8CP nulSuffix = "\\u0000zz";
+    struct Case {
+        bool useJsNames;
+        std::function<Utf8String(Utf8CP suffix, Utf8CP s)> makeJson;
+        Utf8CP expectedError;
+    };
+    const std::vector<Case> cases = {
+        {true, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "id": "%s%s", "className": "TestSchema.P", "s": "%s" })json", childId.c_str(), suffix, s); },
+         "Value supplied is not a valid decimal value"},
+        {false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s%s", "ECClassId": "%s", "S": "%s" })json", childId.c_str(), suffix, classId.c_str(), s); },
+         "Value supplied is not a valid decimal or hexadecimal value"},
+        {false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s%s", "S": "%s" })json", childId.c_str(), classId.c_str(), suffix, s); },
+         "for the ECClassId field"},
+        {false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "%s", "Parent": "%s%s" })json", childId.c_str(), classId.c_str(), s, parentId.c_str(), suffix); },
+         "for the ECInstanceId/id field"},
+        {false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "%s", "Parent": { "Id": "%s", "RelECClassId": "%s%s" } })json", childId.c_str(), classId.c_str(), s, parentId.c_str(), relClassId.c_str(), suffix); },
+         "for the RelECClassId field"},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        auto const& testCase = cases[i];
+        const Utf8String before = readS();
+        const Utf8String rejectedJson = testCase.makeJson(nulSuffix, "rejected");
+        EXPECT_EQ(BE_SQLITE_ERROR, update(testCase.useJsNames, rejectedJson)) << rejectedJson;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find(testCase.expectedError)) << rejectedJson << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_STREQ(before.c_str(), readS().c_str()) << rejectedJson;
+
+        const Utf8String accepted = Utf8PrintfString("accepted%d", (int)i);
+        const Utf8String acceptedJson = testCase.makeJson("", accepted.c_str());
+        EXPECT_EQ(BE_SQLITE_DONE, update(testCase.useJsNames, acceptedJson)) << acceptedJson << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_STREQ(accepted.c_str(), readS().c_str()) << acceptedJson;
+    }
+
+    // InstanceRepository::Read looks up the key with TryGetId and TryGetClassId.
+    auto& repo = m_ecdb.GetInstanceRepository();
+    BeJsDocument noOpts;
+    const auto read = [&](JsFormat fmt, Utf8CP suffix) {
+        const Utf8String json = fmt == JsFormat::JsName
+            ? Utf8PrintfString(R"json({ "id": "%s%s", "className": "TestSchema.P" })json", childId.c_str(), suffix)
+            : Utf8PrintfString(R"json({ "ECInstanceId": "%s%s", "ECClassId": "%s" })json", childId.c_str(), suffix, classId.c_str());
+        BeJsDocument key, out;
+        key.Parse(json);
+        return repo.Read(key, out, noOpts, fmt);
+    };
+    for (JsFormat fmt : {JsFormat::JsName, JsFormat::Standard}) {
+        EXPECT_EQ(BE_SQLITE_ERROR, read(fmt, nulSuffix));
+        EXPECT_EQ(BE_SQLITE_ROW, read(fmt, ""));
+    }
+    {
+        BeJsDocument key, out;
+        key.Parse(Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s%s" })json", childId.c_str(), classId.c_str(), nulSuffix));
+        EXPECT_EQ(BE_SQLITE_ERROR, repo.Read(key, out, noOpts, JsFormat::Standard));
     }
 }
 END_ECDBUNITTESTS_NAMESPACE

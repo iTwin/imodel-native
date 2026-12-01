@@ -112,6 +112,7 @@ protected:
         m_strVal = m_napiVal.ToString().Utf8Value();
         return m_strVal.c_str();
     }
+    virtual Utf8String ToUtf8String() const override { return isString() ? Utf8String(m_napiVal.ToString().Utf8Value()) : Utf8String(); }
     virtual Utf8String ToJsonString() const override {
         if (!m_napiVal.IsObject())
             return ToUtf8CP();

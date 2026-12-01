@@ -114,6 +114,9 @@ protected:
     virtual void toObject() = 0;
     virtual uint32_t size() const = 0;
     virtual Utf8CP ToUtf8CP() const = 0;
+    // Not pure virtual: an out-of-tree implementation of this interface would otherwise fail to
+    // compile. The default stops at the first NUL; in-tree implementations override it to keep the whole string.
+    virtual Utf8String ToUtf8String() const { return ToUtf8CP(); }
     virtual Utf8String ToJsonString() const = 0;
     virtual void operator=(double value) = 0;
     virtual void operator=(bool value) = 0;
@@ -140,20 +143,31 @@ protected:
         return (0 == strncmp(base64Header, str, base64HeaderLen)) ? str + base64HeaderLen : nullptr;
     }
     virtual bool isBinary() const { return nullptr != GetBase64Data(); }
+    // Gets the payload of an "encoding=base64;" string, including anything after an embedded NUL. Returns false if this is
+    // not such a string or if the whole payload is not valid base64.
+    bool GetValidBase64Payload(Utf8StringR payload) const {
+        if (!isString())
+            return false;
+        payload = ToUtf8String();
+        if (0 != payload.compare(0, base64HeaderLen, base64Header))
+            return false;
+        payload.erase(0, base64HeaderLen);
+        return Base64Utilities::IsValid(payload.c_str(), payload.size());
+    }
     virtual BentleyStatus GetBinary(std::vector<Byte>& dest) const {
         dest.clear();
-        Utf8CP data = GetBase64Data();
-        if (nullptr == data)
+        Utf8String data;
+        if (!GetValidBase64Payload(data))
             return ERROR;
-        Base64Utilities::Decode(dest, data, strlen(data));
+        Base64Utilities::Decode(dest, data.c_str(), data.size());
         return SUCCESS;
     }
     virtual BentleyStatus GetBinary(ByteStream& dest) const {
         dest.clear();
-        Utf8CP data = GetBase64Data();
-        if (nullptr == data)
+        Utf8String data;
+        if (!GetValidBase64Payload(data))
             return ERROR;
-        Base64Utilities::Decode(dest, data, strlen(data));
+        Base64Utilities::Decode(dest, data.c_str(), data.size());
         return SUCCESS;
     }
     virtual void SetBinary(Byte const* data, size_t size) {
@@ -283,6 +297,8 @@ public:
     uint32_t size() const { return m_val->size(); }
     // if this is a String value, return a pointer to the value.
     Utf8CP ToUtf8CP() const { return m_val->ToUtf8CP(); }
+    // if this is a String value, return a copy of it. Unlike ToUtf8CP, the result keeps any characters after an embedded NUL.
+    Utf8String ToUtf8String() const { return m_val->ToUtf8String(); }
     // if this is a JavaScript object with a "toJSON" method, return the stringified result of that method. Otherwise, just return ToUtf8CP
     Utf8String ToJsonString() const { return m_val->ToJsonString(); }
     // return true if this is an array or object with no entries, or isNull.
@@ -692,9 +708,11 @@ private:
         }
         if (other.isBinary()) {
             bvector<Byte> data;
-            other.GetBinary(data);
-            SetBinary(data);
-            return;
+            if (SUCCESS == other.GetBinary(data)) {
+                SetBinary(data);
+                return;
+            }
+            // Malformed base64 string: fall through and copy the string as is.
         }
         if (other.isString()) {
             *this = other.ToUtf8CP();
@@ -827,6 +845,7 @@ private:
         return 0;
     }
     virtual Utf8CP ToUtf8CP() const override { return isString() ? m_value->GetString() : ""; }
+    virtual Utf8String ToUtf8String() const override { return isString() ? Utf8String(m_value->GetString(), m_value->GetStringLength()) : Utf8String(); }
     virtual Utf8String ToJsonString() const override { return ToUtf8CP(); }
     virtual void operator=(double value) override { *m_value = value; }
     virtual void operator=(bool value) override { *m_value = value; }
@@ -1169,9 +1188,10 @@ inline bool BeJsConst::isAlmostEqual(BeJsConst other, double absTol, double relT
         if (!other.isBinary())
             return false;
         bvector<Byte> a, b;
-        GetBinary(a);
-        other.GetBinary(b);
-        return b == a;
+        if (SUCCESS == GetBinary(a) && SUCCESS == other.GetBinary(b))
+            return b == a;
+        // At least one is a malformed base64 string, so only an identical string is equal.
+        return isString() && other.isString() && ToUtf8String() == other.ToUtf8String();
     }
     if (isString())
         return other.isString() && (0 == strcmp(asCString(), other.asCString()));

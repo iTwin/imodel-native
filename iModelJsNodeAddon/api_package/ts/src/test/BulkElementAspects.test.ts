@@ -274,6 +274,20 @@ describe("bulk element aspects", () => {
       stmt.dispose();
     });
 
+    it("rejects a long string with an embedded NUL and a malformed base64 binary string", () => {
+      const e1 = insertOwner();
+      db.saveChanges();
+      const expectThrows = (props: Partial<TestAspectProps>, message: RegExp) => {
+        expect(() => db.insertElementAspects([{ ...multiProps(e1, "m"), ...props } as TestAspectProps])).to.throw(message);
+        db.abandonChanges();
+      };
+      for (const longProp of ["12\0abc", "12\0", "0x1f\0zz"])
+        expectThrows({ longProp } as any, /Expected long for property/);
+      for (const binProp of ["encoding=base64;AQ!D", "encoding=base64;AQ==AQID", "encoding=base64;AQIDB", "encoding=base64;AQID\0AQ"])
+        expectThrows({ binProp } as any, /Invalid base64 string for property/);
+      expectThrows({ guidProp: "encoding=base64;AAECAwQFBgcICQoLDA0ODw=\0" } as any, /Invalid base64 string for property/);
+    });
+
     it("keeps a null struct array entry as a null element", () => {
       const e1 = insertOwner();
       const props: TestAspectProps = { ...multiProps(e1, "m"), structArr: [{ label: "a" }, null, { label: "c" }] };

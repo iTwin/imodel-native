@@ -34,28 +34,28 @@ namespace {
         });
     }
 
+    // Checks the whole string, so a value with an embedded NUL is rejected rather than checked up to the NUL.
+    bool IsHexadecimalOrDecimal(BeJsConst val) {
+        return IsHexadecimalOrDecimal(val.isString() ? val.ToUtf8String() : val.asString());
+    }
+
     // Parses a string that is entirely a decimal integer, optionally negative, or a "0x" hex integer of up to 64 bits.
-    bool TryParseInt64(Utf8CP str, int64_t& value) {
-        const auto isDigits = [](Utf8CP s, int (*pred)(int)) {
-            if (*s == '\0')
-                return false;
-            for (; *s != '\0'; ++s) {
-                if (!pred(static_cast<unsigned char>(*s)))
-                    return false;
-            }
-            return true;
+    // Takes the whole string, so a value with an embedded NUL is rejected rather than parsed up to the NUL.
+    bool TryParseInt64(Utf8StringCR str, int64_t& value) {
+        const auto isDigits = [](Utf8String::const_iterator begin, Utf8String::const_iterator end, int (*pred)(int)) {
+            return begin != end && std::all_of(begin, end, [pred](char c) { return 0 != pred(static_cast<unsigned char>(c)); });
         };
-        if (BeStringUtilities::HasHexPrefix(str)) {
-            if (!isDigits(str + 2, ::isxdigit) || strlen(str + 2) > 16)
+        if (BeStringUtilities::HasHexPrefix(str.c_str())) {
+            if (str.size() > 18 || !isDigits(str.begin() + 2, str.end(), ::isxdigit))
                 return false;
             BentleyStatus status;
-            value = static_cast<int64_t>(BeStringUtilities::ParseHex(str, &status));
+            value = static_cast<int64_t>(BeStringUtilities::ParseHex(str.c_str(), &status));
             return SUCCESS == status;
         }
-        if (!isDigits(*str == '-' ? str + 1 : str, ::isdigit))
+        if (!isDigits(!str.empty() && str[0] == '-' ? str.begin() + 1 : str.begin(), str.end(), ::isdigit))
             return false;
         errno = 0;
-        value = std::strtoll(str, nullptr, 10);
+        value = std::strtoll(str.c_str(), nullptr, 10);
         return errno != ERANGE;
     }
 
@@ -474,7 +474,7 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
     } else if (type == ECN::PRIMITIVETYPE_Long) {
         // Accepts a decimal or "0x" hex string, e.g. an id, which a JS number cannot hold exactly. Unlike JsonECInstanceConverter, rejects any other string.
         int64_t parsed = 0;
-        if (val.isString() && TryParseInt64(val.asCString(), parsed))
+        if (val.isString() && TryParseInt64(val.ToUtf8String(), parsed))
             return binder.BindInt64(parsed);
         if (!val.isNumeric()) {
             ctx.SetError("Expected long for property %s, got %s", propertyName, val.Stringify().c_str());
@@ -497,7 +497,10 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
         if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream && val.isString() && !val.isBinary()) {
             return ctx.GetECDb().GetImpl().WithSnappyWriter<ECSqlStatus>([&](SnappyToBlob& writer) {
                 ByteStream bs;
-                val.GetBinary(bs);
+                if (isBinary && SUCCESS != val.GetBinary(bs)) {
+                    ctx.SetError("Invalid base64 string for property %s", propertyName);
+                    return ECSqlStatus(BE_SQLITE_ERROR);
+                }
                 if (SUCCESS != GeomBlobHeader::Compress(bs, writer, bs)) {
                     ctx.SetError("Failed to compress geomstream property (%s)", propertyName);
                     return ECSqlStatus(BE_SQLITE_ERROR);
@@ -512,7 +515,10 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
         }
 
         ByteStream bs;
-        val.GetBinary(bs);
+        if (SUCCESS != val.GetBinary(bs)) {
+            ctx.SetError("Invalid base64 string for property %s", propertyName);
+            return ECSqlStatus(BE_SQLITE_ERROR);
+        }
         return binder.BindBlob(bs.GetData(), bs.GetSize(), IECSqlBinder::MakeCopy::Yes);
     } else if (type == ECN::PRIMITIVETYPE_DateTime) {
         if (!val.isString()) {
@@ -664,7 +670,7 @@ ECSqlStatus Impl::BindSystemProperty(BindContext& ctx, SystemPropertyMap const& 
             ctx.SetError("Expected id for ECClassId property, got %s", val.Stringify().c_str());
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
-        if (ctx.ConvertClassIdsToClassNames() && val.isString() && !IsHexadecimalOrDecimal(val.asString())) {
+        if (ctx.ConvertClassIdsToClassNames() && val.isString() && !IsHexadecimalOrDecimal(val)) {
             auto classP = ctx.FindClass(val.asString());
             if (classP == nullptr) {
                 ctx.SetError("Failed to find class with name: %s", val.asCString());
@@ -786,7 +792,7 @@ ECSqlStatus Impl::BindNavigationProperty(BindContext& ctx, NavigationECPropertyC
     }
 
     if (val.isString() || val.isNumeric()) {
-        if (!IsHexadecimalOrDecimal(val.asString())) {
+        if (!IsHexadecimalOrDecimal(val)) {
             ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the ECInstanceId/id field %s", val.Stringify().c_str());
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
@@ -820,7 +826,7 @@ ECSqlStatus Impl::BindNavigationProperty(BindContext& ctx, NavigationECPropertyC
             }
             classId = classP->GetId();
         } else {
-            if (relClassId.isString() && !IsHexadecimalOrDecimal(relClassId.asString())) {
+            if (relClassId.isString() && !IsHexadecimalOrDecimal(relClassId)) {
                 if (!ctx.ConvertClassIdsToClassNames()) {
                     ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the RelECClassId field %s", relClassId.Stringify().c_str());
                     return ECSqlStatus(BE_SQLITE_ERROR);
@@ -881,7 +887,7 @@ bool Impl::TryGetECClassId(BindContext& ctx, BeJsConst inst, ECClassId& classId)
             ctx.SetError("Expected id for ECClassId property, got %s", idJs.Stringify().c_str());
             return false;
         }
-        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
             if (!ctx.ConvertClassIdsToClassNames()) {
                 ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the ECClassId field %s", idJs.Stringify().c_str());
                 return false;
@@ -909,7 +915,7 @@ bool Impl::TryGetECInstanceId(BindContext& ctx, BeJsConst inst, ECInstanceId& id
             ctx.SetError("Expected string for id, got %s", name.Stringify().c_str());
             return false;
         }
-        if (!IsHexadecimalOrDecimal(name.asString())) {
+        if (!IsHexadecimalOrDecimal(name)) {
             ctx.SetError("Value supplied is not a valid decimal value %s", name.Stringify().c_str());
             return false;
         }
@@ -920,7 +926,7 @@ bool Impl::TryGetECInstanceId(BindContext& ctx, BeJsConst inst, ECInstanceId& id
             ctx.SetError("Expected id for ECInstanceId property, got %s", idJs.Stringify().c_str());
             return false;
         }
-        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
             ctx.SetError("Value supplied is not a valid decimal or hexadecimal value %s", idJs.Stringify().c_str());
             return false;
         }
@@ -938,7 +944,7 @@ bool Impl::TryGetId(ECInstanceId& instanceId, BeJsConst in, JsFormat jsFmt) cons
         if (!name.isString()) {
             return false;
         }
-        if (name.isString() && !IsHexadecimalOrDecimal(name.asString())) {
+        if (name.isString() && !IsHexadecimalOrDecimal(name)) {
             LOG.errorv("Value supplied is not a valid decimal or hexadecimal value %s", name.Stringify().c_str());
             return false;
         }
@@ -948,7 +954,7 @@ bool Impl::TryGetId(ECInstanceId& instanceId, BeJsConst in, JsFormat jsFmt) cons
         if (!idJs.isNumeric() && !idJs.isString()) {
             return false;
         }
-        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
             LOG.errorv("Value supplied is not a valid decimal or hexadecimal value %s", idJs.Stringify().c_str());
             return false;
         }
@@ -1002,7 +1008,7 @@ bool Impl::TryGetClassId(ECN::ECClassId& classId, BeJsConst in, JsFormat jsFmt, 
     if (!idJs.isNumeric() && !idJs.isString()) {
         return false;
     }
-    if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+    if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
         if (!convertClassIdsToClassNames) {
             LOG.errorv("Value supplied is not a valid decimal or hexadecimal value %s", idJs.Stringify().c_str());
             return false;
