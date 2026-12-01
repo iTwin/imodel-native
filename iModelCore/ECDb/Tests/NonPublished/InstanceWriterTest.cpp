@@ -1900,6 +1900,66 @@ TEST_F(InstanceWriterFixture, MalformedBase64BinaryIsRejected) {
 }
 
 //---------------------------------------------------------------------------------------
+// An incremental struct update copies the given members before binding them; a long or base64 string
+// with an embedded NUL must still be rejected rather than copied up to the NUL.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(InstanceWriterFixture, IncrementalStructUpdateRejectsEmbeddedNul) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECStructClass typeName="S">
+                <ECProperty propertyName="l" typeName="long" />
+                <ECProperty propertyName="bin" typeName="binary" />
+            </ECStructClass>
+            <ECEntityClass typeName="P">
+                <ECStructProperty propertyName="st" typeName="S" />
+            </ECEntityClass>
+        </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    ECInstanceKey key;
+    {
+        BeJsDocument doc;
+        doc.Parse(R"json({ "className": "TestSchema.P", "st": { "l": "12", "bin": "encoding=base64;AQID" } })json");
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, opt, key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+    const auto readStored = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT st.l, st.bin FROM ts.P WHERE ECInstanceId=?"));
+        stmt.BindId(1, key.GetInstanceId());
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        int size = 0;
+        Byte const* data = static_cast<Byte const*>(stmt.GetValueBlob(1, &size));
+        return std::make_pair(stmt.GetValueInt64(0), std::vector<Byte>(data, data + size));
+    };
+    const auto update = [&](Utf8CP members) {
+        BeJsDocument doc;
+        doc.Parse(Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "st": { %s } })json", key.GetInstanceId().ToHexStr().c_str(), members));
+        InstanceWriter::UpdateOptions opt;
+        opt.UseJsNames(true);
+        opt.UseIncrementalUpdate(true);
+        return UpdateInstance(m_ecdb, doc, opt);
+    };
+    const auto original = std::make_pair(int64_t(12), std::vector<Byte>({1, 2, 3}));
+    EXPECT_EQ(original, readStored());
+
+    EXPECT_EQ(BE_SQLITE_ERROR, update(R"json("l": "34\u0000abc")json"));
+    EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Expected long")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(original, readStored());
+
+    EXPECT_EQ(BE_SQLITE_ERROR, update(R"json("bin": "encoding=base64;AQID\u0000AQ")json"));
+    EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Invalid base64 string for property")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(original, readStored());
+
+    // Without the NUL both members are accepted, and the omitted one is kept.
+    ASSERT_EQ(BE_SQLITE_DONE, update(R"json("l": "34")json")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(std::make_pair(int64_t(34), std::vector<Byte>({1, 2, 3})), readStored());
+    ASSERT_EQ(BE_SQLITE_DONE, update(R"json("bin": "encoding=base64;AQ==")json")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(std::make_pair(int64_t(34), std::vector<Byte>({1})), readStored());
+}
+
+//---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {

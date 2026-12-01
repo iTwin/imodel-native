@@ -264,6 +264,7 @@ private:
     virtual void operator=(int32_t value) override { SetValue(Napi::Value::From(m_obj.Env(), value)); }
     virtual void operator=(uint32_t value) override { SetValue(Napi::Value::From(m_obj.Env(), value)); }
     virtual void operator=(Utf8CP value) override { SetValue(Napi::Value::From(m_obj.Env(), value)); }
+    virtual void SetUtf8String(Utf8StringCR value) override { SetValue(Napi::String::New(m_obj.Env(), value.c_str(), value.size())); }
     virtual void SetBinary(Byte const* data, size_t size) override {
         auto array = Napi::Uint8Array::New(m_obj.Env(), size);
         std::copy(data, data + size, array.Data());
@@ -299,6 +300,7 @@ private:
     virtual void operator=(int32_t value) override { SetValue(Napi::Value::From(m_array.Env(), value)); }
     virtual void operator=(uint32_t value) override { SetValue(Napi::Value::From(m_array.Env(), value)); }
     virtual void operator=(Utf8CP value) override { SetValue(Napi::Value::From(m_array.Env(), value)); }
+    virtual void SetUtf8String(Utf8StringCR value) override { SetValue(Napi::String::New(m_array.Env(), value.c_str(), value.size())); }
     virtual void SetBinary(Byte const* data, size_t size) override {
         auto array = Napi::Uint8Array::New(m_array.Env(), size);
         std::copy(data, data + size, array.Data());

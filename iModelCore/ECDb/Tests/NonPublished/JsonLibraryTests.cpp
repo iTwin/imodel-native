@@ -124,6 +124,24 @@ TEST(BeJsTests, Int64Rendering)
     ASSERT_STREQ(expectedNegativeInt64Str.c_str(), jsonStr.c_str());
     }
 
+//---------------------------------------------------------------------------------------
+// Copying a string keeps the part after an embedded NUL, so a malformed value stays malformed.
+// @bsitest
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST(BeJsTests, FromKeepsEmbeddedNul)
+    {
+    BeJsDocument src;
+    src.Parse(R"json({ "s": "12\u0000abc", "bin": "encoding=base64;AQID\u0000AQ" })json");
+    ASSERT_FALSE(src.hasParseError());
+
+    BeJsDocument copy;
+    copy.From(src);
+    EXPECT_EQ(Utf8String("12\0abc", 6), copy["s"].ToUtf8String());
+    EXPECT_EQ(Utf8String("encoding=base64;AQID\0AQ", 23), copy["bin"].ToUtf8String());
+    std::vector<Byte> data;
+    EXPECT_NE(SUCCESS, copy["bin"].GetBinary(data));
+    }
+
 struct RapidJsonTests : public ECDbTestFixture
  {};
 

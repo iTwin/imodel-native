@@ -127,6 +127,9 @@ protected:
     // compile. The default is lossy above INT64_MAX; in-tree implementations override it to be exact.
     virtual void operator=(uint64_t value) { *this = static_cast<int64_t>(value); }
     virtual void operator=(Utf8CP value) = 0;
+    // Not pure virtual: an out-of-tree implementation of this interface would otherwise fail to
+    // compile. The default stops at the first NUL; in-tree implementations override it to keep the whole string.
+    virtual void SetUtf8String(Utf8StringCR value) { *this = value.c_str(); }
     virtual double GetDouble(double defVal = 0) const = 0;
     virtual bool GetBoolean(bool defVal) const = 0;
     virtual int32_t GetInt(int32_t defVal) const = 0;
@@ -715,7 +718,7 @@ private:
             // Malformed base64 string: fall through and copy the string as is.
         }
         if (other.isString()) {
-            *this = other.ToUtf8CP();
+            m_val->SetUtf8String(other.ToUtf8String());
             return;
         }
         if (other.isJsOnlyType()) {
@@ -854,6 +857,7 @@ private:
     virtual void operator=(int32_t value) override { *m_value = value; }
     virtual void operator=(uint32_t value) override { *m_value = value; }
     virtual void operator=(Utf8CP value) override { m_value->SetString(value, m_allocator); }
+    virtual void SetUtf8String(Utf8StringCR value) override { m_value->SetString(value.c_str(), (rapidjson::SizeType) value.size(), m_allocator); }
     virtual double GetDouble(double defVal) const override { return isNumeric() ? m_value->GetDouble() : defVal; }
     virtual bool GetBoolean(bool defVal) const override {
         if (isBool())
