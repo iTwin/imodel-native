@@ -4,7 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 
 import { assert } from "chai";
-import { Guid, GuidString, Id64Array, Id64String } from "@itwin/core-bentley";
+import { DbResult, Guid, GuidString, Id64Array, Id64String } from "@itwin/core-bentley";
 import type { ModelGeometryChangesProps, RelatedElementProps, RelationshipProps, SubjectProps } from "@itwin/core-common";
 import { IModelJsNative } from "../NativeLibrary";
 import { copyFile, dbFileName } from "./utils";
@@ -35,6 +35,8 @@ class DependencyCallbackResults {
 
 class MockTxn {
   public dres = new DependencyCallbackResults();
+  /** When set, _onRootChanged reports this error, like a dependency handler rejecting a change. */
+  public errorToReport?: { fatal: boolean };
 
   public fmtElem = (elClassName: string, elId: Id64String) => { return `${elClassName}.${elId}`; };
   public fmtRel = (props: RelationshipProps) => { return `${this.fmtElem("", props.sourceId)}->${this.fmtElem("", props.targetId)}`; };
@@ -54,6 +56,8 @@ class MockTxn {
     assert.isTrue(db.getTxnMode()==="indirect");
     // console.log(`_onRootChanged ${this.fmtRel(props)}`);
     this.dres.rootChanged.push(props);
+    if (this.errorToReport)
+      this.reportError(this.errorToReport);
   }
   _onDeletedDependency(props: RelationshipProps): void {
     assert.isTrue(db.getTxnMode()==="indirect");
@@ -98,6 +102,9 @@ class MockTxn {
   }
   _onAfterUndoRedo(_isUndo: boolean) {
     // console.log(`_onAfterUndoRedo ${isUndo}`);
+  }
+  reportError(error: { fatal: boolean }) {
+    db.logTxnError(error.fatal);
   }
 
 }
@@ -541,5 +548,60 @@ describe("elementDependency", () => {
     assert.deepEqual(mockTxn.dres.allInputsHandled, [e2id, e3id, e4id]);
     assertRels(mockTxn.dres.rootChanged, [ede_11_2, ede_2_3, ede_3_4]);
     // assertRels(mockTxn.dres.validateOutput, [ede_1_2, ede_21_3]); // this callback is made only on rels that not in the graph but share an output with another rel or have an output that was directly changed
+  });
+
+  it("should save again after a failed propagation", () => {
+    const writeDbFileName = copyFile("elementDependencyFailedPropagation.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    // e1 --> e2 --> e1 is a cycle, propagation fails
+    for (const rel of [makeEDE(e1id, e2id), makeEDE(e2id, e1id)])
+      db.insertLinkTableRelationship(rel);
+
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+
+    updateElement(db, e1id, "change e1");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    db.closeFile();
+  });
+
+  it("should fail the save only for fatal validation errors", () => {
+    const writeDbFileName = copyFile("elementDependencyValidationErrors.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    mockTxn.errorToReport = { fatal: false };
+    updateElement(db, e1id, "non-fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    mockTxn.errorToReport = { fatal: true };
+    updateElement(db, e1id, "fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+
+    mockTxn.errorToReport = undefined;
+    updateElement(db, e1id, "no error");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    db.closeFile();
   });
 });

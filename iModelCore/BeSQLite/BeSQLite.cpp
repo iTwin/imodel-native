@@ -1740,9 +1740,11 @@ DbResult DbFile::StopSavepoint(Savepoint& txn, bool isCommit, Utf8CP operation) 
     ChangeTracker::OnCommitStatus trackerStatus = (m_tracker.IsValid()) ? m_tracker->_OnCommit(isCommit, operation) : ChangeTracker::OnCommitStatus::Commit;
 
     if (trackerStatus == ChangeTracker::OnCommitStatus::RebaseInProgress) {
+        m_inCommit = false;
         return BE_SQLITE_ERROR;
     }
     if (trackerStatus == ChangeTracker::OnCommitStatus::PropagateChangesFailed) {
+        m_inCommit = false;
         return BE_SQLITE_ERROR_PropagateChangesFailed;
     }
     if (trackerStatus == ChangeTracker::OnCommitStatus::Abort) {
