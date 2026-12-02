@@ -419,23 +419,31 @@ std::unique_ptr<ForeignKeyPartitionView> ForeignKeyPartitionView::Create(TableSp
     {
     // Following code modify state of schemaManager.GetDbSchema(). DbSchema hold not mutex.
     BeMutexHolder lock(schemaManager.GetECDb().GetImpl().GetMutex());
-    enum class PropertyMapKind
-        {
-        Id = 1,
-        RelEClassId = 2,
-        Unknown = 3,
-        };
 
     Utf8CP tableSpace = schemaManager.GetTableSpace().GetName().c_str();
     Utf8String sql;
-    sql.Sprintf("SELECT DISTINCT CASE (SUBSTR (PP.AccessString, INSTR(PP.AccessString, '.') + 1)) WHEN 'Id' THEN 1 WHEN 'RelECClassId'THEN 2 ELSE 3 END PropertyMapKind, "
-        "T.Name, C.Name FROM [%s].ec_Property P "
+    sql.Sprintf(
+        "SELECT "
+        "  MAX(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'Id' THEN T.Name END) AS IdTableName, "
+        "  MAX(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'Id' THEN C.Name END) AS IdColName, "
+        "  MAX(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'RelECClassId' THEN T.Name END) AS RelTableName, "
+        "  MAX(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'RelECClassId' THEN C.Name END) AS RelColName, "
+        "  PM.ClassId, "
+        "  COUNT(DISTINCT CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'Id' THEN C.Id END) AS IdColCount, "
+        "  COUNT(DISTINCT CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'RelECClassId' THEN C.Id END) AS RelColCount, "
+        "  SUM(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) NOT IN ('Id', 'RelECClassId') THEN 1 ELSE 0 END) AS UnknownCount "
+        "FROM [%s].ec_Property P "
         "INNER JOIN [%s].ec_PropertyPath PP ON PP.RootPropertyId = P.Id "
         "INNER JOIN [%s].ec_PropertyMap PM ON PM.PropertyPathId = PP.Id "
         "INNER JOIN [%s].ec_Column C ON C.Id = PM.ColumnId "
         "INNER JOIN [%s].ec_Table T ON T.Id = C.TableId "
-        "WHERE P.NavigationRelationshipClassId = ? ORDER BY T.Id, PM.ClassId, PropertyMapKind", tableSpace, tableSpace, tableSpace, tableSpace, tableSpace);
-
+        "WHERE P.NavigationRelationshipClassId = ? "
+        "GROUP BY P.Id, PM.ClassId "
+        "ORDER BY MIN(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'Id' THEN T.Id END), "
+        "         MIN(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'Id' THEN C.Id END), "
+        "         MIN(CASE WHEN SUBSTR(PP.AccessString, INSTR(PP.AccessString, '.') + 1) = 'RelECClassId' THEN C.Id END), "
+        "         PM.ClassId",
+        tableSpace, tableSpace, tableSpace, tableSpace, tableSpace);
 
     CachedStatementPtr stmt = schemaManager.GetECDb().GetImpl().GetCachedSqliteStatement(sql.c_str());
     if (stmt == nullptr || BE_SQLITE_OK != stmt->BindId(1, GetRootClass(relationship).GetId()))
@@ -445,44 +453,55 @@ std::unique_ptr<ForeignKeyPartitionView> ForeignKeyPartitionView::Create(TableSp
         }
 
     std::unique_ptr<ForeignKeyPartitionView> partitionView(new ForeignKeyPartitionView(schemaManager, relationship, mapStrategy));
+    bmap<bpair<DbColumn const*, DbColumn const*>, Partition*> partitionsByCols;
     while (stmt->Step() == BE_SQLITE_ROW)
         {
-        PropertyMapKind idPropertyMapKind = Enum::FromInt<PropertyMapKind>(stmt->GetValueInt(0));
-        if (idPropertyMapKind != PropertyMapKind::Id)
+        if (stmt->GetValueInt(5) != 1 || stmt->GetValueInt(6) != 1 || stmt->GetValueInt(7) != 0)
             return nullptr;
 
-        Utf8CP tableName = stmt->GetValueText(1);
+        if (stmt->IsColumnNull(0) || stmt->IsColumnNull(1) || stmt->IsColumnNull(2) || stmt->IsColumnNull(3))
+            return nullptr;
+
+        Utf8CP tableName = stmt->GetValueText(0);
         DbTable const* table = schemaManager.GetDbSchema().FindTable(tableName);
         if (table == nullptr)
             return nullptr;
 
-        DbColumn const* refIdCol = table->FindColumn(stmt->GetValueText(2));
+        DbColumn const* refIdCol = table->FindColumn(stmt->GetValueText(1));
         if (refIdCol == nullptr)
             return nullptr;
 
-        //now step to next row which is expected to be RelECClassId col
-        if (stmt->Step() != BE_SQLITE_ROW)
-            return nullptr;
-
-        PropertyMapKind relECClassIdPropertyMapKind = Enum::FromInt<PropertyMapKind>(stmt->GetValueInt(0));
-        if (relECClassIdPropertyMapKind != PropertyMapKind::RelEClassId)
-            return nullptr;
-
-        Utf8CP relECClassIdTableName = stmt->GetValueText(1);
+        Utf8CP relECClassIdTableName = stmt->GetValueText(2);
         if (!table->GetName().EqualsIAscii(relECClassIdTableName))
             return nullptr;
 
-        DbColumn const* refRelECClassIdCol = table->FindColumn(stmt->GetValueText(2));
+        DbColumn const* refRelECClassIdCol = table->FindColumn(stmt->GetValueText(3));
         if (refRelECClassIdCol == nullptr)
             return nullptr;
 
-        std::unique_ptr<Partition> partition = Partition::Create(*partitionView, *refIdCol, *refRelECClassIdCol);
-        if (partition == nullptr)
-            return nullptr;
+        ECClassId const mappedClassId = stmt->GetValueId<ECClassId>(4);
+        bpair<DbColumn const*, DbColumn const*> const key(refIdCol, refRelECClassIdCol);
+        Partition* partitionPtr = nullptr;
+        auto const it = partitionsByCols.find(key);
+        if (it == partitionsByCols.end())
+            {
+            std::unique_ptr<Partition> partition = Partition::Create(*partitionView, *refIdCol, *refRelECClassIdCol);
+            if (partition == nullptr)
+                return nullptr;
 
-        partition->MarkPersisted();
-        if (partitionView->Insert(std::move(partition)) != SUCCESS)
-            return nullptr;
+            partition->MarkPersisted();
+            partitionPtr = partition.get();
+            if (partitionView->Insert(std::move(partition)) != SUCCESS)
+                return nullptr;
+
+            partitionsByCols[key] = partitionPtr;
+            }
+        else
+            {
+            partitionPtr = it->second;
+            }
+
+        partitionPtr->AddMappedClassId(mappedClassId);
         }
 
     CachedStatementPtr navClassStmt = schemaManager.GetECDb().GetImpl().GetCachedSqliteStatement(Utf8PrintfString(
@@ -578,6 +597,35 @@ std::vector<ForeignKeyPartitionView::Partition const*> ForeignKeyPartitionView::
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
+bool ForeignKeyPartitionView::HasOverlappingPartition(Partition const& partition, bool onlyPhysical, bool onlyConcrete) const
+    {
+    auto isSameOrAncestor = [](DbTable const& candidateAncestor, DbTable const& table) -> bool
+        {
+        for (DbTable::LinkNode const* node = &table.GetLinkNode(); node != nullptr; node = node->GetParent())
+            {
+            if (&node->GetTable() == &candidateAncestor)
+                return true;
+            }
+        return false;
+        };
+
+    DbTable const& partTable = partition.GetTable();
+    for (Partition const* other : GetPartitions(onlyPhysical, onlyConcrete))
+        {
+        if (other == &partition)
+            continue;
+
+        DbTable const& otherTable = other->GetTable();
+        if (isSameOrAncestor(partTable, otherTable) || isSameOrAncestor(otherTable, partTable))
+            return true;
+        }
+
+    return false;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
 BentleyStatus ForeignKeyPartitionView::UpdateFromECClassIdColumn()
     {
     BeAssert(Readonly() == false);
@@ -609,18 +657,33 @@ bool ForeignKeyPartitionView::Contains(ForeignKeyPartitionView::Partition const&
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-ForeignKeyPartitionView::Partition const* ForeignKeyPartitionView::FindCompatiblePartiton(NavigationPropertyMap const& navigationPropertyMap) const
+ForeignKeyPartitionView::Partition const* ForeignKeyPartitionView::FindCompatiblePartiton(NavigationPropertyMap const& navigationPropertyMap, SchemaImportContext& ctx) const
     {
+    ECN::NavigationECPropertyCR navProp = static_cast<ECN::NavigationECPropertyCR>(navigationPropertyMap.GetProperty());
     for (std::unique_ptr<Partition> const& partition : m_partitions)
         {
         const ClassMap& navClassMap = navigationPropertyMap.GetClassMap();
         const DbTable& partitionTable = partition->GetECInstanceIdColumn().GetTable();
+        NavigationInfo navColumns = partition->GetNavigationColumns();
+        if (navClassMap.GetColumnFactory().IsColumnInUse(navColumns.GetIdColumn()))
+            continue;
+
+        if (navClassMap.GetColumnFactory().IsColumnInUse(navColumns.GetRelECClassIdColumn()))
+            continue;
+
+        if (navClassMap.GetColumnFactory().IsColumnUsedByAnyDerivedClassForOtherProperty(navColumns.GetIdColumn(), navProp, ctx))
+            continue;
+
+        if (navColumns.GetRelECClassIdColumn().GetPersistenceType() == PersistenceType::Physical &&
+            navClassMap.GetColumnFactory().IsColumnUsedByAnyDerivedClassForOtherProperty(navColumns.GetRelECClassIdColumn(), navProp, ctx))
+            continue;
+
         if (!navClassMap.IsMappedTo(partitionTable))
             {
             if (navClassMap.GetOverflowTable() == nullptr && partitionTable.GetType() == DbTable::Type::Overflow)
                 {
                 const DbTable::LinkNode* linkNode = navClassMap.GetJoinedOrPrimaryTable().GetLinkNode().FindOverflowTable();
-                if (linkNode && &linkNode->GetTable()== &partitionTable)
+                if (linkNode && &linkNode->GetTable() == &partitionTable)
                     {
                     if (const_cast<ClassMap&>(navClassMap).SetOverflowTable(linkNode->GetTableR()) != SUCCESS)
                         {
@@ -634,13 +697,6 @@ ForeignKeyPartitionView::Partition const* ForeignKeyPartitionView::FindCompatibl
 
             continue;
             }
-
-        NavigationInfo navColumns = partition->GetNavigationColumns();
-        if (navClassMap.GetColumnFactory().IsColumnInUse(navColumns.GetIdColumn()))
-            continue;
-
-        if (navClassMap.GetColumnFactory().IsColumnInUse(navColumns.GetRelECClassIdColumn()))
-            continue;
 
         return partition.get();
         }
@@ -852,6 +908,15 @@ void ForeignKeyPartitionView::Partition::AddNavigationProperty(ECN::ECClassId re
     auto const descriptor = std::make_pair(relationshipClassId, declaringClassId);
     if (std::find(m_navigationProperties.begin(), m_navigationProperties.end(), descriptor) == m_navigationProperties.end())
         m_navigationProperties.push_back(descriptor);
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+void ForeignKeyPartitionView::Partition::AddMappedClassId(ECN::ECClassId classId)
+    {
+    if (classId.IsValid() && std::find(m_mappedClassIds.begin(), m_mappedClassIds.end(), classId) == m_mappedClassIds.end())
+        m_mappedClassIds.push_back(classId);
     }
 
 //---------------------------------------------------------------------------------------

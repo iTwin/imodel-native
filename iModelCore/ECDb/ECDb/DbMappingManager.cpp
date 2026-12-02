@@ -683,6 +683,21 @@ ClassMappingStatus DbMappingManager::Classes::MapNavigationProperty(SchemaImport
         fkRelInfo = &ctx.GetFkRelationshipMappingInfos().Add(ctx.GetECDb(), *navRel, relMapStrategy.GetStrategy());
         }
 
+    if (!fkRelInfo->HasPartitionView())
+        {
+        ctx.Issues().ReportV(
+            IssueSeverity::Error,
+            IssueCategory::BusinessProperties,
+            IssueType::ECDbIssue,
+            ECDbIssueId::ECDb_0754,
+            "Failed to map navigation property '%s.%s'. Could not load foreign key partition view for ECRelationshipClass '%s'.",
+            navProp.GetClass().GetFullName(),
+            navProp.GetName().c_str(),
+            navRel->GetFullName()
+        );
+        return ClassMappingStatus::Error;
+        }
+
     BeAssert(fkRelInfo != nullptr && fkRelInfo->GetPartitionView().GetMapStrategy() != MapStrategy::NotMapped);
 
     const bool useColumnReservation = navPropMap.GetClassMap().GetColumnFactory().UsesSharedColumnStrategy();
@@ -1320,9 +1335,10 @@ BentleyStatus DbMappingManager::FkRelationships::UpdatePersistedEnd(SchemaImport
         return ERROR;
         }
 
-    if (auto partition = fkRelMappingInfo.GetPartitionView().FindCompatiblePartiton(navPropMap))
+    if (auto partition = fkRelMappingInfo.GetPartitionView().FindCompatiblePartiton(navPropMap, ctx))
         {
         const_cast<ForeignKeyPartitionView::Partition*>(partition)->AddNavigationProperty(navProp.GetRelationshipClass()->GetId(), navPropMap.GetClassMap().GetClass().GetId());
+        const_cast<ForeignKeyPartitionView::Partition*>(partition)->AddMappedClassId(navPropMap.GetClassMap().GetClass().GetId());
         auto navColumns = partition->GetNavigationColumns();
         if (navPropMap.SetMembers(navColumns.GetIdColumn(), navColumns.GetRelECClassIdColumn(), fkRelMappingInfo.GetRelationshipClass().GetId()) != SUCCESS)
             return ERROR;
@@ -1343,6 +1359,7 @@ BentleyStatus DbMappingManager::FkRelationships::UpdatePersistedEnd(SchemaImport
             if (&navColumns.GetIdColumn() == idColumn && &navColumns.GetRelECClassIdColumn() == relECClassIdColumn)
                 {
                 const_cast<ForeignKeyPartitionView::Partition*>(partition)->AddNavigationProperty(navProp.GetRelationshipClass()->GetId(), navPropMap.GetClassMap().GetClass().GetId());
+                const_cast<ForeignKeyPartitionView::Partition*>(partition)->AddMappedClassId(navPropMap.GetClassMap().GetClass().GetId());
                 break;
                 }
             }
@@ -1352,8 +1369,9 @@ BentleyStatus DbMappingManager::FkRelationships::UpdatePersistedEnd(SchemaImport
         return SUCCESS;
         }
 
+    DbTable const& fkTable = navPropMap.GetClassMap().GetJoinedOrPrimaryTable();
     FkRelationshipMappingInfo::ForeignKeyColumnInfo fkColInfo;
-    DbColumn* columnRefId = CreateForeignKeyColumn(fkColInfo, ctx, fkRelMappingInfo, const_cast<DbTable&>(navPropMap.GetClassMap().GetJoinedOrPrimaryTable()), navPropMap);
+    DbColumn* columnRefId = CreateForeignKeyColumn(fkColInfo, ctx, fkRelMappingInfo, const_cast<DbTable&>(fkTable), navPropMap);
     if (columnRefId == nullptr)
         return ERROR;
 
@@ -1376,6 +1394,7 @@ BentleyStatus DbMappingManager::FkRelationships::UpdatePersistedEnd(SchemaImport
         }
 
     newPartition->AddNavigationProperty(navProp.GetRelationshipClass()->GetId(), navPropMap.GetClassMap().GetClass().GetId());
+    newPartition->AddMappedClassId(navPropMap.GetClassMap().GetClass().GetId());
 
     if (SUCCESS != AddIndexToRelationshipEnd(ctx, fkRelMappingInfo, *newPartition))
         return ERROR;
