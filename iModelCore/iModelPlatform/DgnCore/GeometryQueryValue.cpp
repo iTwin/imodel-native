@@ -1,0 +1,2284 @@
+/*---------------------------------------------------------------------------------------------
+* Copyright (c) Bentley Systems, Incorporated. All rights reserved.
+* See LICENSE.md in the repository root for full copyright notice.
+*--------------------------------------------------------------------------------------------*/
+#include "DgnPlatformInternal.h"
+#include "GeometryQueryValue.h"
+#include <cmath>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+
+BEGIN_BENTLEY_DGN_NAMESPACE
+
+namespace GeometryQuery {
+
+namespace {
+
+static constexpr Byte kMagic[4] = {'I', 'M', 'G', 'Q'};
+static constexpr size_t kFixedHeaderBytes = 88;
+
+// Little-endian binary reader/writer helpers (platform independent).
+struct ByteWriter
+{
+    bvector<Byte>& m_buf;
+    explicit ByteWriter(bvector<Byte>& buf) : m_buf(buf) {}
+
+    void WriteU8(uint8_t v) {m_buf.push_back(v);}
+    void WriteU16(uint16_t v)
+        {
+        m_buf.push_back(static_cast<Byte>(v & 0xffu));
+        m_buf.push_back(static_cast<Byte>((v >> 8) & 0xffu));
+        }
+    void WriteU32(uint32_t v)
+        {
+        for (int i = 0; i < 4; ++i)
+            m_buf.push_back(static_cast<Byte>((v >> (8 * i)) & 0xffu));
+        }
+    void WriteI32(int32_t v) {WriteU32(static_cast<uint32_t>(v));}
+    void WriteU64(uint64_t v)
+        {
+        for (int i = 0; i < 8; ++i)
+            m_buf.push_back(static_cast<Byte>((v >> (8 * i)) & 0xffu));
+        }
+    void WriteDouble(double v)
+        {
+        uint64_t bits = 0;
+        static_assert(sizeof(double) == sizeof(uint64_t), "IEEE 754 double expected");
+        std::memcpy(&bits, &v, sizeof(bits));
+        WriteU64(bits);
+        }
+    void WriteBytes(void const* src, size_t n)
+        {
+        if (n == 0)
+            return;
+        auto const* p = static_cast<Byte const*>(src);
+        m_buf.insert(m_buf.end(), p, p + n);
+        }
+    void WriteRange(DRange3dCR r)
+        {
+        WriteDouble(r.low.x);
+        WriteDouble(r.low.y);
+        WriteDouble(r.low.z);
+        WriteDouble(r.high.x);
+        WriteDouble(r.high.y);
+        WriteDouble(r.high.z);
+        }
+    void WriteTransform(TransformCR t)
+        {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+                WriteDouble(t.form3d[r][c]);
+        }
+    void WriteString(Utf8StringCR s)
+        {
+        WriteU32(static_cast<uint32_t>(s.size()));
+        WriteBytes(s.data(), s.size());
+        }
+};
+
+struct ByteReader
+{
+    Byte const* m_data;
+    size_t      m_size;
+    size_t      m_pos = 0;
+
+    ByteReader(Byte const* data, size_t size) : m_data(data), m_size(size) {}
+
+    bool Has(size_t n) const {return n <= m_size && m_pos <= m_size - n;}
+
+    bool ReadU8(uint8_t& out)
+        {
+        if (!Has(1))
+            return false;
+        out = m_data[m_pos++];
+        return true;
+        }
+    bool ReadU16(uint16_t& out, bool littleEndian = true)
+        {
+        if (!Has(2))
+            return false;
+        if (littleEndian)
+            out = static_cast<uint16_t>(m_data[m_pos]) | (static_cast<uint16_t>(m_data[m_pos + 1]) << 8);
+        else
+            out = (static_cast<uint16_t>(m_data[m_pos]) << 8) | static_cast<uint16_t>(m_data[m_pos + 1]);
+        m_pos += 2;
+        return true;
+        }
+    bool ReadU32(uint32_t& out, bool littleEndian = true)
+        {
+        if (!Has(4))
+            return false;
+        if (littleEndian)
+            out = static_cast<uint32_t>(m_data[m_pos])
+                | (static_cast<uint32_t>(m_data[m_pos + 1]) << 8)
+                | (static_cast<uint32_t>(m_data[m_pos + 2]) << 16)
+                | (static_cast<uint32_t>(m_data[m_pos + 3]) << 24);
+        else
+            out = (static_cast<uint32_t>(m_data[m_pos]) << 24)
+                | (static_cast<uint32_t>(m_data[m_pos + 1]) << 16)
+                | (static_cast<uint32_t>(m_data[m_pos + 2]) << 8)
+                | static_cast<uint32_t>(m_data[m_pos + 3]);
+        m_pos += 4;
+        return true;
+        }
+    bool ReadI32(int32_t& out, bool littleEndian = true)
+        {
+        uint32_t u = 0;
+        if (!ReadU32(u, littleEndian))
+            return false;
+        out = static_cast<int32_t>(u);
+        return true;
+        }
+    bool ReadU64(uint64_t& out, bool littleEndian = true)
+        {
+        if (!Has(8))
+            return false;
+        uint64_t v = 0;
+        if (littleEndian)
+            {
+            for (int i = 0; i < 8; ++i)
+                v |= (static_cast<uint64_t>(m_data[m_pos + i]) << (8 * i));
+            }
+        else
+            {
+            for (int i = 0; i < 8; ++i)
+                v = (v << 8) | static_cast<uint64_t>(m_data[m_pos + i]);
+            }
+        m_pos += 8;
+        out = v;
+        return true;
+        }
+    bool ReadDouble(double& out, bool littleEndian = true)
+        {
+        uint64_t bits = 0;
+        if (!ReadU64(bits, littleEndian))
+            return false;
+        std::memcpy(&out, &bits, sizeof(out));
+        return true;
+        }
+    bool ReadRange(DRange3dR r)
+        {
+        return ReadDouble(r.low.x) && ReadDouble(r.low.y) && ReadDouble(r.low.z)
+            && ReadDouble(r.high.x) && ReadDouble(r.high.y) && ReadDouble(r.high.z);
+        }
+    bool ReadTransform(TransformR t)
+        {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+                if (!ReadDouble(t.form3d[r][c]))
+                    return false;
+        return true;
+        }
+    bool ReadString(Utf8StringR out, size_t maxLen)
+        {
+        uint32_t len = 0;
+        if (!ReadU32(len) || len > maxLen || !Has(len))
+            return false;
+        out.assign(reinterpret_cast<char const*>(m_data + m_pos), len);
+        m_pos += len;
+        return true;
+        }
+    bool ReadBlob(bvector<Byte>& out, size_t maxLen)
+        {
+        uint32_t len = 0;
+        if (!ReadU32(len) || len > maxLen || !Has(len))
+            return false;
+        out.assign(m_data + m_pos, m_data + m_pos + len);
+        m_pos += len;
+        return true;
+        }
+};
+
+static bool IsFinitePoint(DPoint3dCR pt)
+    {
+    return std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z);
+    }
+
+static bool IsFiniteRange(DRange3dCR r)
+    {
+    return !r.IsNull() && IsFinitePoint(r.low) && IsFinitePoint(r.high);
+    }
+
+static bool WriteEntry(ByteWriter& w, GeometryEntry const& e, Utf8StringR err)
+    {
+    if (w.m_buf.size() + e.m_payload.size() + e.m_entryPath.size() + 256 > kMaxSerializedValueBytes)
+        {
+        err = "Geometry query value exceeds serialized byte budget.";
+        return false;
+        }
+    w.WriteU8(static_cast<uint8_t>(e.m_kind));
+    w.WriteU8(static_cast<uint8_t>(e.m_ogcType));
+    w.WriteU8(e.m_hasSubRange ? 1u : 0u);
+    w.WriteU8(0u);
+    w.WriteU32(e.m_partIndex);
+    w.WriteU64(e.m_subCategoryId);
+    w.WriteU32(e.m_geometryClass);
+    w.WriteRange(e.m_subRange);
+    w.WriteTransform(e.m_transform);
+    w.WriteString(e.m_entryPath);
+    w.WriteU32(static_cast<uint32_t>(e.m_payload.size()));
+    w.WriteBytes(e.m_payload.data(), e.m_payload.size());
+    return true;
+    }
+
+static bool ReadEntry(ByteReader& r, GeometryEntry& e, Utf8StringR err)
+    {
+    uint8_t kind = 0, ogcType = 0, hasSubRange = 0, pad = 0;
+    if (!r.ReadU8(kind) || !r.ReadU8(ogcType) || !r.ReadU8(hasSubRange) || !r.ReadU8(pad)
+        || !r.ReadU32(e.m_partIndex) || !r.ReadU64(e.m_subCategoryId) || !r.ReadU32(e.m_geometryClass)
+        || !r.ReadRange(e.m_subRange) || !r.ReadTransform(e.m_transform)
+        || !r.ReadString(e.m_entryPath, 65536) || !r.ReadBlob(e.m_payload, kMaxSerializedValueBytes))
+        {
+        err = "Malformed geometry query value entry.";
+        return false;
+        }
+    e.m_kind = static_cast<EntryKind>(kind);
+    e.m_ogcType = static_cast<OgcType>(ogcType);
+    e.m_hasSubRange = (hasSubRange != 0);
+    return true;
+    }
+
+static bool IsEntryKindOgcLossless(GeometryEntry const& entry)
+    {
+    switch (entry.m_kind)
+        {
+        case EntryKind::Point:
+        case EntryKind::MultiPoint:
+        case EntryKind::LineString:
+        case EntryKind::Polygon:
+        case EntryKind::EmptyOgc:
+            return true;
+
+        case EntryKind::CurvePrimitive:
+            {
+            auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+            if (!geom.IsValid())
+                return false;
+            auto cp = geom->GetAsICurvePrimitive();
+            return cp.IsValid() && IsLinearCurvePrimitive(*cp);
+            }
+
+        case EntryKind::CurveVector:
+            {
+            auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+            if (!geom.IsValid())
+                return false;
+            auto cv = geom->GetAsCurveVector();
+            return cv.IsValid() && IsLinearCurveVector(*cv);
+            }
+
+        default:
+            return false;
+        }
+    }
+
+static void FormatDouble(Utf8StringR out, double v)
+    {
+    if (v == 0.0)
+        v = 0.0; // avoid -0
+    Utf8PrintfString s("%.15g", v);
+    out.append(s);
+    }
+
+static void AppendPointWkt(Utf8StringR out, DPoint3dCR pt, uint8_t dim)
+    {
+    FormatDouble(out, pt.x);
+    out.push_back(' ');
+    FormatDouble(out, pt.y);
+    if (dim == 3)
+        {
+        out.push_back(' ');
+        FormatDouble(out, pt.z);
+        }
+    }
+
+static void AppendRingWkt(Utf8StringR out, bvector<DPoint3d> const& pts, uint8_t dim)
+    {
+    out.push_back('(');
+    for (size_t i = 0; i < pts.size(); ++i)
+        {
+        if (i > 0)
+            out.push_back(',');
+        AppendPointWkt(out, pts[i], dim);
+        }
+    out.push_back(')');
+    }
+
+static bool ExtractPolygonRings(CurveVectorCR cv, bvector<bvector<DPoint3d>>& outRings, Utf8StringR err)
+    {
+    outRings.clear();
+    auto extractLoop = [&](CurveVectorCR loop, bvector<DPoint3d>& ringPts) -> bool
+        {
+        if (!TryExtractCurveVectorLinePoints(loop, ringPts) || ringPts.size() < 4)
+            {
+            err = "Polygon ring must be linear with at least 4 vertices.";
+            return false;
+            }
+        if (!ringPts.front().AlmostEqual(ringPts.back()))
+            ringPts.push_back(ringPts.front());
+        return true;
+        };
+
+    if (cv.GetBoundaryType() == CurveVector::BOUNDARY_TYPE_Outer || cv.GetBoundaryType() == CurveVector::BOUNDARY_TYPE_Inner)
+        {
+        bvector<DPoint3d> ring;
+        if (!extractLoop(cv, ring))
+            return false;
+        outRings.push_back(std::move(ring));
+        return true;
+        }
+
+    if (cv.GetBoundaryType() == CurveVector::BOUNDARY_TYPE_ParityRegion)
+        {
+        // Put outer loop first, then holes.
+        bvector<bvector<DPoint3d>> holes;
+        bool hasOuter = false;
+        for (auto const& prim : cv)
+            {
+            auto child = prim->GetChildCurveVectorCP();
+            if (child == nullptr)
+                {
+                err = "Unexpected primitive inside parity region polygon.";
+                return false;
+                }
+            bvector<DPoint3d> ring;
+            if (!extractLoop(*child, ring))
+                return false;
+            if (child->GetBoundaryType() == CurveVector::BOUNDARY_TYPE_Outer && !hasOuter)
+                {
+                outRings.insert(outRings.begin(), std::move(ring));
+                hasOuter = true;
+                }
+            else
+                {
+                holes.push_back(std::move(ring));
+                }
+            }
+        if (!hasOuter)
+            {
+            err = "Polygon parity region is missing an outer ring.";
+            return false;
+            }
+        for (auto& h : holes)
+            outRings.push_back(std::move(h));
+        return true;
+        }
+
+    err = "CurveVector is not a simple polygon (outer or parity region).";
+    return false;
+    }
+
+static CurveVectorPtr BuildPolygonCurveVector(bvector<bvector<DPoint3d>> const& rings, Utf8StringR err)
+    {
+    if (rings.empty())
+        {
+        err = "Polygon requires at least an exterior ring.";
+        return nullptr;
+        }
+    auto makeLoop = [&](bvector<DPoint3d> const& pts, CurveVector::BoundaryType bt) -> CurveVectorPtr
+        {
+        if (pts.size() < 4 || !pts.front().AlmostEqual(pts.back()))
+            return nullptr;
+        return CurveVector::CreateLinear(pts, bt, false);
+        };
+
+    if (rings.size() == 1)
+        {
+        auto outer = makeLoop(rings[0], CurveVector::BOUNDARY_TYPE_Outer);
+        if (!outer.IsValid())
+            err = "Invalid polygon exterior ring: must be closed with at least 4 coordinates.";
+        return outer;
+        }
+
+    auto parity = CurveVector::Create(CurveVector::BOUNDARY_TYPE_ParityRegion);
+    for (size_t i = 0; i < rings.size(); ++i)
+        {
+        auto loop = makeLoop(rings[i], i == 0 ? CurveVector::BOUNDARY_TYPE_Outer : CurveVector::BOUNDARY_TYPE_Inner);
+        if (!loop.IsValid())
+            {
+            err = "Invalid polygon ring: every ring must be closed with at least 4 coordinates.";
+            return nullptr;
+            }
+        parity->Add(ICurvePrimitive::CreateChildCurveVector(loop));
+        }
+    return parity;
+    }
+
+static bool MakePointEntry(DPoint3dCR pt, GeometryEntry& outEntry, Utf8StringR err)
+    {
+    if (!IsFinitePoint(pt))
+        {
+        err = "Geometry point contains non-finite coordinates.";
+        return false;
+        }
+    bvector<DPoint3d> pts;
+    pts.push_back(pt);
+    auto cp = ICurvePrimitive::CreatePointString(pts);
+    auto geom = IGeometry::Create(cp);
+    if (!geom.IsValid())
+        {
+        err = "Failed to construct point geometry.";
+        return false;
+        }
+    outEntry = GeometryEntry();
+    outEntry.m_kind = EntryKind::Point;
+    outEntry.m_ogcType = OgcType::Point;
+    outEntry.m_hasSubRange = true;
+    outEntry.m_subRange = DRange3d::From(pt);
+    BentleyGeometryFlatBuffer::GeometryToBytes(*geom, outEntry.m_payload);
+    return !outEntry.m_payload.empty();
+    }
+
+static bool MakeLineStringEntry(bvector<DPoint3d> const& pts, GeometryEntry& outEntry, Utf8StringR err)
+    {
+    if (pts.size() < 2)
+        {
+        err = "LINESTRING requires at least 2 points.";
+        return false;
+        }
+    DRange3d range = DRange3d::NullRange();
+    for (auto const& pt : pts)
+        {
+        if (!IsFinitePoint(pt))
+            {
+            err = "LINESTRING contains non-finite coordinates.";
+            return false;
+            }
+        range.Extend(pt);
+        }
+    auto cp = ICurvePrimitive::CreateLineString(pts);
+    auto geom = IGeometry::Create(cp);
+    if (!geom.IsValid())
+        {
+        err = "Failed to construct linestring geometry.";
+        return false;
+        }
+    outEntry = GeometryEntry();
+    outEntry.m_kind = EntryKind::LineString;
+    outEntry.m_ogcType = OgcType::LineString;
+    outEntry.m_hasSubRange = true;
+    outEntry.m_subRange = range;
+    BentleyGeometryFlatBuffer::GeometryToBytes(*geom, outEntry.m_payload);
+    return !outEntry.m_payload.empty();
+    }
+
+static bool MakePolygonEntry(bvector<bvector<DPoint3d>> const& rings, GeometryEntry& outEntry, Utf8StringR err)
+    {
+    DRange3d range = DRange3d::NullRange();
+    for (auto const& ring : rings)
+        {
+        for (auto const& pt : ring)
+            {
+            if (!IsFinitePoint(pt))
+                {
+                err = "POLYGON contains non-finite coordinates.";
+                return false;
+                }
+            range.Extend(pt);
+            }
+        }
+    auto cv = BuildPolygonCurveVector(rings, err);
+    if (!cv.IsValid())
+        return false;
+    auto geom = IGeometry::Create(cv);
+    if (!geom.IsValid())
+        {
+        err = "Failed to construct polygon geometry.";
+        return false;
+        }
+    outEntry = GeometryEntry();
+    outEntry.m_kind = EntryKind::Polygon;
+    outEntry.m_ogcType = OgcType::Polygon;
+    outEntry.m_hasSubRange = true;
+    outEntry.m_subRange = range;
+    BentleyGeometryFlatBuffer::GeometryToBytes(*geom, outEntry.m_payload);
+    return !outEntry.m_payload.empty();
+    }
+
+//=======================================================================================
+// Strict recursive-descent WKT parser (2D and 3D Z; rejects M/ZM and malformed tokens).
+//=======================================================================================
+struct WktParser
+{
+    Utf8CP m_src;
+    size_t m_pos = 0;
+    uint8_t m_detectedDim = 0; // 0 = unset, 2 or 3
+
+    explicit WktParser(Utf8CP src) : m_src(src != nullptr ? src : "") {}
+
+    void SkipWs()
+        {
+        while (m_src[m_pos] != '\0' && std::isspace(static_cast<unsigned char>(m_src[m_pos])))
+            ++m_pos;
+        }
+
+    bool AtEnd()
+        {
+        SkipWs();
+        return m_src[m_pos] == '\0';
+        }
+
+    bool ConsumeChar(char ch)
+        {
+        SkipWs();
+        if (m_src[m_pos] == ch)
+            {
+            ++m_pos;
+            return true;
+            }
+        return false;
+        }
+
+    Utf8String ReadWord()
+        {
+        SkipWs();
+        size_t start = m_pos;
+        while (m_src[m_pos] != '\0' && (std::isalnum(static_cast<unsigned char>(m_src[m_pos])) || m_src[m_pos] == '_'))
+            ++m_pos;
+        Utf8String word(m_src + start, m_pos - start);
+        word.ToUpper();
+        return word;
+        }
+
+    bool PeekWord(Utf8CP expected)
+        {
+        SkipWs();
+        size_t saved = m_pos;
+        Utf8String w = ReadWord();
+        m_pos = saved;
+        return w.Equals(expected);
+        }
+
+    bool ReadNumber(double& out, Utf8StringR err)
+        {
+        SkipWs();
+        char const* start = m_src + m_pos;
+        char* end = nullptr;
+        double val = std::strtod(start, &end);
+        if (end == start || !std::isfinite(val))
+            {
+            err = "Expected finite numeric coordinate in WKT.";
+            return false;
+            }
+        m_pos = static_cast<size_t>(end - m_src);
+        out = val;
+        return true;
+        }
+
+    bool ReadCoord(uint8_t dim, DPoint3dR pt, Utf8StringR err)
+        {
+        double x = 0.0, y = 0.0, z = 0.0;
+        if (!ReadNumber(x, err) || !ReadNumber(y, err))
+            return false;
+        if (dim == 3)
+            {
+            if (!ReadNumber(z, err))
+                return false;
+            }
+        else
+            {
+            // Check for unexpected 3rd coordinate without Z modifier.
+            SkipWs();
+            char c = m_src[m_pos];
+            if (c != ',' && c != ')' && c != '\0')
+                {
+                // Auto-detect implicit 3D only if no dimension was forced (PostGIS allows POINT(1 2 3) as 3D).
+                if (m_detectedDim == 0 || m_detectedDim == 3)
+                    {
+                    if (!ReadNumber(z, err))
+                        return false;
+                    m_detectedDim = 3;
+                    pt = DPoint3d::FromXYZ(x, y, z);
+                    return true;
+                    }
+                err = "Mixed 2D and 3D coordinates in WKT geometry.";
+                return false;
+                }
+            }
+        if (m_detectedDim == 0)
+            m_detectedDim = dim;
+        else if (m_detectedDim != dim)
+            {
+            err = "Mixed 2D and 3D coordinates in WKT geometry.";
+            return false;
+            }
+        pt = DPoint3d::FromXYZ(x, y, z);
+        return true;
+        }
+
+    bool ReadCoordSequence(uint8_t& dim, bvector<DPoint3d>& pts, Utf8StringR err)
+        {
+        if (!ConsumeChar('('))
+            {
+            err = "Expected '(' to begin WKT coordinate sequence.";
+            return false;
+            }
+        pts.clear();
+        do
+            {
+            DPoint3d pt;
+            if (!ReadCoord(dim, pt, err))
+                return false;
+            if (m_detectedDim == 3)
+                dim = 3;
+            pts.push_back(pt);
+            }
+        while (ConsumeChar(','));
+
+        if (!ConsumeChar(')'))
+            {
+            err = "Expected ')' to end WKT coordinate sequence.";
+            return false;
+            }
+        return true;
+        }
+
+    bool ParseDimensionTag(uint8_t& dim, bool& isEmpty, Utf8StringR err)
+        {
+        isEmpty = false;
+        SkipWs();
+        if (PeekWord("Z"))
+            {
+            ReadWord();
+            dim = 3;
+            if (m_detectedDim != 0 && m_detectedDim != 3)
+                {
+                err = "Mixed 2D and 3D dimensions in WKT geometry.";
+                return false;
+                }
+            m_detectedDim = 3;
+            }
+        else if (PeekWord("M") || PeekWord("ZM"))
+            {
+            err = "WKT M/ZM measure coordinates are not supported.";
+            return false;
+            }
+        if (PeekWord("EMPTY"))
+            {
+            ReadWord();
+            isEmpty = true;
+            }
+        return true;
+        }
+
+    bool ParseGeometry(OgcType& rootType, bvector<GeometryEntry>& entries, Utf8StringR err, int depth = 0)
+        {
+        if (depth > 8)
+            {
+            err = "WKT nesting depth exceeds limit.";
+            return false;
+            }
+
+        Utf8String typeWord = ReadWord();
+        if (typeWord.empty())
+            {
+            err = "Expected WKT geometry type keyword.";
+            return false;
+            }
+
+        uint8_t dim = (m_detectedDim == 3) ? 3 : 2;
+        bool explicitZ = false;
+        if (typeWord.EndsWith("ZM") || typeWord.EndsWith("M"))
+            {
+            // Check only valid suffixes on known types.
+            if (typeWord == "POINTM" || typeWord == "POINTZM" || typeWord == "LINESTRINGM" || typeWord == "LINESTRINGZM"
+                || typeWord == "POLYGONM" || typeWord == "POLYGONZM" || typeWord == "MULTIPOINTM" || typeWord == "MULTIPOINTZM"
+                || typeWord == "MULTILINESTRINGM" || typeWord == "MULTILINESTRINGZM" || typeWord == "MULTIPOLYGONM" || typeWord == "MULTIPOLYGONZM"
+                || typeWord == "GEOMETRYCOLLECTIONM" || typeWord == "GEOMETRYCOLLECTIONZM")
+                {
+                err = "WKT M/ZM measure coordinates are not supported.";
+                return false;
+                }
+            }
+        if (typeWord == "POINTZ" || typeWord == "LINESTRINGZ" || typeWord == "POLYGONZ"
+            || typeWord == "MULTIPOINTZ" || typeWord == "MULTILINESTRINGZ" || typeWord == "MULTIPOLYGONZ"
+            || typeWord == "GEOMETRYCOLLECTIONZ")
+            {
+            typeWord.pop_back();
+            explicitZ = true;
+            dim = 3;
+            if (m_detectedDim != 0 && m_detectedDim != 3)
+                {
+                err = "Mixed 2D and 3D dimensions in WKT geometry.";
+                return false;
+                }
+            m_detectedDim = 3;
+            }
+
+        bool isEmpty = false;
+        if (!explicitZ)
+            {
+            if (!ParseDimensionTag(dim, isEmpty, err))
+                return false;
+            }
+        else if (PeekWord("EMPTY"))
+            {
+            ReadWord();
+            isEmpty = true;
+            }
+
+        if (typeWord == "POINT")
+            {
+            rootType = OgcType::Point;
+            if (isEmpty)
+                return true;
+            bvector<DPoint3d> pts;
+            if (!ReadCoordSequence(dim, pts, err) || pts.size() != 1)
+                {
+                if (err.empty())
+                    err = "WKT POINT must contain exactly 1 coordinate.";
+                return false;
+                }
+            GeometryEntry e;
+            if (!MakePointEntry(pts[0], e, err))
+                return false;
+            entries.push_back(std::move(e));
+            return true;
+            }
+
+        if (typeWord == "LINESTRING")
+            {
+            rootType = OgcType::LineString;
+            if (isEmpty)
+                return true;
+            bvector<DPoint3d> pts;
+            if (!ReadCoordSequence(dim, pts, err))
+                return false;
+            GeometryEntry e;
+            if (!MakeLineStringEntry(pts, e, err))
+                return false;
+            entries.push_back(std::move(e));
+            return true;
+            }
+
+        if (typeWord == "POLYGON")
+            {
+            rootType = OgcType::Polygon;
+            if (isEmpty)
+                return true;
+            if (!ConsumeChar('('))
+                {
+                err = "Expected '(' for WKT POLYGON.";
+                return false;
+                }
+            bvector<bvector<DPoint3d>> rings;
+            do
+                {
+                bvector<DPoint3d> ring;
+                if (!ReadCoordSequence(dim, ring, err))
+                    return false;
+                rings.push_back(std::move(ring));
+                }
+            while (ConsumeChar(','));
+            if (!ConsumeChar(')'))
+                {
+                err = "Expected ')' to close WKT POLYGON.";
+                return false;
+                }
+            GeometryEntry e;
+            if (!MakePolygonEntry(rings, e, err))
+                return false;
+            entries.push_back(std::move(e));
+            return true;
+            }
+
+        if (typeWord == "MULTIPOINT")
+            {
+            rootType = OgcType::MultiPoint;
+            if (isEmpty)
+                return true;
+            if (!ConsumeChar('('))
+                {
+                err = "Expected '(' for WKT MULTIPOINT.";
+                return false;
+                }
+            do
+                {
+                SkipWs();
+                if (m_src[m_pos] == '(')
+                    {
+                    bvector<DPoint3d> pts;
+                    if (!ReadCoordSequence(dim, pts, err) || pts.size() != 1)
+                        {
+                        if (err.empty())
+                            err = "Each parenthesized element in WKT MULTIPOINT must have 1 coordinate.";
+                        return false;
+                        }
+                    GeometryEntry e;
+                    if (!MakePointEntry(pts[0], e, err))
+                        return false;
+                    entries.push_back(std::move(e));
+                    }
+                else
+                    {
+                    DPoint3d pt;
+                    if (!ReadCoord(dim, pt, err))
+                        return false;
+                    if (m_detectedDim == 3)
+                        dim = 3;
+                    GeometryEntry e;
+                    if (!MakePointEntry(pt, e, err))
+                        return false;
+                    entries.push_back(std::move(e));
+                    }
+                }
+            while (ConsumeChar(','));
+            if (!ConsumeChar(')'))
+                {
+                err = "Expected ')' to close WKT MULTIPOINT.";
+                return false;
+                }
+            return true;
+            }
+
+        if (typeWord == "MULTILINESTRING")
+            {
+            rootType = OgcType::MultiLineString;
+            if (isEmpty)
+                return true;
+            if (!ConsumeChar('('))
+                {
+                err = "Expected '(' for WKT MULTILINESTRING.";
+                return false;
+                }
+            do
+                {
+                bvector<DPoint3d> pts;
+                if (!ReadCoordSequence(dim, pts, err))
+                    return false;
+                GeometryEntry e;
+                if (!MakeLineStringEntry(pts, e, err))
+                    return false;
+                entries.push_back(std::move(e));
+                }
+            while (ConsumeChar(','));
+            if (!ConsumeChar(')'))
+                {
+                err = "Expected ')' to close WKT MULTILINESTRING.";
+                return false;
+                }
+            return true;
+            }
+
+        if (typeWord == "MULTIPOLYGON")
+            {
+            rootType = OgcType::MultiPolygon;
+            if (isEmpty)
+                return true;
+            if (!ConsumeChar('('))
+                {
+                err = "Expected '(' for WKT MULTIPOLYGON.";
+                return false;
+                }
+            do
+                {
+                if (!ConsumeChar('('))
+                    {
+                    err = "Expected '(' for polygon inside WKT MULTIPOLYGON.";
+                    return false;
+                    }
+                bvector<bvector<DPoint3d>> rings;
+                do
+                    {
+                    bvector<DPoint3d> ring;
+                    if (!ReadCoordSequence(dim, ring, err))
+                        return false;
+                    rings.push_back(std::move(ring));
+                    }
+                while (ConsumeChar(','));
+                if (!ConsumeChar(')'))
+                    {
+                    err = "Expected ')' for polygon inside WKT MULTIPOLYGON.";
+                    return false;
+                    }
+                GeometryEntry e;
+                if (!MakePolygonEntry(rings, e, err))
+                    return false;
+                entries.push_back(std::move(e));
+                }
+            while (ConsumeChar(','));
+            if (!ConsumeChar(')'))
+                {
+                err = "Expected ')' to close WKT MULTIPOLYGON.";
+                return false;
+                }
+            return true;
+            }
+
+        if (typeWord == "GEOMETRYCOLLECTION")
+            {
+            rootType = OgcType::GeometryCollection;
+            if (isEmpty)
+                return true;
+            if (!ConsumeChar('('))
+                {
+                err = "Expected '(' for WKT GEOMETRYCOLLECTION.";
+                return false;
+                }
+            do
+                {
+                OgcType childType = OgcType::None;
+                if (!ParseGeometry(childType, entries, err, depth + 1))
+                    return false;
+                }
+            while (ConsumeChar(','));
+            if (!ConsumeChar(')'))
+                {
+                err = "Expected ')' to close WKT GEOMETRYCOLLECTION.";
+                return false;
+                }
+            return true;
+            }
+
+        err.Sprintf("Unsupported or invalid WKT geometry type '%s'.", typeWord.c_str());
+        return false;
+        }
+};
+
+//=======================================================================================
+// Strict WKB parser (ISO WKB 2D/3D + PostGIS EWKB Z/SRID; rejects M/ZM).
+//=======================================================================================
+static bool ParseWkbGeometry(ByteReader& r, int32_t& ioSrid, uint8_t& ioDim, OgcType& outRootType, bvector<GeometryEntry>& entries, Utf8StringR err, int depth = 0)
+    {
+    if (depth > 8)
+        {
+        err = "WKB nesting depth exceeds limit.";
+        return false;
+        }
+    uint8_t byteOrder = 0;
+    if (!r.ReadU8(byteOrder) || (byteOrder != 0 && byteOrder != 1))
+        {
+        err = "Invalid WKB byte order flag.";
+        return false;
+        }
+    bool const le = (byteOrder == 1);
+
+    uint32_t rawType = 0;
+    if (!r.ReadU32(rawType, le))
+        {
+        err = "Truncated WKB geometry type.";
+        return false;
+        }
+
+    bool const ewkbZ    = (rawType & 0x80000000u) != 0;
+    bool const ewkbM    = (rawType & 0x40000000u) != 0;
+    bool const ewkbSrid = (rawType & 0x20000000u) != 0;
+    uint32_t baseType = rawType & 0x1fffffffu;
+
+    if (ewkbM)
+        {
+        err = "WKB M/ZM measure coordinates are not supported.";
+        return false;
+        }
+
+    bool is3d = ewkbZ;
+    if (!ewkbZ && baseType >= 1001u && baseType <= 1007u)
+        {
+        is3d = true;
+        baseType -= 1000u;
+        }
+    else if (baseType >= 2001u && baseType <= 3007u)
+        {
+        err = "WKB M/ZM measure coordinates are not supported.";
+        return false;
+        }
+
+    uint8_t dim = is3d ? 3 : 2;
+    if (ioDim == 0)
+        ioDim = dim;
+    else if (ioDim != dim)
+        {
+        err = "Mixed 2D and 3D geometries in WKB.";
+        return false;
+        }
+
+    if (ewkbSrid)
+        {
+        int32_t embeddedSrid = 0;
+        if (!r.ReadI32(embeddedSrid, le))
+            {
+            err = "Truncated EWKB SRID.";
+            return false;
+            }
+        if (ioSrid == 0)
+            ioSrid = embeddedSrid;
+        }
+
+    auto readPt = [&](DPoint3dR pt) -> bool
+        {
+        double x = 0.0, y = 0.0, z = 0.0;
+        if (!r.ReadDouble(x, le) || !r.ReadDouble(y, le))
+            {
+            err = "Truncated WKB coordinate.";
+            return false;
+            }
+        if (is3d && !r.ReadDouble(z, le))
+            {
+            err = "Truncated WKB Z coordinate.";
+            return false;
+            }
+        pt = DPoint3d::FromXYZ(x, y, z);
+        return true;
+        };
+
+    auto readRingOrLine = [&](bvector<DPoint3d>& pts) -> bool
+        {
+        uint32_t nPts = 0;
+        if (!r.ReadU32(nPts, le) || nPts > kMaxEntriesPerValue)
+            {
+            err = "Invalid or oversized WKB point count.";
+            return false;
+            }
+        pts.resize(nPts);
+        for (uint32_t i = 0; i < nPts; ++i)
+            {
+            if (!readPt(pts[i]))
+                return false;
+            }
+        return true;
+        };
+
+    switch (baseType)
+        {
+        case 1: // Point
+            {
+            outRootType = OgcType::Point;
+            DPoint3d pt;
+            if (!readPt(pt))
+                return false;
+            // ISO WKB encodes POINT EMPTY as NaN coordinates.
+            if (std::isnan(pt.x) && std::isnan(pt.y))
+                return true;
+            GeometryEntry e;
+            if (!MakePointEntry(pt, e, err))
+                return false;
+            entries.push_back(std::move(e));
+            return true;
+            }
+        case 2: // LineString
+            {
+            outRootType = OgcType::LineString;
+            bvector<DPoint3d> pts;
+            if (!readRingOrLine(pts))
+                return false;
+            if (pts.empty())
+                return true;
+            GeometryEntry e;
+            if (!MakeLineStringEntry(pts, e, err))
+                return false;
+            entries.push_back(std::move(e));
+            return true;
+            }
+        case 3: // Polygon
+            {
+            outRootType = OgcType::Polygon;
+            uint32_t nRings = 0;
+            if (!r.ReadU32(nRings, le) || nRings > kMaxEntriesPerValue)
+                {
+                err = "Invalid WKB polygon ring count.";
+                return false;
+                }
+            if (nRings == 0)
+                return true;
+            bvector<bvector<DPoint3d>> rings;
+            rings.reserve(nRings);
+            for (uint32_t i = 0; i < nRings; ++i)
+                {
+                bvector<DPoint3d> ring;
+                if (!readRingOrLine(ring))
+                    return false;
+                rings.push_back(std::move(ring));
+                }
+            GeometryEntry e;
+            if (!MakePolygonEntry(rings, e, err))
+                return false;
+            entries.push_back(std::move(e));
+            return true;
+            }
+        case 4: // MultiPoint
+        case 5: // MultiLineString
+        case 6: // MultiPolygon
+        case 7: // GeometryCollection
+            {
+            outRootType = static_cast<OgcType>(baseType);
+            uint32_t nGeom = 0;
+            if (!r.ReadU32(nGeom, le) || nGeom > kMaxEntriesPerValue)
+                {
+                err = "Invalid WKB collection count.";
+                return false;
+                }
+            for (uint32_t i = 0; i < nGeom; ++i)
+                {
+                OgcType childType = OgcType::None;
+                if (!ParseWkbGeometry(r, ioSrid, ioDim, childType, entries, err, depth + 1))
+                    return false;
+                if (baseType == 4 && childType != OgcType::Point)
+                    {
+                    err = "WKB MultiPoint contains non-Point member.";
+                    return false;
+                    }
+                if (baseType == 5 && childType != OgcType::LineString)
+                    {
+                    err = "WKB MultiLineString contains non-LineString member.";
+                    return false;
+                    }
+                if (baseType == 6 && childType != OgcType::Polygon)
+                    {
+                    err = "WKB MultiPolygon contains non-Polygon member.";
+                    return false;
+                    }
+                }
+            return true;
+            }
+        default:
+            err.Sprintf("Unsupported WKB geometry type code %u.", baseType);
+            return false;
+        }
+    }
+
+static bool WriteSingleEntryWkb(ByteWriter& w, GeometryEntry const& entry, uint8_t dim, Utf8StringR err)
+    {
+    auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+    if (!geom.IsValid())
+        {
+        err = "Failed to decode geometry entry for WKB export.";
+        return false;
+        }
+
+    uint32_t const zOff = (dim == 3) ? 1000u : 0u;
+    auto writePt = [&](DPoint3dCR pt)
+        {
+        w.WriteDouble(pt.x);
+        w.WriteDouble(pt.y);
+        if (dim == 3)
+            w.WriteDouble(pt.z);
+        };
+
+    if (entry.m_kind == EntryKind::Point)
+        {
+        DPoint3d pt;
+        auto cp = geom->GetAsICurvePrimitive();
+        if (!cp.IsValid() || !TryExtractSinglePoint(*cp, pt))
+            {
+            err = "Invalid Point entry for WKB export.";
+            return false;
+            }
+        w.WriteU8(1);
+        w.WriteU32(1u + zOff);
+        writePt(pt);
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::LineString || entry.m_kind == EntryKind::CurvePrimitive)
+        {
+        bvector<DPoint3d> pts;
+        auto cp = geom->GetAsICurvePrimitive();
+        if (!cp.IsValid() || !TryExtractLineStringPoints(*cp, pts))
+            {
+            err = "Cannot export non-linear curve to WKB without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+            return false;
+            }
+        w.WriteU8(1);
+        w.WriteU32(2u + zOff);
+        w.WriteU32(static_cast<uint32_t>(pts.size()));
+        for (auto const& pt : pts)
+            writePt(pt);
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::Polygon || entry.m_kind == EntryKind::CurveVector)
+        {
+        auto cv = geom->GetAsCurveVector();
+        if (!cv.IsValid())
+            {
+            err = "Invalid CurveVector entry for WKB export.";
+            return false;
+            }
+        if (cv->IsOpenPath())
+            {
+            bvector<DPoint3d> pts;
+            if (!TryExtractCurveVectorLinePoints(*cv, pts))
+                {
+                err = "Cannot export curved path to WKB without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+                return false;
+                }
+            w.WriteU8(1);
+            w.WriteU32(2u + zOff);
+            w.WriteU32(static_cast<uint32_t>(pts.size()));
+            for (auto const& pt : pts)
+                writePt(pt);
+            return true;
+            }
+        bvector<bvector<DPoint3d>> rings;
+        if (!ExtractPolygonRings(*cv, rings, err))
+            return false;
+        w.WriteU8(1);
+        w.WriteU32(3u + zOff);
+        w.WriteU32(static_cast<uint32_t>(rings.size()));
+        for (auto const& ring : rings)
+            {
+            w.WriteU32(static_cast<uint32_t>(ring.size()));
+            for (auto const& pt : ring)
+                writePt(pt);
+            }
+        return true;
+        }
+
+    err.Sprintf("Geometry entry of type '%s' cannot be exported losslessly as WKB; use explicit iModel_to_ogc or iModel_footprint.", EntryKindToString(entry.m_kind));
+    return false;
+    }
+
+static bool WriteSingleEntryWkt(Utf8StringR out, GeometryEntry const& entry, uint8_t dim, bool includeTypePrefix, Utf8StringR err)
+    {
+    auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+    if (!geom.IsValid())
+        {
+        err = "Failed to decode geometry entry for WKT export.";
+        return false;
+        }
+
+    Utf8CP const zSuffix = (dim == 3) ? " Z " : "";
+
+    if (entry.m_kind == EntryKind::Point)
+        {
+        DPoint3d pt;
+        auto cp = geom->GetAsICurvePrimitive();
+        if (!cp.IsValid() || !TryExtractSinglePoint(*cp, pt))
+            {
+            err = "Invalid Point entry for WKT export.";
+            return false;
+            }
+        if (includeTypePrefix)
+            {
+            out.append("POINT");
+            out.append(zSuffix);
+            }
+        out.push_back('(');
+        AppendPointWkt(out, pt, dim);
+        out.push_back(')');
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::LineString || entry.m_kind == EntryKind::CurvePrimitive)
+        {
+        bvector<DPoint3d> pts;
+        auto cp = geom->GetAsICurvePrimitive();
+        if (!cp.IsValid() || !TryExtractLineStringPoints(*cp, pts))
+            {
+            err = "Cannot export non-linear curve to WKT without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+            return false;
+            }
+        if (includeTypePrefix)
+            {
+            out.append("LINESTRING");
+            out.append(zSuffix);
+            }
+        AppendRingWkt(out, pts, dim);
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::Polygon || entry.m_kind == EntryKind::CurveVector)
+        {
+        auto cv = geom->GetAsCurveVector();
+        if (!cv.IsValid())
+            {
+            err = "Invalid CurveVector entry for WKT export.";
+            return false;
+            }
+        if (cv->IsOpenPath())
+            {
+            bvector<DPoint3d> pts;
+            if (!TryExtractCurveVectorLinePoints(*cv, pts))
+                {
+                err = "Cannot export curved path to WKT without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+                return false;
+                }
+            if (includeTypePrefix)
+                {
+                out.append("LINESTRING");
+                out.append(zSuffix);
+                }
+            AppendRingWkt(out, pts, dim);
+            return true;
+            }
+        bvector<bvector<DPoint3d>> rings;
+        if (!ExtractPolygonRings(*cv, rings, err))
+            return false;
+        if (includeTypePrefix)
+            {
+            out.append("POLYGON");
+            out.append(zSuffix);
+            }
+        out.push_back('(');
+        for (size_t i = 0; i < rings.size(); ++i)
+            {
+            if (i > 0)
+                out.push_back(',');
+            AppendRingWkt(out, rings[i], dim);
+            }
+        out.push_back(')');
+        return true;
+        }
+
+    err.Sprintf("Geometry entry of type '%s' cannot be exported losslessly as WKT; use explicit iModel_to_ogc or iModel_footprint.", EntryKindToString(entry.m_kind));
+    return false;
+    }
+
+} // anonymous namespace
+
+//=======================================================================================
+// GeometryFrame
+//=======================================================================================
+Utf8String GeometryFrame::ToFrameIdString() const
+    {
+    switch (m_kind)
+        {
+        case FrameKind::Spatial3d:
+            return "spatial3d";
+        case FrameKind::ModelLocal3d:
+            return Utf8PrintfString("model3d:0x%" PRIx64, m_modelId);
+        case FrameKind::ModelLocal2d:
+            return Utf8PrintfString("model2d:0x%" PRIx64, m_modelId);
+        case FrameKind::UnframedOgc:
+        default:
+            return m_srid != 0 ? Utf8PrintfString("unframed:srid:%d", m_srid) : Utf8String("unframed");
+        }
+    }
+
+bool GeometryFrame::TryParseFrameId(Utf8CP text, GeometryFrame& outFrame, Utf8StringR err)
+    {
+    if (text == nullptr || text[0] == '\0')
+        {
+        err = "FrameId must be a non-empty string (e.g., 'spatial3d', 'model3d:0x...', 'model2d:0x...').";
+        return false;
+        }
+
+    Utf8String s(text);
+    s.Trim();
+    if (s.EqualsIAscii("spatial3d"))
+        {
+        outFrame = GeometryFrame{FrameKind::Spatial3d, 0, 0};
+        return true;
+        }
+
+    auto parseModelId = [&](Utf8CP prefix, FrameKind kind) -> bool
+        {
+        size_t prefixLen = std::strlen(prefix);
+        if (s.size() <= prefixLen || !s.StartsWithIAscii(prefix))
+            return false;
+        char const* idStr = s.c_str() + prefixLen;
+        char* end = nullptr;
+        unsigned long long val = std::strtoull(idStr, &end, 0);
+        if (end == idStr || *end != '\0' || val == 0)
+            return false;
+        outFrame = GeometryFrame{kind, static_cast<uint64_t>(val), 0};
+        return true;
+        };
+
+    if (parseModelId("model3d:", FrameKind::ModelLocal3d) || parseModelId("model2d:", FrameKind::ModelLocal2d))
+        return true;
+
+    err.Sprintf("Invalid FrameId '%s'. Expected 'spatial3d', 'model3d:<id>', or 'model2d:<id>'.", text);
+    return false;
+    }
+
+bool GeometryFrame::AreCompatible(GeometryFrame const& a, GeometryFrame const& b, Utf8StringR err)
+    {
+    if (a.m_kind == FrameKind::UnframedOgc && b.m_kind == FrameKind::UnframedOgc)
+        {
+        if (a.m_srid != b.m_srid)
+            {
+            err.Sprintf("SRID mismatch (%d vs %d).", a.m_srid, b.m_srid);
+            return false;
+            }
+        return true;
+        }
+
+    if (a.m_kind == FrameKind::UnframedOgc || b.m_kind == FrameKind::UnframedOgc)
+        {
+        err = "Cannot mix unframed OGC geometry with an iModel frame; associate it explicitly with iModel_in_frame(geom, frameId).";
+        return false;
+        }
+
+    if (a.m_kind != b.m_kind || a.m_modelId != b.m_modelId)
+        {
+        err.Sprintf("Incompatible coordinate frames ('%s' vs '%s').", a.ToFrameIdString().c_str(), b.ToFrameIdString().c_str());
+        return false;
+        }
+
+    return true;
+    }
+
+//=======================================================================================
+// String labels
+//=======================================================================================
+Utf8CP EntryKindToString(EntryKind kind)
+    {
+    switch (kind)
+        {
+        case EntryKind::Point:          return "Point";
+        case EntryKind::MultiPoint:     return "MultiPoint";
+        case EntryKind::LineString:     return "LineString";
+        case EntryKind::Polygon:        return "Polygon";
+        case EntryKind::CurvePrimitive: return "CurvePrimitive";
+        case EntryKind::CurveVector:    return "CurveVector";
+        case EntryKind::SolidPrimitive: return "SolidPrimitive";
+        case EntryKind::Polyface:       return "Polyface";
+        case EntryKind::BsplineSurface: return "BsplineSurface";
+        case EntryKind::BRepEntity:     return "BRepEntity";
+        case EntryKind::TextString:     return "TextString";
+        case EntryKind::Image:          return "Image";
+        case EntryKind::PartInstance:   return "PartInstance";
+        case EntryKind::EmptyOgc:       return "Empty";
+        default:                        return "Unknown";
+        }
+    }
+
+Utf8CP OgcTypeToPostGisName(OgcType type)
+    {
+    switch (type)
+        {
+        case OgcType::Point:              return "ST_Point";
+        case OgcType::LineString:         return "ST_LineString";
+        case OgcType::Polygon:            return "ST_Polygon";
+        case OgcType::MultiPoint:         return "ST_MultiPoint";
+        case OgcType::MultiLineString:    return "ST_MultiLineString";
+        case OgcType::MultiPolygon:       return "ST_MultiPolygon";
+        case OgcType::GeometryCollection: return "ST_GeometryCollection";
+        default:                          return "NativeGeometry";
+        }
+    }
+
+Utf8CP SourceKindToString(SourceKind kind)
+    {
+    switch (kind)
+        {
+        case SourceKind::ElementStream:      return "ElementStream";
+        case SourceKind::SingleEntry:        return "SingleEntry";
+        case SourceKind::Ogc:                return "OGC";
+        case SourceKind::DerivedFootprint:   return "DerivedFootprint";
+        case SourceKind::DerivedTessellated: return "DerivedTessellated";
+        default:                             return "Unknown";
+        }
+    }
+
+//=======================================================================================
+// Linear geometry helpers
+//=======================================================================================
+bool IsLinearCurvePrimitive(ICurvePrimitiveCR prim)
+    {
+    switch (prim.GetCurvePrimitiveType())
+        {
+        case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_Line:
+        case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_LineString:
+        case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_PointString:
+            return true;
+        case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_CurveVector:
+            {
+            auto child = prim.GetChildCurveVectorCP();
+            return child != nullptr && IsLinearCurveVector(*child);
+            }
+        default:
+            return false;
+        }
+    }
+
+bool IsLinearCurveVector(CurveVectorCR cv)
+    {
+    for (auto const& prim : cv)
+        {
+        if (!prim.IsValid() || !IsLinearCurvePrimitive(*prim))
+            return false;
+        }
+    return true;
+    }
+
+bool TryExtractSinglePoint(ICurvePrimitiveCR prim, DPoint3dR outPt)
+    {
+    if (prim.GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_PointString)
+        {
+        auto pts = prim.GetPointStringCP();
+        if (pts != nullptr && pts->size() == 1)
+            {
+            outPt = (*pts)[0];
+            return true;
+            }
+        }
+    return prim.TryGetPoint(outPt);
+    }
+
+bool TryExtractLineStringPoints(ICurvePrimitiveCR prim, bvector<DPoint3d>& outPts)
+    {
+    outPts.clear();
+    switch (prim.GetCurvePrimitiveType())
+        {
+        case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_Line:
+            {
+            DSegment3d seg;
+            if (!prim.TryGetLine(seg))
+                return false;
+            outPts.push_back(seg.point[0]);
+            outPts.push_back(seg.point[1]);
+            return true;
+            }
+        case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_LineString:
+            {
+            auto pts = prim.GetLineStringCP();
+            if (pts == nullptr || pts->size() < 2)
+                return false;
+            outPts = *pts;
+            return true;
+            }
+        default:
+            return false;
+        }
+    }
+
+bool TryExtractCurveVectorLinePoints(CurveVectorCR cv, bvector<DPoint3d>& outPts)
+    {
+    outPts.clear();
+    for (auto const& prim : cv)
+        {
+        if (!prim.IsValid())
+            return false;
+        bvector<DPoint3d> segPts;
+        if (!TryExtractLineStringPoints(*prim, segPts))
+            return false;
+        for (size_t i = 0; i < segPts.size(); ++i)
+            {
+            if (!outPts.empty() && i == 0 && outPts.back().AlmostEqual(segPts[0]))
+                continue;
+            outPts.push_back(segPts[i]);
+            }
+        }
+    return outPts.size() >= 2;
+    }
+
+//=======================================================================================
+// GeometryQueryValue serialization
+//=======================================================================================
+size_t GeometryQueryValue::EstimateMemoryBytes() const
+    {
+    size_t total = sizeof(*this);
+    for (auto const& p : m_parts)
+        total += p.EstimateMemoryBytes();
+    for (auto const& e : m_entries)
+        total += e.EstimateMemoryBytes();
+    return total;
+    }
+
+void GeometryQueryValue::RecomputeFlagsAndBBox()
+    {
+    m_isEmpty = m_entries.empty();
+    DRange3d computed = DRange3d::NullRange();
+    bool allOgc = true;
+
+    for (auto const& e : m_entries)
+        {
+        if (e.m_kind == EntryKind::EmptyOgc)
+            continue;
+        if (e.m_hasSubRange && IsFiniteRange(e.m_subRange))
+            computed.Extend(e.m_subRange);
+        if (e.m_kind == EntryKind::PartInstance)
+            {
+            if (e.m_partIndex < m_parts.size())
+                {
+                auto const& part = m_parts[e.m_partIndex];
+                if (!part.m_localBox.IsNull())
+                    {
+                    DPoint3d corners[8];
+                    part.m_localBox.Get8Corners(corners);
+                    for (int i = 0; i < 8; ++i)
+                        {
+                        DPoint3d wp;
+                        e.m_transform.Multiply(wp, corners[i]);
+                        computed.Extend(wp);
+                        }
+                    }
+                for (auto const& pe : part.m_entries)
+                    {
+                    if (!IsEntryKindOgcLossless(pe))
+                        allOgc = false;
+                    }
+                }
+            else
+                {
+                allOgc = false;
+                }
+            }
+        else if (!IsEntryKindOgcLossless(e))
+            {
+            allOgc = false;
+            }
+        }
+
+    if (!m_hasBBox && IsFiniteRange(computed))
+        {
+        m_bbox = computed;
+        m_hasBBox = true;
+        }
+    else if (m_hasBBox && IsFiniteRange(computed))
+        {
+        m_bbox.Extend(computed);
+        }
+
+    m_isOgcCompatible = allOgc;
+    if (m_isEmpty && m_ogcRootType == OgcType::None)
+        m_ogcRootType = OgcType::GeometryCollection;
+    }
+
+bool GeometryQueryValue::Serialize(bvector<Byte>& outBytes, Utf8StringR err) const
+    {
+    if (m_entries.size() > kMaxEntriesPerValue || m_parts.size() > kMaxPartDefinitionsPerValue)
+        {
+        err = "Geometry query value exceeds entry or part-definition count budget.";
+        return false;
+        }
+
+    outBytes.clear();
+    outBytes.reserve(std::min<size_t>(kMaxSerializedValueBytes, kFixedHeaderBytes + 256 + m_entries.size() * 64));
+    ByteWriter w(outBytes);
+
+    // Fixed 88-byte header
+    w.WriteBytes(kMagic, 4);
+    w.WriteU16(kFormatVersion);
+    w.WriteU8(static_cast<uint8_t>(m_frame.m_kind));
+    w.WriteU8(m_coordDim);
+    w.WriteU8(static_cast<uint8_t>(m_sourceKind));
+    w.WriteU8(static_cast<uint8_t>(m_ogcRootType));
+    uint8_t flags = 0;
+    if (m_hasBBox)         flags |= kFlagHasBBox;
+    if (m_isEmpty)         flags |= kFlagIsEmpty;
+    if (m_isOgcCompatible) flags |= kFlagIsOgcCompatible;
+    w.WriteU8(flags);
+    w.WriteU8(0u);
+    w.WriteU64(m_frame.m_modelId);
+    w.WriteI32(m_frame.m_srid);
+    w.WriteU32(0u);
+    w.WriteDouble(m_approximationTolerance);
+    w.WriteRange(m_bbox);
+    BeAssert(outBytes.size() == kFixedHeaderBytes);
+
+    // Parts table (each referenced GeometryPart stored at most once in part-local coordinates)
+    w.WriteU32(static_cast<uint32_t>(m_parts.size()));
+    for (auto const& part : m_parts)
+        {
+        w.WriteU64(part.m_partId);
+        w.WriteRange(part.m_localBox);
+        w.WriteU32(static_cast<uint32_t>(part.m_entries.size()));
+        for (auto const& pe : part.m_entries)
+            {
+            if (!WriteEntry(w, pe, err))
+                return false;
+            }
+        }
+
+    // Top-level entries
+    w.WriteU32(static_cast<uint32_t>(m_entries.size()));
+    for (auto const& entry : m_entries)
+        {
+        if (!WriteEntry(w, entry, err))
+            return false;
+        }
+
+    return true;
+    }
+
+bool GeometryQueryValue::IsGeometryQueryBlob(void const* data, int size)
+    {
+    if (data == nullptr || size < static_cast<int>(kFixedHeaderBytes))
+        return false;
+    auto const* b = static_cast<Byte const*>(data);
+    return std::memcmp(b, kMagic, 4) == 0;
+    }
+
+bool GeometryQueryValue::TryExtractHeader(void const* data, int size, HeaderInfo& outHeader, Utf8StringR err)
+    {
+    if (data == nullptr || size < static_cast<int>(kFixedHeaderBytes))
+        {
+        err = "Invalid geometry query value: binary buffer is too small.";
+        return false;
+        }
+    auto const* b = static_cast<Byte const*>(data);
+    if (std::memcmp(b, kMagic, 4) != 0)
+        {
+        err = "Invalid geometry query value: unrecognized binary header (expected GeomVLib or ST_GeomFrom* value).";
+        return false;
+        }
+
+    ByteReader r(b + 4, static_cast<size_t>(size) - 4);
+    uint16_t version = 0;
+    uint8_t frameKind = 0, coordDim = 0, sourceKind = 0, ogcRoot = 0, flags = 0, pad = 0;
+    uint32_t pad2 = 0;
+    if (!r.ReadU16(version) || version != kFormatVersion
+        || !r.ReadU8(frameKind) || !r.ReadU8(coordDim) || !r.ReadU8(sourceKind) || !r.ReadU8(ogcRoot)
+        || !r.ReadU8(flags) || !r.ReadU8(pad)
+        || !r.ReadU64(outHeader.m_frame.m_modelId) || !r.ReadI32(outHeader.m_frame.m_srid) || !r.ReadU32(pad2)
+        || !r.ReadDouble(outHeader.m_approximationTolerance)
+        || !r.ReadRange(outHeader.m_bbox))
+        {
+        err = "Malformed or unsupported geometry query value version.";
+        return false;
+        }
+
+    outHeader.m_frame.m_kind = static_cast<FrameKind>(frameKind);
+    outHeader.m_coordDim = (coordDim == 2) ? 2 : 3;
+    outHeader.m_sourceKind = static_cast<SourceKind>(sourceKind);
+    outHeader.m_ogcRootType = static_cast<OgcType>(ogcRoot);
+    outHeader.m_hasBBox = (flags & kFlagHasBBox) != 0;
+    outHeader.m_isEmpty = (flags & kFlagIsEmpty) != 0;
+    outHeader.m_isOgcCompatible = (flags & kFlagIsOgcCompatible) != 0;
+    return true;
+    }
+
+bool GeometryQueryValue::Deserialize(Byte const* data, size_t size, GeometryQueryValue& outVal, Utf8StringR err)
+    {
+    if (size > kMaxSerializedValueBytes)
+        {
+        err = "Geometry query value exceeds maximum allowed byte budget.";
+        return false;
+        }
+    HeaderInfo hdr;
+    if (!TryExtractHeader(data, static_cast<int>(size), hdr, err))
+        return false;
+
+    outVal = GeometryQueryValue();
+    outVal.m_frame = hdr.m_frame;
+    outVal.m_coordDim = hdr.m_coordDim;
+    outVal.m_sourceKind = hdr.m_sourceKind;
+    outVal.m_ogcRootType = hdr.m_ogcRootType;
+    outVal.m_hasBBox = hdr.m_hasBBox;
+    outVal.m_isEmpty = hdr.m_isEmpty;
+    outVal.m_isOgcCompatible = hdr.m_isOgcCompatible;
+    outVal.m_approximationTolerance = hdr.m_approximationTolerance;
+    outVal.m_bbox = hdr.m_bbox;
+
+    ByteReader r(data + kFixedHeaderBytes, size - kFixedHeaderBytes);
+    uint32_t nParts = 0;
+    if (!r.ReadU32(nParts) || nParts > kMaxPartDefinitionsPerValue)
+        {
+        err = "Malformed geometry query value part table.";
+        return false;
+        }
+
+    outVal.m_parts.resize(nParts);
+    for (uint32_t i = 0; i < nParts; ++i)
+        {
+        auto& part = outVal.m_parts[i];
+        uint32_t nPartEntries = 0;
+        if (!r.ReadU64(part.m_partId) || !r.ReadRange(part.m_localBox)
+            || !r.ReadU32(nPartEntries) || nPartEntries > kMaxEntriesPerValue)
+            {
+            err = "Malformed geometry query value part definition.";
+            return false;
+            }
+        part.m_entries.resize(nPartEntries);
+        for (uint32_t j = 0; j < nPartEntries; ++j)
+            {
+            if (!ReadEntry(r, part.m_entries[j], err))
+                return false;
+            }
+        }
+
+    uint32_t nEntries = 0;
+    if (!r.ReadU32(nEntries) || nEntries > kMaxEntriesPerValue)
+        {
+        err = "Malformed geometry query value entry count.";
+        return false;
+        }
+    outVal.m_entries.resize(nEntries);
+    for (uint32_t i = 0; i < nEntries; ++i)
+        {
+        if (!ReadEntry(r, outVal.m_entries[i], err))
+            return false;
+        }
+    return true;
+    }
+
+bool GeometryQueryValue::TryExtractQueryRangeAndFrame(void const* data, int size, DRange3dR outRange, GeometryFrame& outFrame, bool& outIsEmpty, Utf8StringR err)
+    {
+    outIsEmpty = false;
+    if (data == nullptr || size <= 0)
+        {
+        err = "Query geometry or bounding box argument cannot be empty.";
+        return false;
+        }
+
+    // Fast path: 48-byte AxisAlignedBox3d / DRange3d blob (e.g., ElementGeometry.BBox or iModel_bbox).
+    if (size == static_cast<int>(sizeof(DRange3d)) && !IsGeometryQueryBlob(data, size))
+        {
+        DRange3d box;
+        std::memcpy(&box, data, sizeof(DRange3d));
+        if (box.IsNull())
+            {
+            outRange = DRange3d::NullRange();
+            outFrame = GeometryFrame{FrameKind::Spatial3d, 0, 0};
+            outIsEmpty = true;
+            return true;
+            }
+        if (!IsFiniteRange(box))
+            {
+            err = "Query bounding box contains non-finite coordinates.";
+            return false;
+            }
+        outRange = box;
+        outFrame = GeometryFrame{FrameKind::Spatial3d, 0, 0};
+        return true;
+        }
+
+    HeaderInfo hdr;
+    if (!TryExtractHeader(data, size, hdr, err))
+        return false;
+
+    if (hdr.m_frame.m_kind == FrameKind::UnframedOgc)
+        {
+        err = "Unframed OGC geometry cannot search an iModel index directly; wrap it with iModel_in_frame(geom, frameId).";
+        return false;
+        }
+
+    outFrame = hdr.m_frame;
+    if (hdr.m_isEmpty || !hdr.m_hasBBox || hdr.m_bbox.IsNull())
+        {
+        outRange = DRange3d::NullRange();
+        outIsEmpty = true;
+        return true;
+        }
+
+    outRange = hdr.m_bbox;
+    return true;
+    }
+
+//=======================================================================================
+// PreparedEntry & PreparedGeometry
+//=======================================================================================
+bool PreparedEntry::EnsureDecoded(Utf8StringR err) const
+    {
+    if (m_source == nullptr)
+        return false;
+    if (m_geom.IsValid())
+        return true;
+
+    switch (m_source->m_kind)
+        {
+        case EntryKind::Point:
+        case EntryKind::MultiPoint:
+        case EntryKind::LineString:
+        case EntryKind::Polygon:
+        case EntryKind::CurvePrimitive:
+        case EntryKind::CurveVector:
+        case EntryKind::SolidPrimitive:
+        case EntryKind::Polyface:
+        case EntryKind::BsplineSurface:
+            {
+            if (m_source->m_payload.empty())
+                {
+                err = "Missing serialized geometry payload.";
+                return false;
+                }
+            m_geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(m_source->m_payload.data(), m_source->m_payload.size(), true);
+            if (!m_geom.IsValid())
+                {
+                err = "Failed to decode serialized IGeometry payload.";
+                return false;
+                }
+            if (m_geom->GetGeometryType() == IGeometry::GeometryType::Polyface)
+                m_mesh = m_geom->GetAsPolyfaceHeader();
+            if (!m_hasRange)
+                {
+                DRange3d r;
+                if (m_geom->TryGetRange(r))
+                    {
+                    m_range = r;
+                    m_hasRange = true;
+                    }
+                }
+            return true;
+            }
+        default:
+            return true;
+        }
+    }
+
+IGeometryPtr PreparedEntry::GetGeometry() const
+    {
+    if (!m_geom.IsValid())
+        {
+        Utf8String err;
+        EnsureDecoded(err);
+        }
+    return m_geom;
+    }
+
+PolyfaceHeaderPtr PreparedEntry::GetMesh() const
+    {
+    if (!m_mesh.IsValid())
+        {
+        Utf8String err;
+        EnsureDecoded(err);
+        }
+    return m_mesh;
+    }
+
+PolyfaceIndexedHeapRangeTree* PreparedEntry::GetOrBuildRangeTree() const
+    {
+    if (m_rangeTree.IsValid())
+        return m_rangeTree.get();
+    if (!m_mesh.IsValid())
+        {
+        Utf8String err;
+        EnsureDecoded(err);
+        }
+    if (m_mesh.IsValid() && m_mesh->GetPointCount() > 0)
+        m_rangeTree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*m_mesh, true, true, true);
+    return m_rangeTree.get();
+    }
+
+DRange3d PreparedEntry::GetRange() const
+    {
+    if (m_hasRange)
+        return m_range;
+    if (m_source != nullptr && m_source->m_hasSubRange && IsFiniteRange(m_source->m_subRange))
+        {
+        m_range = m_source->m_subRange;
+        m_hasRange = true;
+        return m_range;
+        }
+    Utf8String err;
+    EnsureDecoded(err);
+    return m_range;
+    }
+
+std::unique_ptr<PreparedGeometry> PreparedGeometry::CreateFromValue(GeometryQueryValue&& val)
+    {
+    auto p = std::make_unique<PreparedGeometry>();
+    p->m_value = std::move(val);
+    p->m_parts.resize(p->m_value.m_parts.size());
+    for (size_t i = 0; i < p->m_value.m_parts.size(); ++i)
+        {
+        auto& part = p->m_parts[i];
+        part.m_source = &p->m_value.m_parts[i];
+        part.m_entries.resize(part.m_source->m_entries.size());
+        for (size_t j = 0; j < part.m_source->m_entries.size(); ++j)
+            {
+            part.m_entries[j].m_source = &part.m_source->m_entries[j];
+            if (part.m_source->m_entries[j].m_hasSubRange)
+                {
+                part.m_entries[j].m_range = part.m_source->m_entries[j].m_subRange;
+                part.m_entries[j].m_hasRange = true;
+                }
+            }
+        }
+    p->m_entries.resize(p->m_value.m_entries.size());
+    for (size_t i = 0; i < p->m_value.m_entries.size(); ++i)
+        {
+        p->m_entries[i].m_source = &p->m_value.m_entries[i];
+        if (p->m_value.m_entries[i].m_hasSubRange)
+            {
+            p->m_entries[i].m_range = p->m_value.m_entries[i].m_subRange;
+            p->m_entries[i].m_hasRange = true;
+            }
+        }
+    return p;
+    }
+
+std::unique_ptr<PreparedGeometry> PreparedGeometry::CreateFromBlob(void const* data, int size, Utf8StringR err)
+    {
+    if (data == nullptr || size <= 0)
+        {
+        err = "Empty geometry binary argument.";
+        return nullptr;
+        }
+    GeometryQueryValue val;
+    if (!GeometryQueryValue::Deserialize(static_cast<Byte const*>(data), static_cast<size_t>(size), val, err))
+        return nullptr;
+    return CreateFromValue(std::move(val));
+    }
+
+bool PreparedGeometry::EnsureAllDecoded(InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    for (auto& part : m_parts)
+        {
+        for (auto& pe : part.m_entries)
+            {
+            if (isInterrupted && isInterrupted())
+                {
+                err = "Geometry query interrupted.";
+                return false;
+                }
+            if (!pe.EnsureDecoded(err))
+                return false;
+            }
+        }
+    for (auto& e : m_entries)
+        {
+        if (isInterrupted && isInterrupted())
+            {
+            err = "Geometry query interrupted.";
+            return false;
+            }
+        if (!e.EnsureDecoded(err))
+            return false;
+        }
+    return true;
+    }
+
+//=======================================================================================
+// WKT / WKB public entry points
+//=======================================================================================
+bool ParseWkt(Utf8CP wkt, int32_t srid, GeometryQueryValue& outVal, Utf8StringR err)
+    {
+    if (wkt == nullptr || wkt[0] == '\0')
+        {
+        err = "Empty WKT string.";
+        return false;
+        }
+
+    WktParser parser(wkt);
+    OgcType rootType = OgcType::None;
+    bvector<GeometryEntry> entries;
+    if (!parser.ParseGeometry(rootType, entries, err))
+        return false;
+
+    if (!parser.AtEnd())
+        {
+        err = "Unexpected trailing characters after WKT geometry.";
+        return false;
+        }
+
+    outVal = GeometryQueryValue();
+    outVal.m_frame = GeometryFrame{FrameKind::UnframedOgc, 0, srid};
+    outVal.m_coordDim = (parser.m_detectedDim == 3) ? 3 : 2;
+    outVal.m_sourceKind = SourceKind::Ogc;
+    outVal.m_ogcRootType = rootType;
+    outVal.m_entries = std::move(entries);
+    outVal.RecomputeFlagsAndBBox();
+    outVal.m_isOgcCompatible = true;
+    return true;
+    }
+
+bool ParseWkb(Byte const* data, size_t size, int32_t srid, GeometryQueryValue& outVal, Utf8StringR err)
+    {
+    if (data == nullptr || size < 5)
+        {
+        err = "WKB buffer is too small.";
+        return false;
+        }
+
+    ByteReader reader(data, size);
+    int32_t resolvedSrid = srid;
+    uint8_t dim = 0;
+    OgcType rootType = OgcType::None;
+    bvector<GeometryEntry> entries;
+    if (!ParseWkbGeometry(reader, resolvedSrid, dim, rootType, entries, err))
+        return false;
+
+    if (reader.m_pos != size)
+        {
+        err = "Unexpected trailing bytes in WKB buffer.";
+        return false;
+        }
+
+    outVal = GeometryQueryValue();
+    outVal.m_frame = GeometryFrame{FrameKind::UnframedOgc, 0, resolvedSrid};
+    outVal.m_coordDim = (dim == 3) ? 3 : 2;
+    outVal.m_sourceKind = SourceKind::Ogc;
+    outVal.m_ogcRootType = rootType;
+    outVal.m_entries = std::move(entries);
+    outVal.RecomputeFlagsAndBBox();
+    outVal.m_isOgcCompatible = true;
+    return true;
+    }
+
+bool WriteWkt(GeometryQueryValue const& val, Utf8StringR outWkt, Utf8StringR err)
+    {
+    outWkt.clear();
+    if (!val.m_parts.empty())
+        {
+        err = "Geometry containing part instances must be converted explicitly with iModel_to_ogc before WKT export.";
+        return false;
+        }
+
+    Utf8CP const zEmpty = (val.m_coordDim == 3) ? " Z " : " ";
+    Utf8CP const zNonEmpty = (val.m_coordDim == 3) ? " Z " : "";
+    if (val.m_isEmpty || val.m_entries.empty())
+        {
+        Utf8CP base = "GEOMETRYCOLLECTION";
+        switch (val.m_ogcRootType)
+            {
+            case OgcType::Point:              base = "POINT"; break;
+            case OgcType::LineString:         base = "LINESTRING"; break;
+            case OgcType::Polygon:            base = "POLYGON"; break;
+            case OgcType::MultiPoint:         base = "MULTIPOINT"; break;
+            case OgcType::MultiLineString:    base = "MULTILINESTRING"; break;
+            case OgcType::MultiPolygon:       base = "MULTIPOLYGON"; break;
+            case OgcType::GeometryCollection:
+            default:                          base = "GEOMETRYCOLLECTION"; break;
+            }
+        outWkt.append(base);
+        outWkt.append(zEmpty);
+        outWkt.append("EMPTY");
+        return true;
+        }
+
+    if (val.m_entries.size() == 1 && (val.m_ogcRootType == OgcType::None
+        || val.m_ogcRootType == OgcType::Point || val.m_ogcRootType == OgcType::LineString || val.m_ogcRootType == OgcType::Polygon))
+        {
+        return WriteSingleEntryWkt(outWkt, val.m_entries[0], val.m_coordDim, true, err);
+        }
+
+    bool allPoints = true, allLines = true, allPolys = true;
+    for (auto const& e : val.m_entries)
+        {
+        allPoints = allPoints && (e.m_kind == EntryKind::Point);
+        allLines  = allLines  && (e.m_kind == EntryKind::LineString);
+        allPolys  = allPolys  && (e.m_kind == EntryKind::Polygon);
+        }
+
+    if (val.m_ogcRootType == OgcType::MultiPoint || (val.m_ogcRootType == OgcType::None && allPoints))
+        {
+        outWkt.append("MULTIPOINT");
+        outWkt.append(zNonEmpty);
+        outWkt.push_back('(');
+        for (size_t i = 0; i < val.m_entries.size(); ++i)
+            {
+            if (i > 0)
+                outWkt.push_back(',');
+            if (!WriteSingleEntryWkt(outWkt, val.m_entries[i], val.m_coordDim, false, err))
+                return false;
+            }
+        outWkt.push_back(')');
+        return true;
+        }
+    if (val.m_ogcRootType == OgcType::MultiLineString || (val.m_ogcRootType == OgcType::None && allLines))
+        {
+        outWkt.append("MULTILINESTRING");
+        outWkt.append(zNonEmpty);
+        outWkt.push_back('(');
+        for (size_t i = 0; i < val.m_entries.size(); ++i)
+            {
+            if (i > 0)
+                outWkt.push_back(',');
+            if (!WriteSingleEntryWkt(outWkt, val.m_entries[i], val.m_coordDim, false, err))
+                return false;
+            }
+        outWkt.push_back(')');
+        return true;
+        }
+    if (val.m_ogcRootType == OgcType::MultiPolygon || (val.m_ogcRootType == OgcType::None && allPolys))
+        {
+        outWkt.append("MULTIPOLYGON");
+        outWkt.append(zNonEmpty);
+        outWkt.push_back('(');
+        for (size_t i = 0; i < val.m_entries.size(); ++i)
+            {
+            if (i > 0)
+                outWkt.push_back(',');
+            if (!WriteSingleEntryWkt(outWkt, val.m_entries[i], val.m_coordDim, false, err))
+                return false;
+            }
+        outWkt.push_back(')');
+        return true;
+        }
+
+    outWkt.append("GEOMETRYCOLLECTION");
+    outWkt.append(zNonEmpty);
+    outWkt.push_back('(');
+    for (size_t i = 0; i < val.m_entries.size(); ++i)
+        {
+        if (i > 0)
+            outWkt.push_back(',');
+        if (!WriteSingleEntryWkt(outWkt, val.m_entries[i], val.m_coordDim, true, err))
+            return false;
+        }
+    outWkt.push_back(')');
+    return true;
+    }
+
+bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR err)
+    {
+    outWkb.clear();
+    if (!val.m_parts.empty())
+        {
+        err = "Geometry containing part instances must be converted explicitly with iModel_to_ogc before WKB export.";
+        return false;
+        }
+
+    ByteWriter w(outWkb);
+    uint32_t const zOff = (val.m_coordDim == 3) ? 1000u : 0u;
+
+    if (val.m_isEmpty || val.m_entries.empty())
+        {
+        w.WriteU8(1);
+        switch (val.m_ogcRootType)
+            {
+            case OgcType::Point:
+                w.WriteU32(1u + zOff);
+                w.WriteDouble(std::numeric_limits<double>::quiet_NaN());
+                w.WriteDouble(std::numeric_limits<double>::quiet_NaN());
+                if (val.m_coordDim == 3)
+                    w.WriteDouble(std::numeric_limits<double>::quiet_NaN());
+                return true;
+            case OgcType::LineString:
+                w.WriteU32(2u + zOff);
+                w.WriteU32(0);
+                return true;
+            case OgcType::Polygon:
+                w.WriteU32(3u + zOff);
+                w.WriteU32(0);
+                return true;
+            case OgcType::MultiPoint:
+                w.WriteU32(4u + zOff);
+                w.WriteU32(0);
+                return true;
+            case OgcType::MultiLineString:
+                w.WriteU32(5u + zOff);
+                w.WriteU32(0);
+                return true;
+            case OgcType::MultiPolygon:
+                w.WriteU32(6u + zOff);
+                w.WriteU32(0);
+                return true;
+            default:
+                w.WriteU32(7u + zOff);
+                w.WriteU32(0);
+                return true;
+            }
+        }
+
+    if (val.m_entries.size() == 1 && (val.m_ogcRootType == OgcType::None
+        || val.m_ogcRootType == OgcType::Point || val.m_ogcRootType == OgcType::LineString || val.m_ogcRootType == OgcType::Polygon))
+        {
+        return WriteSingleEntryWkb(w, val.m_entries[0], val.m_coordDim, err);
+        }
+
+    bool allPoints = true, allLines = true, allPolys = true;
+    for (auto const& e : val.m_entries)
+        {
+        allPoints = allPoints && (e.m_kind == EntryKind::Point);
+        allLines  = allLines  && (e.m_kind == EntryKind::LineString);
+        allPolys  = allPolys  && (e.m_kind == EntryKind::Polygon);
+        }
+
+    uint32_t collCode = 7u;
+    if (val.m_ogcRootType == OgcType::MultiPoint || (val.m_ogcRootType == OgcType::None && allPoints))
+        collCode = 4u;
+    else if (val.m_ogcRootType == OgcType::MultiLineString || (val.m_ogcRootType == OgcType::None && allLines))
+        collCode = 5u;
+    else if (val.m_ogcRootType == OgcType::MultiPolygon || (val.m_ogcRootType == OgcType::None && allPolys))
+        collCode = 6u;
+
+    w.WriteU8(1);
+    w.WriteU32(collCode + zOff);
+    w.WriteU32(static_cast<uint32_t>(val.m_entries.size()));
+    for (auto const& e : val.m_entries)
+        {
+        if (!WriteSingleEntryWkb(w, e, val.m_coordDim, err))
+            return false;
+        }
+    return true;
+    }
+
+} // namespace GeometryQuery
+
+END_BENTLEY_DGN_NAMESPACE

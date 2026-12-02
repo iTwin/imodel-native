@@ -1240,6 +1240,9 @@ public:
         BE_SQLITE_EXPORT void SetResultZeroblob(int length);                          //!< see sqlite3_result_zeroblob
         BE_SQLITE_EXPORT void SetResultValue(DbValue);                                //!< see sqlite3_result_value
         BE_SQLITE_EXPORT void* GetAggregateContext(int nbytes);
+        BE_SQLITE_EXPORT void* GetAuxData(int argIndex) const;                        //!< see sqlite3_get_auxdata
+        BE_SQLITE_EXPORT void SetAuxData(int argIndex, void* data, void(*destroy)(void*)); //!< see sqlite3_set_auxdata
+        BE_SQLITE_EXPORT bool IsInterrupted() const;                                  //!< see sqlite3_is_interrupted
         };
 
 private:
@@ -3202,6 +3205,10 @@ public:
     //! Causes any pending database operation to abort and return at its earliest opportunity.
     //! @see sqlite3_interrupt
     BE_SQLITE_EXPORT void Interrupt() const;
+
+    //! Returns true if Interrupt() has been called on this Db connection.
+    //! @see sqlite3_is_interrupted
+    BE_SQLITE_EXPORT bool IsInterrupted() const;
 
     //! Commit the outermost transaction, writing changes to the file. Then, restart the transaction.
     //! @param[in] changesetName The name of the operation that generated these changes. If transaction tracking is enabled,
