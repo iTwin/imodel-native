@@ -1045,6 +1045,7 @@ TEST(BeSQLiteDb, ResetBriefcaseIdFailureContracts)
     EXPECT_EQ(0, guardedDb.m_afterCalls);
     EXPECT_EQ(initialId.GetValue(), db.GetBriefcaseId().GetValue());
 
+    db.AbandonChanges();
     db.CloseDb();
     }
 
