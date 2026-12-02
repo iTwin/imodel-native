@@ -2108,6 +2108,10 @@ TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {
          "for the SourceECInstanceId field"},
         {false, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s", "TargetECInstanceId": "%s%s", "TargetECClassId": "%s" })json", refersToClassId.c_str(), parentId.c_str(), classId.c_str(), childId.c_str(), suffix, classId.c_str()); },
          "for the TargetECInstanceId field"},
+        {false, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s%s", "TargetECInstanceId": "%s", "TargetECClassId": "%s" })json", refersToClassId.c_str(), parentId.c_str(), classId.c_str(), suffix, childId.c_str(), classId.c_str()); },
+         "for the SourceECClassId field"},
+        {false, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s", "TargetECInstanceId": "%s", "TargetECClassId": "%s%s" })json", refersToClassId.c_str(), parentId.c_str(), classId.c_str(), childId.c_str(), classId.c_str(), suffix); },
+         "for the TargetECClassId field"},
         {true, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "TestSchema.PRefersToPs", "SourceECInstanceId": "%s", "SourceECClassId": "TestSchema.P%s", "TargetECInstanceId": "%s", "TargetECClassId": "TestSchema.P" })json", parentId.c_str(), suffix, childId.c_str()); },
          "Failed to find class with name"},
         {true, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "TestSchema.PRefersToPs%s", "SourceECInstanceId": "%s", "SourceECClassId": "TestSchema.P", "TargetECInstanceId": "%s", "TargetECClassId": "TestSchema.P" })json", suffix, parentId.c_str(), childId.c_str()); },
@@ -2126,6 +2130,40 @@ TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {
         ASSERT_EQ(ECSqlStatus::Success, del.Prepare(m_ecdb, "DELETE FROM ts.PRefersToPs"));
         ASSERT_EQ(BE_SQLITE_DONE, del.Step());
     }
+
+    // Without ConvertClassIdsToClassNames, any other non-id string for a constraint class id is rejected rather than parsed
+    // leniently, which bound "<id>abc" as the id and a class name as 0.
+    const auto insertRelClassIds = [&](bool useJsNames, Utf8StringCR sourceClass, Utf8StringCR targetClass) {
+        const Utf8String json = useJsNames
+            ? Utf8PrintfString(R"json({ "className": "TestSchema.PRefersToPs", "sourceId": "%s", "sourceClassName": "%s", "targetId": "%s", "targetClassName": "%s" })json", parentId.c_str(), sourceClass.c_str(), childId.c_str(), targetClass.c_str())
+            : Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s", "TargetECInstanceId": "%s", "TargetECClassId": "%s" })json", refersToClassId.c_str(), parentId.c_str(), sourceClass.c_str(), childId.c_str(), targetClass.c_str());
+        BeJsDocument doc;
+        doc.Parse(json);
+        EXPECT_FALSE(doc.hasParseError()) << json;
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(useJsNames);
+        return InsertInstance(m_ecdb, doc, opt);
+    };
+    const std::vector<Utf8String> malformedClassIds = {Utf8PrintfString("%szz", classId.c_str()), Utf8PrintfString("%sabc", childKey.GetClassId().ToString().c_str()), "TestSchema.P"};
+    for (Utf8StringCR value : malformedClassIds) {
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(false, value, classId)) << value;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("for the SourceECClassId field")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(false, classId, value)) << value;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("for the TargetECClassId field")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(0, countRels()) << value;
+    }
+
+    // In JS names, sourceClassName and targetClassName are class names.
+    const std::vector<Utf8String> badClassNames = {Utf8PrintfString("TestSchema.P%s", nulSuffix), "TestSchema.NoSuchClass"};
+    for (Utf8StringCR name : badClassNames) {
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(true, name, "TestSchema.P")) << name;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Failed to find class with name")) << name << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(true, "TestSchema.P", name)) << name;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Failed to find class with name")) << name << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(0, countRels()) << name;
+    }
+    EXPECT_EQ(BE_SQLITE_DONE, insertRelClassIds(true, "TestSchema.P", "TestSchema.P")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(1, countRels());
 
     // InstanceRepository::Read looks up the key with TryGetId and TryGetClassId.
     auto& repo = m_ecdb.GetInstanceRepository();

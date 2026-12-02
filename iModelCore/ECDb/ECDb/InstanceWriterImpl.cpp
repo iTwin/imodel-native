@@ -696,17 +696,15 @@ ECSqlStatus Impl::BindSystemProperty(BindContext& ctx, SystemPropertyMap const& 
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
         if (val.isString() && !IsHexadecimalOrDecimal(val)) {
-            if (ctx.ConvertClassIdsToClassNames()) {
+            // sourceClassName and targetClassName in JS names are class names.
+            if (ctx.ConvertClassIdsToClassNames() || ctx.UseJsNames()) {
                 auto classP = FindClassByName(ctx, val);
                 if (classP == nullptr)
                     return ECSqlStatus(BE_SQLITE_ERROR);
                 return binder.BindId(classP->GetId());
             }
-            // Other strings are bound as before, but an id followed by an embedded NUL must not be bound as that id.
-            if (HasEmbeddedNul(val)) {
-                ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the %s field %s", prop.GetAccessString().c_str(), val.Stringify().c_str());
-                return ECSqlStatus(BE_SQLITE_ERROR);
-            }
+            ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the %s field %s", prop.GetAccessString().c_str(), val.Stringify().c_str());
+            return ECSqlStatus(BE_SQLITE_ERROR);
         }
         return binder.BindId(val.GetId64<ECClassId>());
     }
