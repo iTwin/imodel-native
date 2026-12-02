@@ -1,0 +1,246 @@
+/*---------------------------------------------------------------------------------------------
+* Copyright (c) Bentley Systems, Incorporated. All rights reserved.
+* See LICENSE.md in the repository root for full copyright notice.
+*--------------------------------------------------------------------------------------------*/
+#pragma once
+
+#include <DgnPlatform/DgnPlatform.h>
+#include <DgnPlatform/ElementGeometry.h>
+#include <GeomSerialization/GeomLibsFlatBufferApi.h>
+#include <functional>
+
+BEGIN_BENTLEY_DGN_NAMESPACE
+
+namespace GeometryQuery {
+
+// Explicit resource caps for primary-connection work bounding.
+static constexpr size_t kMaxSerializedValueBytes     = 64u * 1024u * 1024u;
+static constexpr size_t kMaxEntriesPerValue          = 250000u;
+static constexpr size_t kMaxPartDefinitionsPerValue  = 50000u;
+static constexpr size_t kMaxCursorCacheBytes         = 64u * 1024u * 1024u;
+static constexpr size_t kMaxCandidateRows            = 5000000u;
+static constexpr size_t kMaxExactWorkUnits           = 10000000u;
+static constexpr size_t kMaxFacetCount               = 1000000u;
+
+using InterruptCheck = std::function<bool()>;
+
+//=======================================================================================
+// Coordinate frame identity, carried independently of SRID.
+//=======================================================================================
+enum class FrameKind : uint8_t
+{
+    Spatial3d    = 1,
+    ModelLocal3d = 2,
+    ModelLocal2d = 3,
+    UnframedOgc  = 4,
+};
+
+struct GeometryFrame
+{
+    FrameKind m_kind    = FrameKind::UnframedOgc;
+    uint64_t  m_modelId = 0; // 0 for Spatial3d / UnframedOgc; DgnModelId raw value for model-local frames.
+    int32_t   m_srid    = 0;
+
+    bool operator==(GeometryFrame const& rhs) const
+        {
+        return m_kind == rhs.m_kind && m_modelId == rhs.m_modelId && m_srid == rhs.m_srid;
+        }
+    bool operator!=(GeometryFrame const& rhs) const {return !(*this == rhs);}
+
+    Utf8String ToFrameIdString() const;
+    static bool TryParseFrameId(Utf8CP text, GeometryFrame& outFrame, Utf8StringR err);
+    static bool AreCompatible(GeometryFrame const& a, GeometryFrame const& b, Utf8StringR err);
+};
+
+//=======================================================================================
+// Provenance and type tags for self-contained geometry values.
+//=======================================================================================
+enum class SourceKind : uint8_t
+{
+    ElementStream      = 1,
+    SingleEntry        = 2,
+    Ogc                = 3,
+    DerivedFootprint   = 4,
+    DerivedTessellated = 5,
+};
+
+enum class OgcType : uint8_t
+{
+    None               = 0,
+    Point              = 1,
+    LineString         = 2,
+    Polygon            = 3,
+    MultiPoint         = 4,
+    MultiLineString    = 5,
+    MultiPolygon       = 6,
+    GeometryCollection = 7,
+};
+
+enum class EntryKind : uint8_t
+{
+    Point           = 1,
+    MultiPoint      = 2,
+    LineString      = 3,
+    Polygon         = 4,
+    CurvePrimitive  = 5,
+    CurveVector     = 6,
+    SolidPrimitive  = 7,
+    Polyface        = 8,
+    BsplineSurface  = 9,
+    BRepEntity      = 10,
+    TextString      = 11,
+    Image           = 12,
+    PartInstance    = 13,
+    EmptyOgc        = 14,
+};
+
+Utf8CP EntryKindToString(EntryKind kind);
+Utf8CP OgcTypeToPostGisName(OgcType type);
+Utf8CP SourceKindToString(SourceKind kind);
+
+//=======================================================================================
+// A single primitive stored either directly in query space or in part-local space.
+//=======================================================================================
+struct GeometryEntry
+{
+    EntryKind        m_kind              = EntryKind::EmptyOgc;
+    OgcType          m_ogcType           = OgcType::None;
+    uint32_t         m_partIndex         = UINT32_MAX; // Valid when m_kind == EntryKind::PartInstance
+    uint64_t         m_subCategoryId     = 0;
+    uint32_t         m_geometryClass     = 0;
+    bool             m_hasSubRange       = false;
+    DRange3d         m_subRange          = DRange3d::NullRange();
+    Transform        m_transform         = Transform::FromIdentity(); // PartInstance->query or BRep->query
+    Utf8String       m_entryPath;
+    bvector<Byte>    m_payload;          // BentleyGeometryFlatBuffer (for IGeometry kinds) or FB::BRepData (for BRepEntity)
+
+    size_t EstimateMemoryBytes() const
+        {
+        return sizeof(*this) + m_entryPath.capacity() + m_payload.capacity();
+        }
+};
+
+//=======================================================================================
+// Deduplicated part-local geometry stored at most once per referenced GeometryPartId.
+//=======================================================================================
+struct PartDefinition
+{
+    uint64_t               m_partId   = 0;
+    DRange3d               m_localBox = DRange3d::NullRange();
+    bvector<GeometryEntry> m_entries; // Coordinates in part-local space.
+
+    size_t EstimateMemoryBytes() const
+        {
+        size_t total = sizeof(*this);
+        for (auto const& entry : m_entries)
+            total += entry.EstimateMemoryBytes();
+        return total;
+        }
+};
+
+//=======================================================================================
+// Self-contained, versioned Binary value ("IMGQ" v1) passed across ECSQL/SQLite.
+// Independent of DgnDb and safe across CTEs, sorting, temp B-trees, and stepAsync.
+//=======================================================================================
+struct GeometryQueryValue
+{
+    static constexpr uint16_t kFormatVersion = 1;
+    static constexpr uint8_t  kFlagHasBBox         = 1u << 0;
+    static constexpr uint8_t  kFlagIsEmpty         = 1u << 1;
+    static constexpr uint8_t  kFlagIsOgcCompatible = 1u << 2;
+
+    GeometryFrame           m_frame;
+    uint8_t                 m_coordDim               = 3; // 2 or 3
+    SourceKind              m_sourceKind             = SourceKind::Ogc;
+    OgcType                 m_ogcRootType            = OgcType::None;
+    bool                    m_hasBBox                = false;
+    bool                    m_isEmpty                = true;
+    bool                    m_isOgcCompatible        = false;
+    double                  m_approximationTolerance = 0.0;
+    DRange3d                m_bbox                   = DRange3d::NullRange();
+    bvector<PartDefinition> m_parts;
+    bvector<GeometryEntry>  m_entries;
+
+    bool Serialize(bvector<Byte>& outBytes, Utf8StringR err) const;
+    static bool Deserialize(Byte const* data, size_t size, GeometryQueryValue& outVal, Utf8StringR err);
+
+    //! Fast O(1) header-only inspection without decoding parts or entry payloads.
+    struct HeaderInfo
+    {
+        GeometryFrame m_frame;
+        uint8_t       m_coordDim               = 3;
+        SourceKind    m_sourceKind             = SourceKind::Ogc;
+        OgcType       m_ogcRootType            = OgcType::None;
+        bool          m_hasBBox                = false;
+        bool          m_isEmpty                = true;
+        bool          m_isOgcCompatible        = false;
+        double        m_approximationTolerance = 0.0;
+        DRange3d      m_bbox                   = DRange3d::NullRange();
+    };
+
+    static bool IsGeometryQueryBlob(void const* data, int size);
+    static bool TryExtractHeader(void const* data, int size, HeaderInfo& outHeader, Utf8StringR err);
+
+    //! Accept either a 48-byte AxisAlignedBox3d (from ElementGeometry.BBox / iModel_bbox)
+    //! or a GeometryQueryValue blob, returning its conservative query range and frame.
+    static bool TryExtractQueryRangeAndFrame(void const* data, int size, DRange3dR outRange, GeometryFrame& outFrame, bool& outIsEmpty, Utf8StringR err);
+
+    size_t EstimateMemoryBytes() const;
+    void RecomputeFlagsAndBBox();
+};
+
+//=======================================================================================
+// Decoded entry with lazily built acceleration structures (cached via SQLite auxdata or cursor).
+//=======================================================================================
+struct PreparedEntry
+{
+    GeometryEntry const*                     m_source = nullptr;
+    mutable IGeometryPtr                     m_geom;      // Decoded once for IGeometry-backed kinds
+    mutable PolyfaceHeaderPtr                m_mesh;      // Cached PolyfaceHeaderPtr (same pointer as m_geom->GetAsPolyfaceHeader())
+    mutable PolyfaceIndexedHeapRangeTreePtr  m_rangeTree; // Built lazily on first mesh search
+    mutable DRange3d                         m_range = DRange3d::NullRange();
+    mutable bool                             m_hasRange = false;
+
+    bool EnsureDecoded(Utf8StringR err) const;
+    IGeometryPtr GetGeometry() const;
+    PolyfaceHeaderPtr GetMesh() const;
+    PolyfaceIndexedHeapRangeTree* GetOrBuildRangeTree() const;
+    DRange3d GetRange() const;
+};
+
+struct PreparedPart
+{
+    PartDefinition const*  m_source = nullptr;
+    bvector<PreparedEntry> m_entries;
+};
+
+struct PreparedGeometry
+{
+    GeometryQueryValue     m_value;
+    bvector<PreparedPart>  m_parts;
+    bvector<PreparedEntry> m_entries;
+
+    static std::unique_ptr<PreparedGeometry> CreateFromBlob(void const* data, int size, Utf8StringR err);
+    static std::unique_ptr<PreparedGeometry> CreateFromValue(GeometryQueryValue&& val);
+
+    bool EnsureAllDecoded(InterruptCheck const& isInterrupted, Utf8StringR err);
+};
+
+//=======================================================================================
+// Strict OGC WKT / WKB 2D & 3D interchange (PostGIS 3.5 compatible subset).
+//=======================================================================================
+bool ParseWkt(Utf8CP wkt, int32_t srid, GeometryQueryValue& outVal, Utf8StringR err);
+bool ParseWkb(Byte const* data, size_t size, int32_t srid, GeometryQueryValue& outVal, Utf8StringR err);
+bool WriteWkt(GeometryQueryValue const& val, Utf8StringR outWkt, Utf8StringR err);
+bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR err);
+
+// Helper for extracting linear polygon/ring coordinates from a CurveVector.
+bool IsLinearCurvePrimitive(ICurvePrimitiveCR prim);
+bool IsLinearCurveVector(CurveVectorCR cv);
+bool TryExtractSinglePoint(ICurvePrimitiveCR prim, DPoint3dR outPt);
+bool TryExtractLineStringPoints(ICurvePrimitiveCR prim, bvector<DPoint3d>& outPts);
+bool TryExtractCurveVectorLinePoints(CurveVectorCR cv, bvector<DPoint3d>& outPts);
+
+} // namespace GeometryQuery
+
+END_BENTLEY_DGN_NAMESPACE

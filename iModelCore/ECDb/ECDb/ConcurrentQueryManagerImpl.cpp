@@ -706,8 +706,11 @@ std::vector<CachedConnection::FunctionInfo> CachedConnection::GetPrimaryDbSqlFun
     if (!m_cache.GetPrimaryDb().IsDbOpen())
         return funcs;
 
+    auto const& excluded = m_cache.GetPrimaryDb().GetECSqlConfig().GetWorkerExcludedFunctions();
     for(auto func : m_cache.GetPrimaryDb().GetSqlFunctions()) {
         FunctionInfo info(func->GetName(), func->GetNumArgs(), func);
+        if (excluded.Exists(info.GetName()))
+            continue;
         if (std::regex_match(info.GetName(), funcFilter)) {
             funcs.push_back(info);
         }

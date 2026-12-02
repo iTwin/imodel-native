@@ -951,7 +951,9 @@ ECSqlStatus ECSqlExpPreparer::PrepareTableValuedFunctionExp(NativeSqlBuilder::Li
     ECN::ECClassCP tvfClass = exp.GetClass();
     bool const isRelations = tvfClass != nullptr && tvfClass->GetName().EqualsIAscii("Relations")
         && tvfClass->GetSchema().GetName().EqualsIAscii("ECVLib");
-    if (isRelations)
+    bool const isExperimentalVirtualSchema = tvfClass != nullptr
+        && ctx.GetECDb().GetECSqlConfig().GetExperimentalVirtualSchemas().Exists(tvfClass->GetSchema().GetName());
+    if (isRelations || isExperimentalVirtualSchema)
         {
         if (!QueryOptionExperimentalFeaturesEnabled(ctx.GetECDb(), exp))
             {
@@ -960,10 +962,14 @@ ECSqlStatus ECSqlExpPreparer::PrepareTableValuedFunctionExp(NativeSqlBuilder::Li
                 IssueCategory::BusinessProperties,
                 IssueType::ECSQL,
                 ECDbIssueId::ECDb_0744,
-                "ECVLib.Relations() is an experimental feature and is disabled by default. Enable it with: PRAGMA experimental_features_enabled=true or use ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES");
+                "%s.%s() is an experimental feature and is disabled by default. Enable it with: PRAGMA experimental_features_enabled=true or use ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES",
+                tvfClass->GetSchema().GetName().c_str(),
+                tvfClass->GetName().c_str());
             return ECSqlStatus::InvalidECSql;
             }
-
+        }
+    if (isRelations)
+        {
         size_t const argCount = exp.GetFunctionExp()->GetChildrenCount();
         if (argCount < 2 || argCount > 3)
             {
@@ -1610,6 +1616,13 @@ ECSqlStatus ECSqlExpPreparer::PrepareFunctionCallExp(NativeSqlBuilder::List& nat
     if (ctx.GetECDb().GetECSqlConfig().GetDisableFunctions().Exists(functionName)) {
         ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECSQL, ECDbIssueId::ECDb_0524,
             "Failed to prepare function with name '%s': Function is disabled by application.", functionName.c_str());
+        return ECSqlStatus::InvalidECSql;
+    }
+    if (ctx.GetECDb().GetECSqlConfig().GetExperimentalFunctions().Exists(functionName)
+        && !QueryOptionExperimentalFeaturesEnabled(ctx.GetECDb(), exp)) {
+        ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECSQL, ECDbIssueId::ECDb_0744,
+            "%s() is an experimental feature and is disabled by default. Enable it with: PRAGMA experimental_features_enabled=true or use ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES",
+            functionName.c_str());
         return ECSqlStatus::InvalidECSql;
     }
     NativeSqlBuilder nativeSql;
