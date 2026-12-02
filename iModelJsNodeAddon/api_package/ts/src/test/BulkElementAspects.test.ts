@@ -162,6 +162,13 @@ describe("bulk element aspects", () => {
     return value;
   }
 
+  /** Sets an element's LastMod to a fixed past time, so that a later change to it is observable regardless of the clock resolution. */
+  function backdateLastMod(elementId: Id64String): string {
+    expect(db.executeSql(`UPDATE bis_Element SET LastMod=julianday('2000-01-01') WHERE Id=${elementId}`)).to.equal(DbResult.BE_SQLITE_OK);
+    db.saveChanges();
+    return lastMod(elementId);
+  }
+
   describe("insertElementAspects", () => {
     it("inserts unique and multi aspects and returns their ids in input order", () => {
       const e1 = insertOwner();
@@ -404,10 +411,7 @@ describe("bulk element aspects", () => {
       const e2 = insertOwner();
       const [multiId] = db.insertElementAspects([multiProps(e1, "m1", 1)]);
       db.saveChanges();
-      const before = lastMod(e2);
-      for (const start = Date.now(); Date.now() - start < 5;) {
-        // wait, so that LastMod can change
-      }
+      const before = backdateLastMod(e2);
       db.updateElementAspects([{ ...multiProps(e2, "m1-new"), id: multiId }], true);
       expect(readAspect(multiId)).to.deep.include({ element: e1, strProp: "m1-new", intProp: 1 });
       expect(lastMod(e2)).to.not.equal(before);
@@ -525,10 +529,7 @@ describe("bulk element aspects", () => {
   it("updates the LastMod of each owning element", () => {
     const e1 = insertOwner();
     db.saveChanges();
-    const before = lastMod(e1);
-    for (const start = Date.now(); Date.now() - start < 5;) {
-      // wait, so that LastMod can change
-    }
+    const before = backdateLastMod(e1);
     db.insertElementAspects([multiProps(e1, "m1")]);
     expect(lastMod(e1)).to.not.equal(before);
   });
