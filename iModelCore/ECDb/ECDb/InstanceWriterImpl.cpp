@@ -23,6 +23,9 @@ using CachedBinder = MruStatementCache::CachedBinder;
 
 namespace {
     bool IsHexadecimalOrDecimal(Utf8StringCR str) {
+        if (str.empty())
+            return false;
+
         if (std::all_of(str.begin(), str.end(), ::isdigit))
             return true;
 
@@ -34,9 +37,10 @@ namespace {
         });
     }
 
-    // Checks the whole string, so a value with an embedded NUL is rejected rather than checked up to the NUL.
+    // Checks the whole string, so a value with an embedded NUL is rejected rather than checked up to the NUL. Numbers are
+    // accepted as ids.
     bool IsHexadecimalOrDecimal(BeJsConst val) {
-        return IsHexadecimalOrDecimal(val.isString() ? val.ToUtf8String() : val.asString());
+        return val.isString() ? IsHexadecimalOrDecimal(val.ToUtf8String()) : val.isNumeric();
     }
 
     bool HasEmbeddedNul(BeJsConst val) {

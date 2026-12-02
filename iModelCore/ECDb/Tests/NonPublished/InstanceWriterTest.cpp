@@ -2082,6 +2082,19 @@ TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {
         EXPECT_STREQ(accepted.c_str(), readS().c_str()) << acceptedJson;
     }
 
+    // An empty id string is not an id, rather than an invalid id bound as NULL.
+    const std::vector<std::pair<bool, Utf8String>> emptyNavIds = {
+        {false, Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "rejected", "Parent": "" })json", childId.c_str(), classId.c_str())},
+        {false, Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "rejected", "Parent": { "Id": "", "RelECClassId": "%s" } })json", childId.c_str(), classId.c_str(), relClassId.c_str())},
+        {true, Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "s": "rejected", "parent": { "id": "", "relClassName": "TestSchema.POwnsChildPs" } })json", childId.c_str())},
+    };
+    for (auto const& [useJsNames, json] : emptyNavIds) {
+        const Utf8String before = readS();
+        EXPECT_EQ(BE_SQLITE_ERROR, update(useJsNames, false, json)) << json;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("for the ECInstanceId/id field")) << json << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_STREQ(before.c_str(), readS().c_str()) << json;
+    }
+
     // Link-table relationship constraint ids and class names. Both endpoints exist, so a lookup that stops at the NUL would
     // insert a row instead of failing.
     const auto countRels = [&]() {
@@ -2144,7 +2157,7 @@ TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {
         opt.UseJsNames(useJsNames);
         return InsertInstance(m_ecdb, doc, opt);
     };
-    const std::vector<Utf8String> malformedClassIds = {Utf8PrintfString("%szz", classId.c_str()), Utf8PrintfString("%sabc", childKey.GetClassId().ToString().c_str()), "TestSchema.P"};
+    const std::vector<Utf8String> malformedClassIds = {Utf8PrintfString("%szz", classId.c_str()), Utf8PrintfString("%sabc", childKey.GetClassId().ToString().c_str()), "TestSchema.P", ""};
     for (Utf8StringCR value : malformedClassIds) {
         EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(false, value, classId)) << value;
         EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("for the SourceECClassId field")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
@@ -2154,7 +2167,7 @@ TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {
     }
 
     // In JS names, sourceClassName and targetClassName are class names.
-    const std::vector<Utf8String> badClassNames = {Utf8PrintfString("TestSchema.P%s", nulSuffix), "TestSchema.NoSuchClass"};
+    const std::vector<Utf8String> badClassNames = {Utf8PrintfString("TestSchema.P%s", nulSuffix), "TestSchema.NoSuchClass", ""};
     for (Utf8StringCR name : badClassNames) {
         EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(true, name, "TestSchema.P")) << name;
         EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Failed to find class with name")) << name << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
