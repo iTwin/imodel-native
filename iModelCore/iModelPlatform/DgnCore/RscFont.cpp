@@ -88,16 +88,28 @@ static RscGlyph* createUnitSpaceGlyph(RscFontR font) {
 //=======================================================================================
 struct RscGlyphElementIterator {
 private:
-    RscGlyphElement const* m_curr;
+    Byte const* m_curr;
     size_t m_numRemaining;
     size_t m_size;
 
 public:
-    RscGlyphElementIterator(RscGlyphElement const* curr, size_t numRemaining, size_t size) : m_curr(curr), m_numRemaining(numRemaining - 1), m_size(size) {}
-    bool IsValid() const { return (nullptr != m_curr && m_size >= sizeof(RscGlyphElement) && m_size >= (sizeof(RscGlyphElement) + sizeof(RscFontPoint2d) * (m_curr->numVerts - 1))); }
-    RscGlyphElement const* operator->() const { return m_curr; }
+    RscGlyphElementIterator(Byte const* curr, size_t numRemaining, size_t size) : m_curr(curr), m_numRemaining(numRemaining - 1), m_size(size) {}
+    bool IsValid() const;
+    RscGlyphElement const* operator->() const { return (RscGlyphElement const*)m_curr; }
     RscGlyphElementIterator ToNext();
 };
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+bool RscGlyphElementIterator::IsValid() const {
+    if (nullptr == m_curr || m_size < sizeof(RscGlyphElement))
+        return false;
+    
+    RscGlyphElement curr;
+    std::memcpy(&curr, m_curr, sizeof(RscGlyphElement));
+    return (m_size >= (sizeof(RscGlyphElement) + sizeof(RscFontPoint2d) * (curr.numVerts - 1)));
+    }
 
 //---------------------------------------------------------------------------------------
 // @bsimethod
@@ -112,8 +124,7 @@ RscGlyphElementIterator RscGlyphElementIterator::ToNext() {
     if (nextSize > m_size)
         return RscGlyphElementIterator(nullptr, 0, 0);
 
-    auto next = (RscGlyphElement const*)((Byte const*)m_curr + nextSize);
-    return RscGlyphElementIterator(next, m_numRemaining, m_size - nextSize);
+    return RscGlyphElementIterator(m_curr + nextSize, m_numRemaining, m_size - nextSize);
 }
 
 //---------------------------------------------------------------------------------------
@@ -189,7 +200,7 @@ CurveVectorPtr RscGlyph::GetCurveVector() const {
     bool hasPolys = false;
     int32_t validElems = 0;
     bvector<DPoint2d> tPts;
-    for (RscGlyphElementIterator curr((RscGlyphElement const*)(glyphData + 1), (size_t)glyphData->numElems, glyphDataBuffer.size() - sizeof(RscGlyphData)); curr.IsValid(); curr = curr.ToNext()) {
+    for (RscGlyphElementIterator curr((Byte const*)(glyphData + 1), (size_t)glyphData->numElems, glyphDataBuffer.size() - sizeof(RscGlyphData)); curr.IsValid(); curr = curr.ToNext()) {
         validElems++;
 
         size_t nPts = (size_t)curr->numVerts;
@@ -620,36 +631,39 @@ bool RscFont::IsRscFontData(uint8_t const* data, size_t dataSize) {
     if (nullptr == rscFontHeader || rscFontHeader->size() < sizeof(RscFontHeader))
         return false;
 
-    auto fontHeader = (RscFontHeader const*) rscFontHeader->data();
+    RscFontHeader fontHeader;
+    std::memcpy(&fontHeader, rscFontHeader->data(), sizeof(RscFontHeader));
 
     auto rscFontGlyphHeaders = rscFontData->glyphHeaders();
     auto rscFontGlyphDataOffsets = rscFontData->glyphDataOffsets();
-    if (nullptr == rscFontGlyphHeaders || rscFontGlyphHeaders->size() < (fontHeader->totalChars * sizeof(RscGlyphHeader)) ||
-        nullptr == rscFontGlyphDataOffsets || rscFontGlyphDataOffsets->size() < (fontHeader->totalChars * sizeof(RscGlyphDataOffset)))
+    if (nullptr == rscFontGlyphHeaders || rscFontGlyphHeaders->size() < (fontHeader.totalChars * sizeof(RscGlyphHeader)) ||
+        nullptr == rscFontGlyphDataOffsets || rscFontGlyphDataOffsets->size() < (fontHeader.totalChars * sizeof(RscGlyphDataOffset)))
         return false;
 
-    auto glyphDataOffsets = (RscGlyphDataOffset const*) rscFontGlyphDataOffsets->data();
     auto rscFontGlyphData = rscFontData->glyphData();
-    for (size_t iGlyph = 0; iGlyph < fontHeader->totalChars; ++iGlyph)
+    for (size_t iGlyph = 0; iGlyph < fontHeader.totalChars; ++iGlyph)
         {
-        if (glyphDataOffsets[iGlyph].offset < 0 || glyphDataOffsets[iGlyph].size <= 0)
+        RscGlyphDataOffset glyphDataOffset;
+        std::memcpy(&glyphDataOffset, rscFontGlyphDataOffsets->data() + iGlyph * sizeof(RscGlyphDataOffset), sizeof(RscGlyphDataOffset));
+
+        if (glyphDataOffset.offset < 0 || glyphDataOffset.size <= 0)
             continue;
 
-        if (glyphDataOffsets[iGlyph].size <= sizeof(RscGlyphData))
+        if (glyphDataOffset.size <= sizeof(RscGlyphData))
             return false;
 
         if (nullptr == rscFontGlyphData ||
-            (flatbuffers::uoffset_t) glyphDataOffsets[iGlyph].offset >= rscFontGlyphData->size() ||
-            (flatbuffers::uoffset_t) glyphDataOffsets[iGlyph].size > (rscFontGlyphData->size() - glyphDataOffsets[iGlyph].offset))
+            (flatbuffers::uoffset_t) glyphDataOffset.offset >= rscFontGlyphData->size() ||
+            (flatbuffers::uoffset_t) glyphDataOffset.size > (rscFontGlyphData->size() - glyphDataOffset.offset))
             return false;
 
         RscGlyphData glyphData;
-        std::memcpy(&glyphData, rscFontGlyphData->data() + glyphDataOffsets[iGlyph].offset, sizeof(RscGlyphData));
+        std::memcpy(&glyphData, rscFontGlyphData->data() + glyphDataOffset.offset, sizeof(RscGlyphData));
         if (glyphData.numElems <= 0)
             continue;
 
         int32_t validElems = 0;
-        for (RscGlyphElementIterator curr((RscGlyphElement const*) (rscFontGlyphData->data() + (glyphDataOffsets[iGlyph].offset + sizeof(RscGlyphData))), (size_t) glyphData.numElems, (size_t) glyphDataOffsets[iGlyph].size - sizeof(RscGlyphData)); curr.IsValid(); curr = curr.ToNext())
+        for (RscGlyphElementIterator curr(rscFontGlyphData->data() + (glyphDataOffset.offset + sizeof(RscGlyphData)), (size_t) glyphData.numElems, (size_t) glyphDataOffset.size - sizeof(RscGlyphData)); curr.IsValid(); curr = curr.ToNext())
             validElems++;
         if (glyphData.numElems != validElems)
             return false;
