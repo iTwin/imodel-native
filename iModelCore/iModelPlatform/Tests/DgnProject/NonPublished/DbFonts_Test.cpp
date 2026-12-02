@@ -413,11 +413,15 @@ TEST_F(FontTests, IsRscFontData)
         0xD1, 0x97, 0x39, 0x7A, 0x92, 0xAD, 0x4E, 0x28, 0x69, 0xB9, 0x7D, 0xB8, 0x6F, 0xD5, 0xB7, 0xEA,
         0x61, 0xDF, 0x17, 0x02, 0xDC, 0x64, 0xC9
         };
-    uLong dataSize, uncompressedSize = 1040;
+    uLong dataSize = 1040;
     bvector<Byte> data;
-    data.resize(uncompressedSize);
-    EXPECT_EQ(Z_OK, uncompress(data.data(), &dataSize, compressedData, sizeof(compressedData)));
-    EXPECT_EQ(dataSize, uncompressedSize);
+    data.resize(dataSize);
+    ASSERT_EQ(Z_OK, uncompress(data.data(), &dataSize, compressedData, sizeof(compressedData)));
+    ASSERT_EQ(1040, dataSize);
 
-    EXPECT_TRUE(RscFont::IsRscFontData(data.data(), data.size()));
+    EXPECT_TRUE(RscFont::IsRscFontData(data.data(), dataSize));
+
+    // Shift the buffer to one byte to check if misaligned font structures are still readable
+    data.insert(data.begin(), 0);
+    EXPECT_TRUE(RscFont::IsRscFontData(data.data() + 1, dataSize));
     }
