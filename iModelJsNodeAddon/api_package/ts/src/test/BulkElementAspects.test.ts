@@ -280,7 +280,7 @@ describe("bulk element aspects", () => {
       const e1 = insertOwner();
       db.saveChanges();
       const expectThrows = (props: Partial<TestAspectProps>, message: RegExp) => {
-        expect(() => db.insertElementAspects([{ ...multiProps(e1, "m"), ...props } as TestAspectProps])).to.throw(message);
+        expect(() => db.insertElementAspects([{ ...multiProps(e1, "m"), ...props }])).to.throw(message);
         db.abandonChanges();
       };
       for (const longProp of ["12\0abc", "12\0", "0x1f\0zz"])
