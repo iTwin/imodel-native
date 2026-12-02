@@ -252,17 +252,19 @@ bool DgnBoxDetail::SilhouetteCurves(DPoint4dCR eyePoint, CurveVectorPtr &curves)
     return false;
     }
 
-void cb_silhouettePoints (
+StatusInt cb_silhouettePoints (
 HConic              *pConic,
 DPoint3dP pPointArray,
 int                 numPoint,
 unsigned int        curveMask,
 const RotatedConic  *pSurface,      /* => the rotated conic surface */
-CurveVectorP         pCurves
+void                *pUserData
 )
     {
+    CurveVectorP pCurves = static_cast<CurveVectorP> (pUserData);
     if (numPoint > 1)
         pCurves->push_back (ICurvePrimitive::CreateLineString (pPointArray, numPoint));
+    return SUCCESS;
     }
 /*--------------------------------------------------------------------------------**//**
 * @bsimethod
@@ -296,7 +298,7 @@ bool DgnTorusPipeDetail::SilhouetteCurves(DPoint4dCR eyePoint, CurveVectorPtr &c
             {
             }
         else
-            bsiRotatedConic_torusGeneralSilhouette (&rc, &eyePoint, (SilhouetteArrayHandler)cb_silhouettePoints, tolerance, curves.get ());
+            bsiRotatedConic_torusGeneralSilhouette (&rc, &eyePoint, cb_silhouettePoints, tolerance, curves.get ());
         }
     return curves->size () > 0;
     }
