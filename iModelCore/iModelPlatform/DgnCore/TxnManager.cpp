@@ -1184,11 +1184,12 @@ void TxnManager::OnRollback(ChangeStreamCR changeSet) {
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
 ChangeTracker::OnCommitStatus TxnManager::_OnCommit(bool isCommit, Utf8CP operation) {
-    // A failed propagation has already discarded the tracked changes, but they are still in the open SQLite transaction.
+    // A failed propagation has already moved the changes out of the tracker, but they are still in the open SQLite transaction.
     // Committing them now would leave them out of the Txn, so only abandoning them is allowed.
-    if (!isCommit) {
-        m_propagationFailed = false;
-    } else if (m_propagationFailed) {
+    if (m_propagationFailed) {
+        if (!isCommit)
+            return AbandonFailedSave();
+
         LOG.error("Changes must be abandoned after a failed propagation");
         return OnCommitStatus::PropagateChangesFailed;
     }
@@ -1246,10 +1247,6 @@ ChangeTracker::OnCommitStatus TxnManager::_OnCommit(bool isCommit, Utf8CP operat
         return OnCommitStatus::Completed; // we've already done the rollback, tell BeSQLite not to try to do it
     }
 
-    // NOTE: you can't delete reversed Txns before this line, because on rollback and they come back! That's OK,
-    // just leave them reversed and they'll get thrown away on the next commit (or reinstated.)
-    DeleteReversedTxns(); // these Txns are no longer reachable.
-
     // Following is a function to free memory as soon as possible after we separate changes
     auto separateDataAndSchemaChanges = [](
         ChangeSet& in,
@@ -1296,12 +1293,26 @@ ChangeTracker::OnCommitStatus TxnManager::_OnCommit(bool isCommit, Utf8CP operat
     const auto propagateChanges = !dataChanges._IsEmpty() && m_initTableHandlers;
     if (propagateChanges) {
         // we cannot propagate changes without table handlers - happens for schema upgrades
-        OnBeginValidate();
-        OnValidateChanges(dataChanges);
-
-        const auto status = PropagateChanges();   // Propagate to generate indirect changes
-        if (BE_SQLITE_OK != status) {
+        // Until propagation succeeds, these changes exist only here and in the open SQLite transaction.
+        // If it fails or a handler throws, keep them so that AbandonChanges can roll back and notify.
+        auto keepChangesOfFailedSave = [&]() {
             m_propagationFailed = true;
+            m_changesOfFailedSave.push_back(std::move(schemaChanges));
+            m_changesOfFailedSave.push_back(std::move(dataChanges));
+        };
+
+        DbResult status = BE_SQLITE_ERROR;
+        try {
+            OnBeginValidate();
+            OnValidateChanges(dataChanges);
+            status = PropagateChanges();   // Propagate to generate indirect changes
+        } catch (...) {
+            keepChangesOfFailedSave();
+            throw;
+        }
+
+        if (BE_SQLITE_OK != status) {
+            keepChangesOfFailedSave();
             return OnCommitStatus::PropagateChangesFailed;
         }
 
@@ -1331,6 +1342,10 @@ ChangeTracker::OnCommitStatus TxnManager::_OnCommit(bool isCommit, Utf8CP operat
         }
     }
 
+    // NOTE: you can't delete reversed Txns before this line, because on rollback they come back! That's OK,
+    // just leave them reversed and they'll get thrown away on the next commit (or reinstated.)
+    DeleteReversedTxns(); // these Txns are no longer reachable.
+
     if (!ddlChanges._IsEmpty()) {
         rc = SaveTxn(ddlChanges, operation, TxnType::Ddl);
         if (rc != BE_SQLITE_OK) {
@@ -1353,6 +1368,49 @@ ChangeTracker::OnCommitStatus TxnManager::_OnCommit(bool isCommit, Utf8CP operat
     }
 
     return OnCommitStatus::Commit;
+}
+
+/*---------------------------------------------------------------------------------**//**
+* Abandon the changes of a save whose propagation failed. They are no longer in the change tracker, so the rollback
+* notifications use the kept changes plus anything written since.
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+ChangeTracker::OnCommitStatus TxnManager::AbandonFailedSave() {
+    ModelChangesScope v_v_v_(*this);
+
+    if (HasDataChanges()) {
+        UndoChangeSet laterChanges;
+        DbResult result = laterChanges.FromChangeTrack(*this);
+        Restart();
+        if (BE_SQLITE_OK != result) {
+            LOG.errorv("failed to create a data Changeset: %s", BeSQLiteLib::GetErrorName(result));
+            return OnCommitStatus::Abort;
+        }
+        m_changesOfFailedSave.push_back(std::move(laterChanges));
+    }
+
+    // If the rollback fails, the changes stay in the open transaction and still have to be abandoned.
+    DbResult rc = m_dgndb.ExecuteSql("ROLLBACK");
+    if (BE_SQLITE_OK != rc) {
+        LOG.errorv("failed to roll back the changes of a failed propagation: %s", BeSQLiteLib::GetErrorName(rc));
+        return OnCommitStatus::PropagateChangesFailed;
+    }
+
+    m_propagationFailed = false;
+    m_ddlChanges.Clear();
+    // The failed save stopped before OnEndValidate could reset these.
+    m_fatalValidationError = false;
+    m_txnErrors = 0;
+    m_action = TxnAction::None;
+
+    bvector<ChangeSet> changes = std::move(m_changesOfFailedSave);
+    m_changesOfFailedSave.clear();
+    for (auto it = changes.rbegin(); it != changes.rend(); ++it) { // newest first
+        if (!it->_IsEmpty())
+            OnRollback(*it);
+    }
+
+    return OnCommitStatus::Completed; // we've already done the rollback, tell BeSQLite not to try to do it
 }
 
 /*---------------------------------------------------------------------------------**//**
@@ -2981,7 +3039,7 @@ DgnDbStatus TxnManager::ReverseTxnRange(TxnRange const& txnRange) {
         m_dgndb.ThrowException("operation failed: pull merge in progress.", BE_SQLITE_ERROR);
     }
 
-    if (HasChanges())
+    if (HasChanges() || m_propagationFailed) // after a failed propagation, the changes may no longer be in the tracker
         m_dgndb.AbandonChanges();
 
     for (TxnId curr = QueryPreviousTxnId(txnRange.GetLast()); curr.IsValid() && curr >= txnRange.GetFirst(); curr = QueryPreviousTxnId(curr)) {
@@ -3146,7 +3204,7 @@ DgnDbStatus TxnManager::ReinstateTxn(TxnRange const& revTxn) {
     BeAssert(m_curr == revTxn.GetFirst());
     BeAssert(!m_reversedTxn.empty());
 
-    if (HasChanges())
+    if (HasChanges() || m_propagationFailed) // after a failed propagation, the changes may no longer be in the tracker
         m_dgndb.AbandonChanges();
 
     TxnId last = QueryPreviousTxnId(revTxn.GetLast());

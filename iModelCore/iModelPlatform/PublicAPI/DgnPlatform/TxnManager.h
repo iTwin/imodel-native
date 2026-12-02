@@ -420,6 +420,8 @@ private:
     TxnRelationshipLinkTables m_rlt;
     bool m_allowSaveChangesDuringRebase = false;
     bool m_propagationFailed = false;
+    // Changes of a save whose propagation failed. They are no longer in the change tracker, but abandoning needs them for its rollback notifications.
+    bvector<BeSQLite::ChangeSet> m_changesOfFailedSave;
     int m_txnErrors = 0;
     bool m_fatalValidationError;
     bool m_initTableHandlers;
@@ -442,6 +444,7 @@ public:
     DGNPLATFORM_EXPORT void Initialize(SessionOption option = SessionOption::New);
 private:
     OnCommitStatus _OnCommit(bool isCommit, Utf8CP operation) override;
+    OnCommitStatus AbandonFailedSave();
     void _OnCommitted(bool isCommit, Utf8CP operation) override;
     TrackChangesForTable _FilterTable(Utf8CP tableName) override;
     void CallMonitors(std::function<void (TxnMonitor&)>);
