@@ -67,6 +67,34 @@ describe("ECSqlStatement", () => {
     return formattedRow;
   }
 
+  it("round-trips geometry streams supplied as binary and base64", () => {
+    db = createECDb(outDir, "instance-writer-geometry-stream.ecdb", `<?xml version="1.0" encoding="UTF-8"?>
+      <ECSchema schemaName="GeomTest" alias="gt" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECEntityClass typeName="Thing">
+          <ECProperty propertyName="GeometryStream" typeName="binary" extendedTypeName="GeometryStream"/>
+        </ECEntityClass>
+      </ECSchema>`);
+    const options = { convertClassIdsToClassNames: true };
+    const readOptions = { ...options, wantGeometry: true };
+    const first = Uint8Array.from([0, 1, 2, 3, 0, 255, 128, 42]);
+    const second = Uint8Array.from([42, 42, 42, 42, 42, 0, 17]);
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const key = { ECClassId: "GeomTest.Thing", ECInstanceId: db.insertInstance({ ECClassId: "GeomTest.Thing", GeometryStream: first }, options) };
+    const read = () => Uint8Array.from(db.readInstance(key, readOptions).GeometryStream);
+    assert.deepEqual(read(), first);
+
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    assert.isTrue(db.updateInstance({ ...key, GeometryStream: `encoding=base64;${Buffer.from(second).toString("base64")}` }, options));
+    assert.deepEqual(read(), second);
+
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    assert.isTrue(db.updateInstance({ ...key, GeometryStream: first.buffer }, options));
+    assert.deepEqual(read(), first);
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    expect(() => db.updateInstance({ ...key, GeometryStream: "not binary" }, options)).to.throw("Expected binary/base64 for geomstream property");
+    assert.deepEqual(read(), first);
+  });
+
   it("should throw exception if toRow is called when statement is not prepared", () => {
     expect(() => stmt.toRow({})).to.throw("ECSqlStatement is not prepared.");
   });
