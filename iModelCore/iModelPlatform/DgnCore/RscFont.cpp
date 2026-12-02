@@ -106,7 +106,9 @@ RscGlyphElementIterator RscGlyphElementIterator::ToNext() {
     if (0 == m_numRemaining)
         return RscGlyphElementIterator(nullptr, 0, 0);
 
-    size_t nextSize = sizeof(RscGlyphElement) + sizeof(RscFontPoint2d) * (m_curr->numVerts - 1);
+    RscGlyphElement curr;
+    std::memcpy(&curr, m_curr, sizeof(RscGlyphElement));
+    size_t nextSize = sizeof(RscGlyphElement) + sizeof(RscFontPoint2d) * (curr.numVerts - 1);
     if (nextSize > m_size)
         return RscGlyphElementIterator(nullptr, 0, 0);
 
@@ -641,14 +643,15 @@ bool RscFont::IsRscFontData(uint8_t const* data, size_t dataSize) {
             (flatbuffers::uoffset_t) glyphDataOffsets[iGlyph].size > (rscFontGlyphData->size() - glyphDataOffsets[iGlyph].offset))
             return false;
 
-        auto glyphData = (RscGlyphData const*) (rscFontGlyphData->data() + glyphDataOffsets[iGlyph].offset);
-        if (glyphData->numElems <= 0)
+        RscGlyphData glyphData;
+        std::memcpy(&glyphData, rscFontGlyphData->data() + glyphDataOffsets[iGlyph].offset, sizeof(RscGlyphData));
+        if (glyphData.numElems <= 0)
             continue;
 
         int32_t validElems = 0;
-        for (RscGlyphElementIterator curr((RscGlyphElement const*) (glyphData + 1), (size_t) glyphData->numElems, (size_t) glyphDataOffsets[iGlyph].size - sizeof(RscGlyphData)); curr.IsValid(); curr = curr.ToNext())
+        for (RscGlyphElementIterator curr((RscGlyphElement const*) (rscFontGlyphData->data() + (glyphDataOffsets[iGlyph].offset + sizeof(RscGlyphData))), (size_t) glyphData.numElems, (size_t) glyphDataOffsets[iGlyph].size - sizeof(RscGlyphData)); curr.IsValid(); curr = curr.ToNext())
             validElems++;
-        if (glyphData->numElems != validElems)
+        if (glyphData.numElems != validElems)
             return false;
         }
 
