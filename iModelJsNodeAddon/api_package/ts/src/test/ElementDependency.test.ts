@@ -672,6 +672,41 @@ describe("elementDependency", () => {
     db.closeFile();
   });
 
+  it("should not report a restored relationship as deleted after a handler throws", () => {
+    const writeDbFileName = copyFile("elementDependencyDeletedAfterThrow.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    const e3id = db.insertElement(makeSubject("e3"));
+    const e4id = db.insertElement(makeSubject("e4"));
+    const ede_1_2 = makeEDE(e1id, e2id);
+    ede_1_2.id = db.insertLinkTableRelationship(ede_1_2);
+    db.insertLinkTableRelationship(makeEDE(e3id, e4id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    // The failed save deletes e1 --> e2, and the handler for e3 --> e4 throws before propagation finishes
+    db.deleteLinkTableRelationship(ede_1_2);
+    mockTxn.throwInRootChanged = true;
+    updateElement(db, e3id, "throw");
+    assert.throws(() => db.saveChanges(), "dependency handler failed");
+    mockTxn.throwInRootChanged = false;
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(getEdgeStatus(ede_1_2.id), 0);
+
+    // e1 --> e2 is back, so the next save must not treat it as deleted
+    mockTxn.resetDependencyResults();
+    updateElement(db, e3id, "after abandon");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.isEmpty(mockTxn.dres.deletedDependency);
+    db.closeFile();
+  });
+
   it("should undo after a failed propagation that left the tracker empty", () => {
     const writeDbFileName = copyFile("elementDependencyUndoAfterFailure.bim", dbFileName);
     db = openDgnDb(writeDbFileName);

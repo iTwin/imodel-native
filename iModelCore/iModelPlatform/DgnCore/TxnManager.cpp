@@ -1402,6 +1402,8 @@ ChangeTracker::OnCommitStatus TxnManager::AbandonFailedSave() {
     m_fatalValidationError = false;
     m_txnErrors = 0;
     m_action = TxnAction::None;
+    // Propagation clears these at its end, which a throwing handler skips. The rollback restored the relationships.
+    ElementDependencies().m_deletedRels.clear();
 
     bvector<ChangeSet> changes = std::move(m_changesOfFailedSave);
     m_changesOfFailedSave.clear();
