@@ -5,7 +5,8 @@
 
 import { assert } from "chai";
 import { DbResult, Guid, GuidString, Id64Array, Id64String, IModelStatus } from "@itwin/core-bentley";
-import type { ModelGeometryChangesProps, RelatedElementProps, RelationshipProps, SubjectProps } from "@itwin/core-common";
+import { Code, ModelGeometryChangesProps, PhysicalElementProps, ProfileOptions, RelatedElementProps, RelationshipProps, SubjectProps } from "@itwin/core-common";
+import { DomainOptions } from "@itwin/core-common/lib/cjs/BriefcaseTypes";
 import { IModelJsNative } from "../NativeLibrary";
 import { copyFile, dbFileName, iModelJsNative } from "./utils";
 import { openDgnDb } from "./index";
@@ -35,6 +36,7 @@ class DependencyCallbackResults {
 
 class MockTxn {
   public dres = new DependencyCallbackResults();
+  public geometryChanges: ModelGeometryChangesProps[] = [];
   /** When set, _onRootChanged reports this error, like a dependency handler rejecting a change. */
   public errorToReport?: { fatal: boolean };
   /** When set, _onRootChanged throws, like a dependency handler that fails with an exception. */
@@ -84,8 +86,9 @@ class MockTxn {
     assert.isFalse(db.getTxnMode()==="indirect");
     // console.log(`_onEndValidate`);
   }
-  _onGeometryChanged(_modelProps: ModelGeometryChangesProps[]) {
+  _onGeometryChanged(modelProps: ModelGeometryChangesProps[]) {
     // console.log(`_onGeometryChanged ${util.inspect(modelProps)}`);
+    this.geometryChanges.push(...modelProps);
   }
   _onGeometryGuidsChanged(_changes: ModelIdAndGeometryGuid[]): void {
     // console.log(`_onGeometryGuidsChanged ${util.inspect(changes)}`);
@@ -147,6 +150,15 @@ function getEdgeStatus(relId: Id64String): number | undefined {
 }
 
 const edgeStatusFailed = 1;
+
+function queryFirstId(ecsql: string): Id64String {
+  const stmt = new iModelJsNative.ECSqlStatement();
+  stmt.prepare(db, ecsql);
+  assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW, ecsql);
+  const id = stmt.getValue(0).getId();
+  stmt.dispose();
+  return id;
+}
 
 function updateElement(db1: IModelJsNative.DgnDb, elid: Id64String, newLabel: string) {
   const ed2 = db1.getElement({ id: elid });
@@ -692,6 +704,52 @@ describe("elementDependency", () => {
     assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
     assert.isUndefined(db.getElement({ id: e1id }).userLabel);
     assert.equal(getEdgeStatus(edeId), 0);
+    db.closeFile();
+  });
+
+  it("should not notify geometry changes when abandoning a failed propagation", () => {
+    const writeDbFileName = copyFile("elementDependencyGeometryAfterFailure.bim", dbFileName);
+    // Geometry tracking needs a BisCore version newer than the one in the test file
+    db = openDgnDb(writeDbFileName, { profile: ProfileOptions.Upgrade, domain: DomainOptions.Upgrade, schemaLockHeld: true });
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+    assert.isUndefined(db.setGeometricModelTrackingEnabled(true).error);
+
+    const physicalModelId = queryFirstId("SELECT ECInstanceId FROM bis.PhysicalModel");
+    const elementProps: PhysicalElementProps = {
+      classFullName: "Generic:PhysicalObject",
+      model: physicalModelId,
+      category: queryFirstId("SELECT ECInstanceId FROM bis.SpatialCategory"),
+      code: Code.createEmpty(),
+      placement: { origin: [0, 0, 0], angles: { yaw: 0, pitch: 0, roll: 0 } },
+      geom: [{ box: { origin: [0, 0, 0], baseX: 1, baseY: 1, height: 1 } }],
+    };
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    db.insertElement(elementProps);
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.isNotEmpty(mockTxn.geometryChanges, "geometry tracking reports saved changes");
+
+    // The failed save inserts a geometric element, the later edit moves it
+    const physicalId = db.insertElement(elementProps);
+    db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    db.insertLinkTableRelationship(makeEDE(e2id, e1id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+
+    const physicalProps = db.getElement({ id: physicalId }) as PhysicalElementProps;
+    physicalProps.placement!.origin = [5, 0, 0];
+    db.updateElement(physicalProps);
+
+    mockTxn.geometryChanges = [];
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+
+    // The element was never saved, so abandoning has nothing to report.
+    // The rollback removes it before the later update is notified, which must not report a change for an unknown model.
+    assert.isEmpty(mockTxn.geometryChanges);
     db.closeFile();
   });
 

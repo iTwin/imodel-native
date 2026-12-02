@@ -3768,6 +3768,9 @@ void dgn_TxnTable::Geometric::AddChange(BeSQLite::Changes::Change const& change,
 
     DgnClassId classId;
     auto modelId = GetModelAndClass(classId, elementId);
+    if (!modelId.IsValid())
+        return; // the element no longer exists, e.g. the rollback after a failed propagation removed it
+
     m_txnMgr.m_modelChanges.AddGeometricElementChange(modelId, elementId, changeType); // mark this model as having geometric changes.
 }
 
