@@ -494,15 +494,19 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
             return binder.BindGuid(guid, IECSqlBinder::MakeCopy::Yes);
         }
 
-        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream && val.isString() && !val.isBinary()) {
+        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream) {
             return ctx.GetECDb().GetImpl().WithSnappyWriter<ECSqlStatus>([&](SnappyToBlob& writer) {
                 ByteStream bs;
-                val.GetBinary(bs);
-                if (SUCCESS != GeomBlobHeader::Compress(bs, writer, bs)) {
+                if (SUCCESS != val.GetBinary(bs)) {
+                    ctx.SetError("Expected binary/base64 for geomstream property (%s)", propertyName);
+                    return ECSqlStatus(BE_SQLITE_ERROR);
+                }
+                ByteStream compressed;
+                if (SUCCESS != GeomBlobHeader::Compress(bs, writer, compressed)) {
                     ctx.SetError("Failed to compress geomstream property (%s)", propertyName);
                     return ECSqlStatus(BE_SQLITE_ERROR);
                 }
-                return binder.BindBlob(bs.GetData(), bs.GetSize(), IECSqlBinder::MakeCopy::Yes);
+                return binder.BindBlob(compressed.GetData(), compressed.GetSize(), IECSqlBinder::MakeCopy::Yes);
             });
         }
 
