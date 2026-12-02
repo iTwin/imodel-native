@@ -55,6 +55,8 @@ interface TestAspectProps extends ElementAspectProps {
   structArr?: Array<{ label: string } | null>;
   structProp?: { label?: string, num?: number | string };
   longArr?: Array<number | string>;
+  binProp?: Uint8Array | string;
+  guidProp?: Uint8Array | string;
 }
 
 interface HookCall {
@@ -282,10 +284,10 @@ describe("bulk element aspects", () => {
         db.abandonChanges();
       };
       for (const longProp of ["12\0abc", "12\0", "0x1f\0zz"])
-        expectThrows({ longProp } as any, /Expected long for property/);
+        expectThrows({ longProp }, /Expected long for property/);
       for (const binProp of ["encoding=base64;AQ!D", "encoding=base64;AQ==AQID", "encoding=base64;AQIDB", "encoding=base64;AQID\0AQ"])
-        expectThrows({ binProp } as any, /Invalid base64 string for property/);
-      expectThrows({ guidProp: "encoding=base64;AAECAwQFBgcICQoLDA0ODw=\0" } as any, /Invalid base64 string for property/);
+        expectThrows({ binProp }, /Invalid base64 string for property/);
+      expectThrows({ guidProp: "encoding=base64;AAECAwQFBgcICQoLDA0ODw=\0" }, /Invalid base64 string for property/);
     });
 
     it("keeps a null struct array entry as a null element", () => {

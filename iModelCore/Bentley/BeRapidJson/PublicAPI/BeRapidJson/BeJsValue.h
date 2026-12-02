@@ -146,31 +146,20 @@ protected:
         return (0 == strncmp(base64Header, str, base64HeaderLen)) ? str + base64HeaderLen : nullptr;
     }
     virtual bool isBinary() const { return nullptr != GetBase64Data(); }
-    // Gets the payload of an "encoding=base64;" string, including anything after an embedded NUL. Returns false if this is
-    // not such a string or if the whole payload is not valid base64.
-    bool GetValidBase64Payload(Utf8StringR payload) const {
-        if (!isString())
-            return false;
-        payload = ToUtf8String();
-        if (0 != payload.compare(0, base64HeaderLen, base64Header))
-            return false;
-        payload.erase(0, base64HeaderLen);
-        return Base64Utilities::IsValid(payload.c_str(), payload.size());
-    }
     virtual BentleyStatus GetBinary(std::vector<Byte>& dest) const {
         dest.clear();
-        Utf8String data;
-        if (!GetValidBase64Payload(data))
+        Utf8CP data = GetBase64Data();
+        if (nullptr == data)
             return ERROR;
-        Base64Utilities::Decode(dest, data.c_str(), data.size());
+        Base64Utilities::Decode(dest, data, strlen(data));
         return SUCCESS;
     }
     virtual BentleyStatus GetBinary(ByteStream& dest) const {
         dest.clear();
-        Utf8String data;
-        if (!GetValidBase64Payload(data))
+        Utf8CP data = GetBase64Data();
+        if (nullptr == data)
             return ERROR;
-        Base64Utilities::Decode(dest, data.c_str(), data.size());
+        Base64Utilities::Decode(dest, data, strlen(data));
         return SUCCESS;
     }
     virtual void SetBinary(Byte const* data, size_t size) {
@@ -302,6 +291,16 @@ public:
     Utf8CP ToUtf8CP() const { return m_val->ToUtf8CP(); }
     // if this is a String value, return a copy of it. Unlike ToUtf8CP, the result keeps any characters after an embedded NUL.
     Utf8String ToUtf8String() const { return m_val->ToUtf8String(); }
+    // return true if this is an "encoding=base64;" string whose payload, including anything after an embedded NUL, is not
+    // entirely valid base64. GetBinary decodes such a string only up to the first invalid character.
+    bool isMalformedBase64String() const {
+        if (!isString())
+            return false;
+        Utf8String str = ToUtf8String();
+        if (0 != str.compare(0, JsValueRef::base64HeaderLen, JsValueRef::base64Header))
+            return false;
+        return !Base64Utilities::IsValid(str.c_str() + JsValueRef::base64HeaderLen, str.size() - JsValueRef::base64HeaderLen);
+    }
     // if this is a JavaScript object with a "toJSON" method, return the stringified result of that method. Otherwise, just return ToUtf8CP
     Utf8String ToJsonString() const { return m_val->ToJsonString(); }
     // return true if this is an array or object with no entries, or isNull.
@@ -709,13 +708,12 @@ private:
             *this = val;
             return;
         }
-        if (other.isBinary()) {
+        // A malformed base64 string is copied as a string, so it is not replaced by the valid bytes before its first invalid character.
+        if (other.isBinary() && !other.isMalformedBase64String()) {
             bvector<Byte> data;
-            if (SUCCESS == other.GetBinary(data)) {
-                SetBinary(data);
-                return;
-            }
-            // Malformed base64 string: fall through and copy the string as is.
+            other.GetBinary(data);
+            SetBinary(data);
+            return;
         }
         if (other.isString()) {
             m_val->SetUtf8String(other.ToUtf8String());
@@ -1192,10 +1190,9 @@ inline bool BeJsConst::isAlmostEqual(BeJsConst other, double absTol, double relT
         if (!other.isBinary())
             return false;
         bvector<Byte> a, b;
-        if (SUCCESS == GetBinary(a) && SUCCESS == other.GetBinary(b))
-            return b == a;
-        // At least one is a malformed base64 string, so only an identical string is equal.
-        return isString() && other.isString() && ToUtf8String() == other.ToUtf8String();
+        GetBinary(a);
+        other.GetBinary(b);
+        return b == a;
     }
     if (isString())
         return other.isString() && (0 == strcmp(asCString(), other.asCString()));
