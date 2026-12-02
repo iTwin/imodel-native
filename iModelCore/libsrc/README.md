@@ -4,7 +4,7 @@ Libraries built in `iModelCore/libsrc/`.
 
 | Directory | Library | Version | vcpkg? |
 |-----------|---------|---------|--------|
-| `compress/zlib` | zlib | 1.3.2#3 (minizip 1.3.2) | Yes |
+| `compress/zlib` | zlib | 1.4 (minizip 1.4) | Yes |
 | `compress/lzma` | LZMA SDK | 26.04 | No |
 | `compress/snappy` | Google Snappy | 1.2.2 | No |
 | `crashpad` | Chromium Crashpad | 2024-04-11#13 | Yes |
@@ -23,6 +23,7 @@ Libraries built in `iModelCore/libsrc/`.
 | `proxyres` | proxyres | unknown | No |
 | `pugixml` | pugixml | 1.15 | Yes |
 | `rapidjson` | RapidJSON | 1.1.0 | No |
+| `zstd` | Zstandard (Windows, Linux and macOS only) | 1.5.7 | Yes |
 
 Only the vcpkg consumers built by iTwinNativeThirdParty require iOS ARM64 Simulator support:
 `compress` (zlib/minizip), `png` (libpng), `openssl`, `curl` (libcurl), and `freetype2` (FreeType).
