@@ -63,6 +63,7 @@ TEST_F(InstanceWriterFixture, GeometryStreamBase64RoundTrip) {
     const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
         <ECEntityClass typeName="P">
             <ECProperty propertyName="GeometryStream" typeName="binary" extendedTypeName="GeometryStream" />
+            <ECProperty propertyName="Label" typeName="string" />
         </ECEntityClass>
     </ECSchema>)xml";
     ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
@@ -95,6 +96,20 @@ TEST_F(InstanceWriterFixture, GeometryStreamBase64RoundTrip) {
     updateOptions.UseJsNames(true);
     ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, doc, updateOptions)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
     checkStream(second);
+
+    BeJsDocument incremental;
+    incremental["className"] = "TestSchema.P";
+    incremental["id"] = key.GetInstanceId().ToHexStr().c_str();
+    incremental["label"] = "updated";
+    updateOptions.UseIncrementalUpdate(true);
+    ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, incremental, updateOptions)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    checkStream(second);
+    m_ecdb.GetInstanceReader().Reset();
+    auto updated = ReadInstance(m_ecdb, key, true);
+    ASSERT_TRUE(updated.has_value());
+    BeJsDocument updatedDoc;
+    updatedDoc.Parse(*updated);
+    EXPECT_STREQ("updated", updatedDoc["label"].asCString());
 
     doc["geometryStream"] = "not binary";
     EXPECT_EQ(BE_SQLITE_ERROR, UpdateInstance(m_ecdb, doc, updateOptions));
