@@ -1111,7 +1111,7 @@ bool ConvertToOgc(
         return true;
         }
 
-    if (rep != "linearize")
+    if (rep != "linearize" && rep != "linear")
         {
         err.Sprintf("Unsupported iModel_to_ogc representation '%s'. Supported: 'exact', 'linearize', 'footprint'.", representation.c_str());
         return false;

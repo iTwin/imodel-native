@@ -1177,7 +1177,7 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"GeomVLib.Candidates3d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative 3D spatial candidates via R-tree plus once-per-cursor cached nonindexed spatial elements.", "conservative_broad_phase", "experimental"},
         {"GeomVLib.Candidates2d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XY-only spatial candidates ignoring Z via XY R-tree match plus cached nonindexed elements.", "conservative_broad_phase", "experimental"},
         {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId]])", "Exact global 3D nearest-k using score-ordered R-tree best-first traversal with nonindexed population folded into stopping bound.", "exact", "experimental"},
-        {"GeomVLib.Capabilities",    "tvf", "()", "Queryable capability matrix for registered geometry query functions, TVFs, and R-tree match functions.", "metadata", "experimental"},
+        {"GeomVLib.Capabilities",    "tvf", "(kindFilter)", "Queryable capability matrix for registered geometry query functions, TVFs, and R-tree match functions (pass NULL or 'all', or filter by 'tvf'/'function'/'rtree_match').", "metadata", "experimental"},
 
         // OGC Construction & Interchange
         {"ST_GeomFromText",  "function", "(wkt [, srid])", "Parse 2D/3D OGC WKT (Point/LineString/Polygon/Multi*/GeometryCollection, including EMPTY) into an IMGQ value.", "exact", "experimental"},
