@@ -72,6 +72,7 @@ describe("ECSqlStatement", () => {
       <ECSchema schemaName="GeomTest" alias="gt" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
         <ECEntityClass typeName="Thing">
           <ECProperty propertyName="GeometryStream" typeName="binary" extendedTypeName="GeometryStream"/>
+          <ECProperty propertyName="Label" typeName="string"/>
         </ECEntityClass>
       </ECSchema>`);
     const options = { convertClassIdsToClassNames: true };
@@ -90,6 +91,13 @@ describe("ECSqlStatement", () => {
     // eslint-disable-next-line @typescript-eslint/naming-convention
     assert.isTrue(db.updateInstance({ ...key, GeometryStream: first.buffer }, options));
     assert.deepEqual(read(), first);
+
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    assert.isTrue(db.updateInstance({ ...key, Label: "updated" }, options));
+    const updated = db.readInstance(key, readOptions);
+    assert.equal(updated.Label, "updated");
+    assert.deepEqual(Uint8Array.from(updated.GeometryStream), first);
+
     // eslint-disable-next-line @typescript-eslint/naming-convention
     expect(() => db.updateInstance({ ...key, GeometryStream: "not binary" }, options)).to.throw("Expected binary/base64 for geomstream property");
     assert.deepEqual(read(), first);
