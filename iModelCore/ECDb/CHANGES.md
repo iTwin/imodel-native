@@ -7,7 +7,6 @@ This document including important changes to syntax or file format.
 | Profile | `4.0.0.5` |
 | ECSQL   | `2.0.4.2` |
 
-<<<<<<< HEAD
 ## `12/09/2026`: Schema upgrade fixes for read-only shared-column property deletion, custom-attribute schema references, and foreign-key class-deletion diagnostics
 * `SchemaWriter::DeleteProperty` now passes `ECSQLOPTIONS ReadonlyPropertiesAreUpdatable` when nulling shared-column values so deleting a read-only `ECProperty` mapped to a shared column succeeds.
 * `SchemaWriter::DeleteInstances` now reports a foreign-key-specific `ECDb_0382` error when deleting an `ECClass` fails with `BE_SQLITE_CONSTRAINT_FOREIGNKEY`.
@@ -21,12 +20,14 @@ This document including important changes to syntax or file format.
 * Schema remapping cleans virtual `RelECClassId` property maps only alongside shared navigation `Id` columns, preventing partial cleanup of non-shared foreign-key navigation properties.
 * `DbMapValidator` now reports `ECDb_0754` when a foreign-key partition view fails to load (Error during schema import and diagnostic validation; Warning during `AfterSchemaChangeSetApplied`) and reports `ECDb_0755` as a diagnostic Warning in `PRAGMA validate_persisted_mappings` when a foreign-key relationship splits across multiple columns in one table hierarchy. `PRAGMA validate_persisted_mappings` clears the ECDb cache before reloading `DbSchema` so live statements and writers cannot retain stale pointers.
 
-=======
+## `12/03/2026`: Fix ECSQL parameter index mapping when `SELECT` and `FROM` both contain parameters
+* `ECSqlParameterMap::AddBinder` now maps named parameters to their 1-based prepare-order slot (`m_binders.size()`) instead of `ParameterExp::GetParameterIndex()`. Because `SingleSelectStatementExp` finalizes `FROM` before `SELECT`, queries containing parameters in both `SELECT` and `FROM` (such as table-valued functions) previously rotated named parameter binders to the wrong slots in release builds and triggered a `BeAssert` in debug builds.
+* Profile and ECSql versions are unchanged.
+
 ## `12/02/2026`: Generic experimental virtual-schema and SQL-function gates in `ECSqlConfig`
 * `ECSqlConfig` now exposes `GetExperimentalVirtualSchemas()`, `GetExperimentalFunctions()`, and `GetWorkerExcludedFunctions()` so registering layers (such as `iModelPlatform`'s `GeomVLib` spatial queries) can gate virtual-table schemas and SQL functions behind `PRAGMA experimental_features_enabled=true` / `ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES` and keep primary-only functions off ConcurrentQuery workers without hardcoding names in `ECDb`.
 * Profile and ECSql versions are unchanged.
 
->>>>>>> 39524af8c0 (Add experimental ECSQL spatial geometry query TVFs and OGC/solid functions)
 ## `12/01/2026`: `InstanceWriter` rejects long, id and class name strings with an embedded NUL and malformed base64 binary strings
 * A string for a `long` property must now be entirely a decimal or `"0x"` hex integer, including any characters after an embedded NUL. Previously, only the part before the first NUL was checked, so `"12\u0000abc"` was written as 12. Such strings now fail with `Expected long for property ...`.
 * The same applies to id strings: `ECInstanceId`/`id`, `ECClassId`, a navigation property given as an id string or as an object's `Id`/`id`, `RelECClassId`, and a relationship's `SourceECInstanceId`/`TargetECInstanceId`. Previously, `"0x1\u0000abc"` was used as id `0x1`. Such strings now fail with the existing `Value supplied is not a valid decimal ...` errors. This also applies to `InstanceWriter::TryGetId`, `TryGetClassId` and `TryGetInstanceKey`.
