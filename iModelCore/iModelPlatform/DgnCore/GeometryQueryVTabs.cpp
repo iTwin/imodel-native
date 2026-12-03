@@ -1490,17 +1490,11 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
 
             static void InsertTopK(bvector<NearestResult>& results, size_t k, NearestResult const& cand)
                 {
-                if (results.size() < k)
-                    {
-                    results.push_back(cand);
-                    std::sort(results.begin(), results.end());
+                if (results.size() >= k && !(cand < results.back()))
                     return;
-                    }
-                if (cand < results.back())
-                    {
-                    results.back() = cand;
-                    std::sort(results.begin(), results.end());
-                    }
+                results.insert(std::upper_bound(results.begin(), results.end(), cand), cand);
+                if (results.size() > k)
+                    results.pop_back();
                 }
 
             bool EvaluateCandidate(
