@@ -3,6 +3,7 @@
 * See LICENSE.md in the repository root for full copyright notice.
 *--------------------------------------------------------------------------------------------*/
 #include <stdlib.h>
+#include <algorithm>
 #include <Bentley/Base64Utilities.h>
 #include <Bentley/ByteStream.h>
 
@@ -235,3 +236,28 @@ bool Base64Utilities::MatchesAlphabet(Utf8CP input)
     return true;
     }
 
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+bool Base64Utilities::IsValid(Utf8CP encodedString, size_t encodedStringLength)
+    {
+    if (0 == encodedStringLength)
+        return true;
+
+    if (nullptr == encodedString)
+        return false;
+
+    size_t dataLength = encodedStringLength;
+    while (dataLength > 0 && '=' == encodedString[dataLength - 1] && encodedStringLength - dataLength < 2)
+        --dataLength;
+
+    const bool isPadded = dataLength != encodedStringLength;
+    if (1 == dataLength % 4 || (isPadded && 0 != encodedStringLength % 4))
+        return false;
+
+    // Not is_base64: isalnum depends on the locale.
+    return std::all_of(encodedString, encodedString + dataLength, [](char c)
+        {
+        return ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') || '+' == c || '/' == c;
+        });
+    }

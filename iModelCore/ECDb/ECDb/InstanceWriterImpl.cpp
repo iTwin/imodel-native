@@ -23,6 +23,9 @@ using CachedBinder = MruStatementCache::CachedBinder;
 
 namespace {
     bool IsHexadecimalOrDecimal(Utf8StringCR str) {
+        if (str.empty())
+            return false;
+
         if (std::all_of(str.begin(), str.end(), ::isdigit))
             return true;
 
@@ -31,6 +34,87 @@ namespace {
 
         return std::all_of(str.begin() + 2, str.end(), [](char c) {
             return std::isxdigit(static_cast<unsigned char>(c));
+        });
+    }
+
+    // Checks the whole string, so a value with an embedded NUL is rejected rather than checked up to the NUL. Numbers are
+    // accepted as ids.
+    bool IsHexadecimalOrDecimal(BeJsConst val) {
+        return val.isString() ? IsHexadecimalOrDecimal(val.ToUtf8String()) : val.isNumeric();
+    }
+
+    bool HasEmbeddedNul(BeJsConst val) {
+        return val.isString() && Utf8String::npos != val.ToUtf8String().find('\0');
+    }
+
+    // A name with an embedded NUL is not found, rather than looked up by the part before the NUL.
+    ECClassCP FindClassByName(SchemaManager const& schemas, BeJsConst name) {
+        return HasEmbeddedNul(name) ? nullptr : schemas.FindClass(name.asString());
+    }
+
+    // Finds a class by name, setting an error if there is none.
+    ECClassCP FindClassByName(BindContext& ctx, BeJsConst name) {
+        ECClassCP classP = FindClassByName(ctx.GetECDb().Schemas(), name);
+        if (classP == nullptr)
+            ctx.SetError("Failed to find class with name: %s", HasEmbeddedNul(name) ? name.Stringify().c_str() : name.asCString());
+        return classP;
+    }
+
+    // Parses a string that is entirely a decimal integer, optionally negative, or a "0x" hex integer of up to 64 bits.
+    // Takes the whole string, so a value with an embedded NUL is rejected rather than parsed up to the NUL.
+    bool TryParseInt64(Utf8StringCR str, int64_t& value) {
+        const auto isDigits = [](Utf8String::const_iterator begin, Utf8String::const_iterator end, int (*pred)(int)) {
+            return begin != end && std::all_of(begin, end, [pred](char c) { return 0 != pred(static_cast<unsigned char>(c)); });
+        };
+        if (BeStringUtilities::HasHexPrefix(str.c_str())) {
+            if (str.size() > 18 || !isDigits(str.begin() + 2, str.end(), ::isxdigit))
+                return false;
+            BentleyStatus status;
+            value = static_cast<int64_t>(BeStringUtilities::ParseHex(str.c_str(), &status));
+            return SUCCESS == status;
+        }
+        if (!isDigits(!str.empty() && str[0] == '-' ? str.begin() + 1 : str.begin(), str.end(), ::isdigit))
+            return false;
+        errno = 0;
+        value = std::strtoll(str.c_str(), nullptr, 10);
+        return errno != ERANGE;
+    }
+
+    // Writes to out the stored value of a struct with the members in provided replacing those of stored, like
+    // JsonECInstanceConverter updating an instance. Nested structs are merged the same way; any other member, including an
+    // array or null, replaces the stored one.
+    void MergeStruct(BeJsValue out, ECStructClassCR structClass, BeJsConst stored, BeJsConst provided) {
+        out.SetEmptyObject();
+        bset<ECPropertyCP> providedProps;
+        provided.ForEachProperty([&](Utf8CP name, BeJsConst) {
+            if (ECPropertyCP prop = structClass.GetPropertyP(name))
+                providedProps.insert(prop);
+            return FOREACH_CONTINUE
+        });
+        stored.ForEachProperty([&](Utf8CP name, BeJsConst val) {
+            ECPropertyCP prop = structClass.GetPropertyP(name);
+            if (nullptr != prop && providedProps.end() == providedProps.find(prop))
+                out[name].From(val);
+            return FOREACH_CONTINUE
+        });
+        provided.ForEachProperty([&](Utf8CP name, BeJsConst val) {
+            ECPropertyCP prop = structClass.GetPropertyP(name);
+            if (nullptr == prop)
+                return FOREACH_CONTINUE
+            bool merged = false;
+            StructECPropertyCP structProp = prop->GetAsStructProperty();
+            if (nullptr != structProp && val.isObject()) {
+                stored.ForEachProperty([&](Utf8CP storedName, BeJsConst storedVal) {
+                    if (structClass.GetPropertyP(storedName) != prop || !storedVal.isObject())
+                        return FOREACH_CONTINUE
+                    MergeStruct(out[name], structProp->GetType(), storedVal, val);
+                    merged = true;
+                    return FOREACH_ABORT
+                });
+            }
+            if (!merged)
+                out[name].From(val);
+            return FOREACH_CONTINUE
         });
     }
 }
@@ -409,14 +493,28 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
         }
         return binder.BindDouble(val.asDouble());
     } else if (type == ECN::PRIMITIVETYPE_Long) {
+        // Accepts a decimal or "0x" hex string, e.g. an id, which a JS number cannot hold exactly. Unlike JsonECInstanceConverter, rejects any other string.
+        int64_t parsed = 0;
+        if (val.isString() && TryParseInt64(val.ToUtf8String(), parsed))
+            return binder.BindInt64(parsed);
         if (!val.isNumeric()) {
             ctx.SetError("Expected long for property %s, got %s", propertyName, val.Stringify().c_str());
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
         return binder.BindInt64(val.asInt64());
     } else if (type == ECN::PRIMITIVETYPE_Binary) {
+        // N-API values report isBinary() only for typed arrays and ArrayBuffers, but GetBinary() also decodes "encoding=base64;" strings.
+        const bool isBinary = val.isBinary() || (val.isString() && 0 == strncmp(val.asCString(), JsValueRef::base64Header, JsValueRef::base64HeaderLen));
+        // GetBinary() decodes a base64 string only up to its first invalid character, so check the whole string first.
+        const auto getBinary = [&](ByteStream& bs) {
+            if (val.isMalformedBase64String() || SUCCESS != val.GetBinary(bs)) {
+                ctx.SetError("Invalid base64 string for property %s", propertyName);
+                return false;
+            }
+            return true;
+        };
 
-        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::BeGuid && val.isString() && !val.isBinary()) {
+        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::BeGuid && val.isString() && !isBinary) {
             BeGuid guid;
             if (guid.FromString(val.asCString()) != SUCCESS) {
                 ctx.SetError("Failed to parse guid from string: %s", val.asCString());
@@ -428,7 +526,8 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
         if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream && val.isString() && !val.isBinary()) {
             return ctx.GetECDb().GetImpl().WithSnappyWriter<ECSqlStatus>([&](SnappyToBlob& writer) {
                 ByteStream bs;
-                val.GetBinary(bs);
+                if (isBinary && !getBinary(bs))
+                    return ECSqlStatus(BE_SQLITE_ERROR);
                 if (SUCCESS != GeomBlobHeader::Compress(bs, writer, bs)) {
                     ctx.SetError("Failed to compress geomstream property (%s)", propertyName);
                     return ECSqlStatus(BE_SQLITE_ERROR);
@@ -437,13 +536,14 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
             });
         }
 
-        if (!val.isBinary()) {
+        if (!isBinary) {
             ctx.SetError("Expected binary/base64 for property %s, got %s", propertyName, val.Stringify().c_str());
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
 
         ByteStream bs;
-        val.GetBinary(bs);
+        if (!getBinary(bs))
+            return ECSqlStatus(BE_SQLITE_ERROR);
         return binder.BindBlob(bs.GetData(), bs.GetSize(), IECSqlBinder::MakeCopy::Yes);
     } else if (type == ECN::PRIMITIVETYPE_DateTime) {
         if (!val.isString()) {
@@ -587,6 +687,10 @@ ECSqlStatus Impl::BindSystemProperty(BindContext& ctx, SystemPropertyMap const& 
             ctx.SetError("Expected id for ECInstanceId property, got %s", val.Stringify().c_str());
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
+        if (val.isString() && !IsHexadecimalOrDecimal(val)) {
+            ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the %s field %s", prop.GetAccessString().c_str(), val.Stringify().c_str());
+            return ECSqlStatus(BE_SQLITE_ERROR);
+        }
         return binder.BindId(val.GetId64<ECInstanceId>());
     }
     case PropertyMap::Type::ECClassId:
@@ -595,13 +699,16 @@ ECSqlStatus Impl::BindSystemProperty(BindContext& ctx, SystemPropertyMap const& 
             ctx.SetError("Expected id for ECClassId property, got %s", val.Stringify().c_str());
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
-        if (ctx.ConvertClassIdsToClassNames() && val.isString() && !IsHexadecimalOrDecimal(val.asString())) {
-            auto classP = ctx.FindClass(val.asString());
-            if (classP == nullptr) {
-                ctx.SetError("Failed to find class with name: %s", val.asCString());
-                return ECSqlStatus(BE_SQLITE_ERROR);
+        if (val.isString() && !IsHexadecimalOrDecimal(val)) {
+            // sourceClassName and targetClassName in JS names are class names.
+            if (ctx.ConvertClassIdsToClassNames() || ctx.UseJsNames()) {
+                auto classP = FindClassByName(ctx, val);
+                if (classP == nullptr)
+                    return ECSqlStatus(BE_SQLITE_ERROR);
+                return binder.BindId(classP->GetId());
             }
-            return binder.BindId(classP->GetId());
+            ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the %s field %s", prop.GetAccessString().c_str(), val.Stringify().c_str());
+            return ECSqlStatus(BE_SQLITE_ERROR);
         }
         return binder.BindId(val.GetId64<ECClassId>());
     }
@@ -689,6 +796,7 @@ ECSqlStatus Impl::BindStructArrayProperty(BindContext& ctx, StructArrayECPropert
     auto& structType = prop.GetStructElementType();
     val.ForEachArrayMember([&](auto index, auto val) {
         if (val.isNull()) {
+            binder.AddArrayElement();
             return false;
         }
         if (!val.isObject()) {
@@ -716,7 +824,7 @@ ECSqlStatus Impl::BindNavigationProperty(BindContext& ctx, NavigationECPropertyC
     }
 
     if (val.isString() || val.isNumeric()) {
-        if (!IsHexadecimalOrDecimal(val.asString())) {
+        if (!IsHexadecimalOrDecimal(val)) {
             ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the ECInstanceId/id field %s", val.Stringify().c_str());
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
@@ -735,6 +843,10 @@ ECSqlStatus Impl::BindNavigationProperty(BindContext& ctx, NavigationECPropertyC
         ctx.SetError("Expected id for navigation property, got %s", id.Stringify().c_str());
         return ECSqlStatus(BE_SQLITE_ERROR);
     }
+    if (id.isString() && !IsHexadecimalOrDecimal(id)) {
+        ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the ECInstanceId/id field %s", id.Stringify().c_str());
+        return ECSqlStatus(BE_SQLITE_ERROR);
+    }
 
     ECClassId classId;
     if (!relClassId.isNull()) {
@@ -743,23 +855,19 @@ ECSqlStatus Impl::BindNavigationProperty(BindContext& ctx, NavigationECPropertyC
             return ECSqlStatus(BE_SQLITE_ERROR);
         }
         if (ctx.UseJsNames()) {
-            auto classP = ctx.FindClass(relClassId.asCString());
-            if (classP == nullptr) {
-                ctx.SetError("Failed to find class with name: %s", relClassId.asCString());
+            auto classP = FindClassByName(ctx, relClassId);
+            if (classP == nullptr)
                 return ECSqlStatus(BE_SQLITE_ERROR);
-            }
             classId = classP->GetId();
         } else {
-            if (relClassId.isString() && !IsHexadecimalOrDecimal(relClassId.asString())) {
+            if (relClassId.isString() && !IsHexadecimalOrDecimal(relClassId)) {
                 if (!ctx.ConvertClassIdsToClassNames()) {
                     ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the RelECClassId field %s", relClassId.Stringify().c_str());
                     return ECSqlStatus(BE_SQLITE_ERROR);
                 }
-                auto classP = ctx.FindClass(relClassId.asCString());
-                if (classP == nullptr) {
-                    ctx.SetError("Failed to find class with name: %s", relClassId.asCString());
+                auto classP = FindClassByName(ctx, relClassId);
+                if (classP == nullptr)
                     return ECSqlStatus(BE_SQLITE_ERROR);
-                }
                 classId = classP->GetId();
             } else {
                 classId = relClassId.GetId64<ECClassId>();
@@ -782,11 +890,9 @@ bool Impl::TryGetECClassId(BindContext& ctx, BeJsConst inst, ECClassId& classId)
                 return false;
             }
 
-            auto classP = ctx.FindClass(className.asString());
-            if (classP == nullptr) {
-                ctx.SetError("Failed to find class with name: %s", className.asCString());
+            auto classP = FindClassByName(ctx, className);
+            if (classP == nullptr)
                 return false;
-            }
             classId = classP->GetId();
         }
 
@@ -798,11 +904,9 @@ bool Impl::TryGetECClassId(BindContext& ctx, BeJsConst inst, ECClassId& classId)
                 return false;
             }
 
-            auto classP = ctx.FindClass(classFullName.asString());
-            if (classP == nullptr) {
-                ctx.SetError("Failed to find class with name: %s", classFullName.asCString());
+            auto classP = FindClassByName(ctx, classFullName);
+            if (classP == nullptr)
                 return false;
-            }
             classId = classP->GetId();
         }
     } else {
@@ -811,16 +915,14 @@ bool Impl::TryGetECClassId(BindContext& ctx, BeJsConst inst, ECClassId& classId)
             ctx.SetError("Expected id for ECClassId property, got %s", idJs.Stringify().c_str());
             return false;
         }
-        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
             if (!ctx.ConvertClassIdsToClassNames()) {
                 ctx.SetError("Value supplied is not a valid decimal or hexadecimal value for the ECClassId field %s", idJs.Stringify().c_str());
                 return false;
             }
-            auto classP = ctx.FindClass(idJs.asString());
-            if (classP == nullptr) {
-                ctx.SetError("Failed to find class with name: %s", idJs.asCString());
+            auto classP = FindClassByName(ctx, idJs);
+            if (classP == nullptr)
                 return false;
-            }
             classId = classP->GetId();
             return true;
         }
@@ -839,7 +941,7 @@ bool Impl::TryGetECInstanceId(BindContext& ctx, BeJsConst inst, ECInstanceId& id
             ctx.SetError("Expected string for id, got %s", name.Stringify().c_str());
             return false;
         }
-        if (!IsHexadecimalOrDecimal(name.asString())) {
+        if (!IsHexadecimalOrDecimal(name)) {
             ctx.SetError("Value supplied is not a valid decimal value %s", name.Stringify().c_str());
             return false;
         }
@@ -850,7 +952,7 @@ bool Impl::TryGetECInstanceId(BindContext& ctx, BeJsConst inst, ECInstanceId& id
             ctx.SetError("Expected id for ECInstanceId property, got %s", idJs.Stringify().c_str());
             return false;
         }
-        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
             ctx.SetError("Value supplied is not a valid decimal or hexadecimal value %s", idJs.Stringify().c_str());
             return false;
         }
@@ -868,7 +970,7 @@ bool Impl::TryGetId(ECInstanceId& instanceId, BeJsConst in, JsFormat jsFmt) cons
         if (!name.isString()) {
             return false;
         }
-        if (name.isString() && !IsHexadecimalOrDecimal(name.asString())) {
+        if (name.isString() && !IsHexadecimalOrDecimal(name)) {
             LOG.errorv("Value supplied is not a valid decimal or hexadecimal value %s", name.Stringify().c_str());
             return false;
         }
@@ -878,7 +980,7 @@ bool Impl::TryGetId(ECInstanceId& instanceId, BeJsConst in, JsFormat jsFmt) cons
         if (!idJs.isNumeric() && !idJs.isString()) {
             return false;
         }
-        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+        if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
             LOG.errorv("Value supplied is not a valid decimal or hexadecimal value %s", idJs.Stringify().c_str());
             return false;
         }
@@ -911,7 +1013,7 @@ bool Impl::TryGetClassId(ECN::ECClassId& classId, BeJsConst in, JsFormat jsFmt, 
         // className has higher priority
         if (in.isStringMember(ECJsonSystemNames::ClassName())) {
             auto name = in[ECJsonSystemNames::ClassName()];
-            auto classP = m_cache.GetECDb().Schemas().FindClass(name.asString());
+            auto classP = FindClassByName(m_cache.GetECDb().Schemas(), name);
             if (classP != nullptr) {
                 classId = classP->GetId();
             }
@@ -919,7 +1021,7 @@ bool Impl::TryGetClassId(ECN::ECClassId& classId, BeJsConst in, JsFormat jsFmt, 
         }
         if (in.isStringMember(ECJsonSystemNames::ClassFullName())) {
             auto name = in[ECJsonSystemNames::ClassFullName()];
-            auto classP = m_cache.GetECDb().Schemas().FindClass(name.asString());
+            auto classP = FindClassByName(m_cache.GetECDb().Schemas(), name);
             if (classP != nullptr) {
                 classId = classP->GetId();
             }
@@ -932,12 +1034,12 @@ bool Impl::TryGetClassId(ECN::ECClassId& classId, BeJsConst in, JsFormat jsFmt, 
     if (!idJs.isNumeric() && !idJs.isString()) {
         return false;
     }
-    if (idJs.isString() && !IsHexadecimalOrDecimal(idJs.asString())) {
+    if (idJs.isString() && !IsHexadecimalOrDecimal(idJs)) {
         if (!convertClassIdsToClassNames) {
             LOG.errorv("Value supplied is not a valid decimal or hexadecimal value %s", idJs.Stringify().c_str());
             return false;
         }
-        auto classP = m_cache.GetECDb().Schemas().FindClass(idJs.asString());
+        auto classP = FindClassByName(m_cache.GetECDb().Schemas(), idJs);
         if (classP == nullptr)
             return false;
         classId = classP->GetId();
@@ -1095,6 +1197,8 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
 
     auto rc = m_cache.WithUpdate(classId, [&](CachedWriteStatement& stmt) {
         ECSqlStatus bindStatus = ECSqlStatus::Success;
+        // Stored values of the struct properties that the instance supplies, whose omitted members are kept.
+        BeJsDocument storedStructs;
         // m_cache.GetECDb().GetInstanceRepository().Read(ECInstanceKey(classId, id), )
         if (options.GetUseIncrementalUpdate()) {
             // bind any properties missing in the provided instance by reading it from db
@@ -1109,6 +1213,11 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
                 param.SetUseClassFullNameInsteadofClassName(options.GetUseJsNames());
                 row.GetJson(param).ForEachProperty([&](auto prop, auto val) {
                     if (inst.hasMember(prop)) {
+                        if (val.isObject() && inst[prop].isObject()) {
+                            auto binder = stmt.FindBinder(prop);
+                            if (binder != nullptr && binder->GetProperty().GetIsStruct())
+                                storedStructs[prop].From(val);
+                        }
                         return FOREACH_CONTINUE
                     }
 
@@ -1141,7 +1250,13 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
                     }
                 }
 
-                bindStatus = BindRootProperty(ctx, binder->GetPropertyMap(), binder->GetBinder(), val);
+                if (val.isObject() && storedStructs.isMember(prop)) {
+                    BeJsDocument merged;
+                    MergeStruct(merged, binder->GetProperty().GetAsStructProperty()->GetType(), storedStructs[prop], val);
+                    bindStatus = BindRootProperty(ctx, binder->GetPropertyMap(), binder->GetBinder(), merged);
+                } else {
+                    bindStatus = BindRootProperty(ctx, binder->GetPropertyMap(), binder->GetBinder(), val);
+                }
                 if (!bindStatus.IsSuccess()) {
                     return FOREACH_ABORT;
                 }
