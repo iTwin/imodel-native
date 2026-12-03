@@ -461,9 +461,12 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
     // Always populate a valid category so Reader::Get(egOp, geomParams) never calls
     // DgnSubCategory::QueryCategoryId (which uses a cached ECSQL statement and risks deadlock).
     // For part-local streams (where categoryId is invalid) a sentinel ID suffices because we only
-    // read subCategoryId / geometryClass and never call Resolve().
+    // read subCategoryId / geometryClass and never call Resolve(). GeometryPart streams don't persist
+    // a sub-category, so leave it unset there; part entries then inherit the instance's sub-category.
     Render::GeometryParams geomParams;
     geomParams.SetCategoryId(categoryId.IsValid() ? categoryId : DgnCategoryId(1ULL));
+    if (!categoryId.IsValid())
+        geomParams.SetSubCategoryId(DgnSubCategoryId());
 
     DRange3d currentSubRange = DRange3d::NullRange();
     bool hasCurrentSubRange = false;
@@ -552,7 +555,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 GeometryEntry inst;
                 inst.m_kind = EntryKind::PartInstance;
                 inst.m_partIndex = partIdx;
-                inst.m_subCategoryId = geomParams.GetSubCategoryId().GetValue();
+                inst.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 inst.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
                 inst.m_transform = Transform::FromProduct(baseTransform, partToElem);
                 inst.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
@@ -583,7 +586,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 {
                 GeometryEntry entry;
                 entry.m_kind = EntryKind::BRepEntity;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValue();
+                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
                 entry.m_transform = baseTransform;
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
@@ -606,7 +609,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 // which would access DgnDb fonts/caches. Record non-mathematical metadata cleanly.
                 GeometryEntry entry;
                 entry.m_kind = EntryKind::TextString;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValue();
+                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (hasCurrentSubRange)
@@ -620,7 +623,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 {
                 GeometryEntry entry;
                 entry.m_kind = EntryKind::Image;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValue();
+                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (hasCurrentSubRange)
@@ -669,7 +672,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                     }
 
                 GeometryEntry entry;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValue();
+                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (!ClassifyAndPackIGeometry(igeom, baseTransform, is2d, entry, err))

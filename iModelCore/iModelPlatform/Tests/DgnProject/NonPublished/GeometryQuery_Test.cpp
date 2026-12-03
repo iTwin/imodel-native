@@ -141,13 +141,38 @@ TEST_F(GeometryQueryTests, ExperimentalGateAndWorkerExclusion)
     EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT ST_AsText(ST_GeomFromText('POINT(1 2)')) FROM BisCore.Subject LIMIT 1"));
     EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT iModel_is_solid(NULL) FROM BisCore.Subject LIMIT 1"));
     EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT Name FROM GeomVLib.Capabilities(NULL)"));
+    EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt WHERE rt.ECInstanceId MATCH iModel_spatial_overlap_aabb_xy(iModel_bbox(0, 0, 0, 2, 2, 2))"));
+    EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt WHERE rt.ECInstanceId MATCH iModel_spatial_distance_aabb(iModel_bbox(0, 0, 0, 2, 2, 2))"));
     }
 
-    // 2. Existing iModel_bbox / iModel_point functions remain unaffected when gate is OFF.
+    // 2. Existing iModel_bbox / iModel_point / iModel_spatial_overlap_aabb functions remain unaffected when gate is OFF.
     {
     ECSqlStatement stmt;
     EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT iModel_bbox(0, 0, 0, 1, 1, 1) FROM BisCore.Subject LIMIT 1"));
     EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+
+    ECSqlStatement legacyMatch;
+    ASSERT_EQ(ECSqlStatus::Success, legacyMatch.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt WHERE rt.ECInstanceId MATCH iModel_spatial_overlap_aabb(iModel_bbox(0, 0, 0, 2, 2, 2))"));
+    bool foundLegacy = false;
+    while (BE_SQLITE_ROW == legacyMatch.Step())
+        foundLegacy = foundLegacy || (boxId == legacyMatch.GetValueId<DgnElementId>(0));
+    EXPECT_TRUE(foundLegacy);
+    }
+
+    // 2b. The new XY R-tree matcher prepares and runs once experimental features are enabled.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt "
+        "WHERE rt.ECInstanceId MATCH iModel_spatial_overlap_aabb_xy(iModel_bbox(0, 0, 100, 2, 2, 101)) "
+        "ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
+    bool foundXy = false;
+    while (BE_SQLITE_ROW == stmt.Step())
+        foundXy = foundXy || (boxId == stmt.GetValueId<DgnElementId>(0));
+    EXPECT_TRUE(foundXy);
     }
 
     // 3. Per-statement ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES enables both TVFs and functions.
@@ -352,6 +377,59 @@ TEST_F(GeometryQueryTests, Ogc2dVs3dSemanticsAndMixedZError)
     }
 
 //---------------------------------------------------------------------------------------
+// ST_Contains/ST_Within must not reject on the placement range, which for a rotated
+// placement is looser than the exact geometry extent.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, ContainsIgnoresLoosePlacementRange)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    DgnElementId square = InsertRectangleElement(*model, GetDefaultCategoryId(), 0, 0, 10, 10, 0);
+    ASSERT_TRUE(square.IsValid());
+
+    // Local triangle (-3,-3),(3,-3),(0,0) yawed 45 degrees at (5,9): its world vertices stay within
+    // y <= 9, but the rotated element-aligned box spans y up to ~11.12, outside the square.
+    auto triangleElem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    ASSERT_TRUE(triangleElem.IsValid());
+    GeometryBuilderPtr builder = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::From(5, 9, 0), YawPitchRollAngles::FromDegrees(45, 0, 0));
+    bvector<DPoint3d> triangle = {DPoint3d::From(-3, -3, 0), DPoint3d::From(3, -3, 0), DPoint3d::From(0, 0, 0), DPoint3d::From(-3, -3, 0)};
+    CurveVectorPtr trianglePolygon = CurveVector::CreateLinear(triangle, CurveVector::BOUNDARY_TYPE_Outer);
+    ASSERT_TRUE(trianglePolygon.IsValid() && builder->Append(*trianglePolygon));
+    ASSERT_EQ(SUCCESS, builder->Finish(*triangleElem->ToGeometrySourceP()));
+    auto insertedTriangle = m_db->Elements().Insert(*triangleElem);
+    ASSERT_TRUE(insertedTriangle.IsValid());
+    DgnElementId rotatedTriangle = insertedTriangle->GetElementId();
+    m_db->SaveChanges();
+
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Contains(a.Geometry, b.Geometry), ST_Within(b.Geometry, a.Geometry), ST_Contains(b.Geometry, a.Geometry), "
+        "       a.BBox, b.BBox "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b"));
+    stmt.BindId(1, square);
+    stmt.BindId(2, rotatedTriangle);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(1, stmt.GetValueInt(0));
+    EXPECT_EQ(1, stmt.GetValueInt(1));
+    EXPECT_EQ(0, stmt.GetValueInt(2));
+
+    // Precondition for the regression: the triangle's placement range extends beyond the square's.
+    int squareBoxBytes = 0;
+    int triangleBoxBytes = 0;
+    void const* squareBoxBlob = stmt.GetValueBlob(3, &squareBoxBytes);
+    void const* triangleBoxBlob = stmt.GetValueBlob(4, &triangleBoxBytes);
+    ASSERT_TRUE(squareBoxBlob != nullptr && squareBoxBytes == static_cast<int>(sizeof(DRange3d)));
+    ASSERT_TRUE(triangleBoxBlob != nullptr && triangleBoxBytes == static_cast<int>(sizeof(DRange3d)));
+    DRange3d squareBox = *static_cast<DRange3dCP>(squareBoxBlob);
+    DRange3d triangleBox = *static_cast<DRange3dCP>(triangleBoxBlob);
+    EXPECT_GT(triangleBox.high.y, squareBox.high.y + 1.0);
+    }
+
+//---------------------------------------------------------------------------------------
 // Strict native engineering solids: volume, surface area, solid distance/intersects/dwithin,
 // containment vs touching, open mesh rejection, multi-solid volume rejection, explicit conversions.
 // @bsimethod
@@ -446,6 +524,79 @@ TEST_F(GeometryQueryTests, StrictNativeSolidsAndExplicitConversions)
     }
 
 //---------------------------------------------------------------------------------------
+// iModel_to_ogc('exact') expands GeometryPart instances into query space and assigns an OGC
+// root type, so part-based and multi-entry elements can be exported and inspected.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, ToOgcExactExpandsPartsAndAssignsRootType)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    // Unit-square polygon part placed at (0,0,0) and (5,0,0).
+    GeometryBuilderPtr partBuilder = GeometryBuilder::CreateGeometryPart(*m_db, true);
+    CurveVectorPtr unitSquare = CurveVector::CreateRectangle(0, 0, 1, 1, 0, CurveVector::BOUNDARY_TYPE_Outer);
+    ASSERT_TRUE(unitSquare.IsValid() && partBuilder->Append(*unitSquare));
+    DgnGeometryPartPtr part = DgnGeometryPart::Create(m_db->GetDictionaryModel(), "UnitSquarePart");
+    ASSERT_EQ(SUCCESS, partBuilder->Finish(*part));
+    ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*part).IsValid());
+
+    auto partHostElem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    ASSERT_TRUE(partHostElem.IsValid());
+    GeometryBuilderPtr hostBuilder = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(hostBuilder->Append(part->GetId(), DPoint3d::From(0, 0, 0)));
+    ASSERT_TRUE(hostBuilder->Append(part->GetId(), DPoint3d::From(5, 0, 0)));
+    ASSERT_EQ(SUCCESS, hostBuilder->Finish(*partHostElem->ToGeometrySourceP()));
+    auto insertedHost = m_db->Elements().Insert(*partHostElem);
+    ASSERT_TRUE(insertedHost.IsValid());
+    DgnElementId partHost = insertedHost->GetElementId();
+
+    // Element with two lossless entries of different OGC types and no parts.
+    auto mixedElem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    ASSERT_TRUE(mixedElem.IsValid());
+    GeometryBuilderPtr mixedBuilder = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ICurvePrimitivePtr segment = ICurvePrimitive::CreateLine(DSegment3d::From(DPoint3d::From(0, 3, 0), DPoint3d::From(2, 3, 0)));
+    CurveVectorPtr rectangle = CurveVector::CreateRectangle(0, 4, 2, 6, 0, CurveVector::BOUNDARY_TYPE_Outer);
+    ASSERT_TRUE(segment.IsValid() && mixedBuilder->Append(*segment));
+    ASSERT_TRUE(rectangle.IsValid() && mixedBuilder->Append(*rectangle));
+    ASSERT_EQ(SUCCESS, mixedBuilder->Finish(*mixedElem->ToGeometrySourceP()));
+    auto insertedMixed = m_db->Elements().Insert(*mixedElem);
+    ASSERT_TRUE(insertedMixed.IsValid());
+    DgnElementId mixed = insertedMixed->GetElementId();
+
+    // Probes inside the translated second part instance and in the gap between both instances.
+    DgnElementId insideSecond = InsertRectangleElement(*model, GetDefaultCategoryId(), 5.25, 0.25, 5.75, 0.75, 0);
+    DgnElementId inGap = InsertRectangleElement(*model, GetDefaultCategoryId(), 2.25, 0.25, 2.75, 0.75, 0);
+    ASSERT_TRUE(insideSecond.IsValid() && inGap.IsValid());
+    m_db->SaveChanges();
+
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_GeometryType(iModel_to_ogc(h.Geometry, 'exact')), "
+        "       ST_AsText(iModel_to_ogc(h.Geometry, 'exact')), "
+        "       ST_Area(iModel_to_ogc(h.Geometry, 'exact')), "
+        "       ST_Contains(iModel_to_ogc(h.Geometry, 'exact'), p.Geometry), "
+        "       ST_Contains(iModel_to_ogc(h.Geometry, 'exact'), q.Geometry), "
+        "       ST_GeometryType(iModel_to_ogc(m.Geometry, 'exact')), "
+        "       ST_AsText(iModel_to_ogc(m.Geometry, 'exact')) "
+        "FROM GeomVLib.ElementGeometry(?) h, GeomVLib.ElementGeometry(?) p, GeomVLib.ElementGeometry(?) q, GeomVLib.ElementGeometry(?) m"));
+    stmt.BindId(1, partHost);
+    stmt.BindId(2, insideSecond);
+    stmt.BindId(3, inGap);
+    stmt.BindId(4, mixed);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_STREQ("ST_MultiPolygon", stmt.GetValueText(0));
+    EXPECT_TRUE(Utf8String(stmt.GetValueText(1)).StartsWith("MULTIPOLYGON Z ("));
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(2), 1e-9);
+    EXPECT_EQ(1, stmt.GetValueInt(3));
+    EXPECT_EQ(0, stmt.GetValueInt(4));
+    EXPECT_STREQ("ST_GeometryCollection", stmt.GetValueText(5));
+    EXPECT_TRUE(Utf8String(stmt.GetValueText(6)).StartsWith("GEOMETRYCOLLECTION Z ("));
+    }
+
+//---------------------------------------------------------------------------------------
 // GeometryEntries with repeated & rotated GeometryParts, IGeometry output, and
 // ElementGeometry NULL/non-geometric join semantics.
 // @bsimethod
@@ -466,10 +617,17 @@ TEST_F(GeometryQueryTests, GeometryEntriesWithRepeatedPartsAndNullJoins)
     ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*part).IsValid());
     DgnGeometryPartId partId = part->GetId();
 
-    // Place the same part twice at two distinct positions (0,0,0) and (10,0,0) with 90-degree yaw rotation.
+    // Place the same part twice at two distinct positions (0,0,0) and (10,0,0) with 90-degree yaw rotation;
+    // the second occurrence uses a non-default sub-category that its part entries must inherit.
+    DgnSubCategory trimSubCategory(DgnSubCategory::CreateParams(*m_db, GetDefaultCategoryId(), "ValveTrim", DgnSubCategory::Appearance()));
+    DgnSubCategoryCPtr insertedTrim = trimSubCategory.Insert();
+    ASSERT_TRUE(insertedTrim.IsValid());
+    DgnSubCategoryId const expectedSubCategories[] = {DgnCategory::GetDefaultSubCategoryId(GetDefaultCategoryId()), insertedTrim->GetSubCategoryId()};
+
     auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
     GeometryBuilderPtr builder = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
     ASSERT_TRUE(builder->Append(partId, DPoint3d::From(0, 0, 0)));
+    ASSERT_TRUE(builder->Append(insertedTrim->GetSubCategoryId()));
     ASSERT_TRUE(builder->Append(partId, DPoint3d::From(10, 0, 0), YawPitchRollAngles::FromDegrees(90.0, 0.0, 0.0)));
     ASSERT_EQ(SUCCESS, builder->Finish(*elem->ToGeometrySourceP()));
     auto inserted = m_db->Elements().Insert(*elem);
@@ -477,11 +635,12 @@ TEST_F(GeometryQueryTests, GeometryEntriesWithRepeatedPartsAndNullJoins)
     DgnElementId multiPartElemId = inserted->GetElementId();
     m_db->SaveChanges();
 
-    // GeometryEntries yields 2 occurrences referencing the same PartId, each with volume=1 and non-null IGeometry.
+    // GeometryEntries yields 2 occurrences referencing the same PartId, each with volume=1, non-null IGeometry,
+    // and the sub-category of its own part instance.
     {
     ECSqlStatement stmt;
     ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
-        "SELECT p.EntryPath, p.NativeType, p.PartId, iModel_volume(p.Geometry), p.IGeometry "
+        "SELECT p.EntryPath, p.NativeType, p.PartId, iModel_volume(p.Geometry), p.IGeometry, p.SubCategoryId "
         "FROM GeomVLib.GeometryEntries(?) p ORDER BY p.EntryPath"));
     stmt.BindId(1, multiPartElemId);
     int rows = 0;
@@ -491,6 +650,8 @@ TEST_F(GeometryQueryTests, GeometryEntriesWithRepeatedPartsAndNullJoins)
         EXPECT_EQ(partId, stmt.GetValueId<DgnGeometryPartId>(2));
         EXPECT_NEAR(1.0, stmt.GetValueDouble(3), 1e-6);
         EXPECT_FALSE(stmt.IsValueNull(4));
+        if (rows < 2)
+            EXPECT_EQ(expectedSubCategories[rows], stmt.GetValueId<DgnSubCategoryId>(5));
         ++rows;
         }
     EXPECT_EQ(2, rows);
@@ -709,12 +870,14 @@ TEST_F(GeometryQueryTests, InterruptReturnsError)
     ASSERT_EQ(ECSqlStatus::Success, activeStmt.Prepare(*m_db, "SELECT Name FROM GeomVLib.Capabilities(NULL)"));
     ASSERT_EQ(BE_SQLITE_ROW, activeStmt.Step());
 
-    m_db->Interrupt();
-    EXPECT_TRUE(m_db->IsInterrupted());
-
+    // Prepare before interrupting: ECSQL class resolution may run schema SQL, which the interrupt would abort.
     ECSqlStatement stmt;
     ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
         "SELECT ST_Distance(ST_GeomFromText('POINT(0 0)'), ST_GeomFromText('POINT(3 4)')) FROM BisCore.Subject LIMIT 1"));
+
+    m_db->Interrupt();
+    EXPECT_TRUE(m_db->IsInterrupted());
+
     DbResult res = stmt.Step();
     EXPECT_EQ(BE_SQLITE_INTERRUPT, res);
 

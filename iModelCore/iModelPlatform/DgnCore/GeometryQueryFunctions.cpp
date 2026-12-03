@@ -1211,7 +1211,7 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"iModel_tessellate",      "function", "(geom, chordTolerance)",                     "Explicit boundary tessellation of solids, surfaces, or BReps into Polyface meshes.", "explicit_tolerance", "experimental"},
         {"iModel_is_solid",        "function", "(geom)",                                     "Returns 1 iff value represents valid closed solid(s) supported by native solid operations.", "exact", "experimental"},
         {"iModel_volume",          "function", "(geom)",                                     "Strict closed-solid volume for a single validated solid (errors on open meshes or multi-solid unions).", "exact", "experimental"},
-        {"iModel_surface_area",    "function", "(geom)",                                     "Strict true 3D surface area of validated closed solid(s) or surface entries.", "exact", "experimental"},
+        {"iModel_surface_area",    "function", "(geom)",                                     "True 3D surface area of a single solid, mesh, surface, or closed planar region entry (solid closure not required; errors on multi-entry values).", "exact", "experimental"},
         {"iModel_solid_intersects","function", "(geomA, geomB)",                             "Strict occupied-solid intersection including touching and containment.", "exact", "experimental"},
         {"iModel_solid_distance",  "function", "(geomA, geomB)",                             "Strict occupied-solid distance (0 when overlapping, touching, or contained).", "exact", "experimental"},
         {"iModel_solid_dwithin",   "function", "(geomA, geomB, clearance)",                  "Strict occupied-solid clearance check (solid distance <= clearance).", "exact", "experimental"},
@@ -1297,6 +1297,7 @@ void RegisterGeometryQueryExtensions(DgnDbR db)
     for (RTreeMatchFunction* matchFunc : s_matchFuncs)
         {
         db.AddRTreeMatchFunction(*matchFunc);
+        expFuncs.Add(matchFunc->GetName());
         workerExcluded.Add(matchFunc->GetName());
         }
 

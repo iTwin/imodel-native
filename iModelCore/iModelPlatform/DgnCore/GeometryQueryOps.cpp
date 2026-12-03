@@ -1084,6 +1084,66 @@ bool AssociateFrame(GeometryQueryValue const& input, Utf8StringCR frameIdStr, Ge
     return true;
     }
 
+//---------------------------------------------------------------------------------------
+// Copies a lossless OGC entry (Point/MultiPoint/LineString/Polygon) into query space,
+// applying its GeometryPart instance transform.
+//---------------------------------------------------------------------------------------
+static bool AppendQuerySpaceOgcEntry(ResolvedEntryRef const& ref, bvector<GeometryEntry>& outEntries, Utf8StringR err)
+    {
+    IGeometryPtr g = ref.m_entry->GetGeometry();
+    if (!g.IsValid())
+        {
+        err = "Unreadable geometry entry during iModel_to_ogc.";
+        return false;
+        }
+    if (ref.m_isPart && !ref.m_transform.IsIdentity())
+        {
+        g = g->Clone();
+        if (!g.IsValid() || !g->TryTransformInPlace(ref.m_transform))
+            {
+            err = "Failed to transform part entry geometry.";
+            return false;
+            }
+        }
+    GeometryEntry copy = *ref.m_entry->m_source;
+    copy.m_transform = Transform::FromIdentity();
+    copy.m_payload.clear();
+    BentleyGeometryFlatBuffer::GeometryToBytes(*g, copy.m_payload);
+    DRange3d r;
+    if (g->TryGetRange(r) && !r.IsNull())
+        {
+        copy.m_subRange = r;
+        copy.m_hasSubRange = true;
+        }
+    outEntries.push_back(std::move(copy));
+    return true;
+    }
+
+//---------------------------------------------------------------------------------------
+// Same root type WriteWkt/WriteWkb infer for a value without an explicit OGC root type.
+//---------------------------------------------------------------------------------------
+static OgcType InferOgcRootType(bvector<GeometryEntry> const& entries)
+    {
+    if (entries.empty())
+        return OgcType::GeometryCollection;
+    if (entries.size() == 1)
+        return entries[0].m_ogcType;
+    bool allPoints = true, allLines = true, allPolys = true;
+    for (GeometryEntry const& e : entries)
+        {
+        allPoints = allPoints && (e.m_kind == EntryKind::Point);
+        allLines  = allLines  && (e.m_kind == EntryKind::LineString);
+        allPolys  = allPolys  && (e.m_kind == EntryKind::Polygon);
+        }
+    if (allPoints)
+        return OgcType::MultiPoint;
+    if (allLines)
+        return OgcType::MultiLineString;
+    if (allPolys)
+        return OgcType::MultiPolygon;
+    return OgcType::GeometryCollection;
+    }
+
 bool ConvertToOgc(
     PreparedGeometry const& input,
     Utf8StringCR representation,
@@ -1099,40 +1159,37 @@ bool ConvertToOgc(
     if (rep == "footprint")
         return ComputeFootprint(input, chordTolerance, outValue, isInterrupted, err);
 
-    if (rep == "exact" || rep == "lossless")
-        {
-        // Verify strictly that every entry is already lossless OGC without approximating anything.
-        bvector<OgcAtom> atoms;
-        if (!ExtractOgcAtoms(input, "iModel_to_ogc('exact')", atoms, isInterrupted, err))
-            return false;
-        outValue = input.m_value;
-        outValue.m_sourceKind = SourceKind::Ogc;
-        outValue.RecomputeFlagsAndBBox();
-        return true;
-        }
-
-    if (rep != "linearize" && rep != "linear")
+    bool const exact = (rep == "exact" || rep == "lossless");
+    if (!exact && rep != "linearize" && rep != "linear")
         {
         err.Sprintf("Unsupported iModel_to_ogc representation '%s'. Supported: 'exact', 'linearize', 'footprint'.", representation.c_str());
         return false;
         }
 
-    if (!IsFinitePositive(chordTolerance))
+    if (exact)
+        {
+        // Verify strictly that every entry is already lossless OGC without approximating anything.
+        bvector<OgcAtom> atoms;
+        if (!ExtractOgcAtoms(input, "iModel_to_ogc('exact')", atoms, isInterrupted, err))
+            return false;
+        }
+    else if (!IsFinitePositive(chordTolerance))
         {
         err = "iModel_to_ogc('linearize') requires a finite positive chordTolerance.";
         return false;
         }
 
+    // Both representations expand GeometryPart instances into query-space entries, since OGC values cannot reference parts.
     outValue = GeometryQueryValue();
     outValue.m_frame = input.m_value.m_frame;
     outValue.m_coordDim = input.m_value.m_coordDim;
     outValue.m_sourceKind = SourceKind::Ogc;
-    outValue.m_approximationTolerance = chordTolerance;
+    outValue.m_approximationTolerance = exact ? input.m_value.m_approximationTolerance : chordTolerance;
 
     if (input.m_value.m_isEmpty)
         {
-        outValue.m_isEmpty = true;
         outValue.m_ogcRootType = input.m_value.m_ogcRootType;
+        outValue.RecomputeFlagsAndBBox();
         return true;
         }
 
@@ -1140,8 +1197,12 @@ bool ConvertToOgc(
     if (!CollectResolvedEntries(input, refs, isInterrupted, err))
         return false;
 
-    IFacetOptionsPtr strokeOpts = IFacetOptions::CreateForCurves();
-    strokeOpts->SetChordTolerance(chordTolerance);
+    IFacetOptionsPtr strokeOpts;
+    if (!exact)
+        {
+        strokeOpts = IFacetOptions::CreateForCurves();
+        strokeOpts->SetChordTolerance(chordTolerance);
+        }
 
     for (ResolvedEntryRef const& ref : refs)
         {
@@ -1150,32 +1211,12 @@ bool ConvertToOgc(
         EntryKind kind = ref.m_entry->m_source->m_kind;
         if (kind == EntryKind::Point || kind == EntryKind::MultiPoint || kind == EntryKind::LineString || kind == EntryKind::Polygon)
             {
-            IGeometryPtr g = ref.m_entry->GetGeometry();
-            if (!g.IsValid())
-                {
-                err = "Unreadable geometry entry during iModel_to_ogc.";
+            if (!AppendQuerySpaceOgcEntry(ref, outValue.m_entries, err))
                 return false;
-                }
-            if (ref.m_isPart && !ref.m_transform.IsIdentity())
-                {
-                g = g->Clone();
-                g->TryTransformInPlace(ref.m_transform);
-                }
-            GeometryEntry copy = *ref.m_entry->m_source;
-            copy.m_transform = Transform::FromIdentity();
-            copy.m_payload.clear();
-            BentleyGeometryFlatBuffer::GeometryToBytes(*g, copy.m_payload);
-            DRange3d r;
-            if (g->TryGetRange(r) && !r.IsNull())
-                {
-                copy.m_subRange = r;
-                copy.m_hasSubRange = true;
-                }
-            outValue.m_entries.push_back(std::move(copy));
             continue;
             }
 
-        if (kind == EntryKind::CurvePrimitive || kind == EntryKind::CurveVector)
+        if (!exact && (kind == EntryKind::CurvePrimitive || kind == EntryKind::CurveVector))
             {
             IGeometryPtr g = ref.m_entry->GetGeometry();
             if (!g.IsValid())
@@ -1222,11 +1263,13 @@ bool ConvertToOgc(
             continue;
             }
 
-        err.Sprintf("iModel_to_ogc('linearize') cannot convert %s; use iModel_footprint or iModel_tessellate explicitly.", EntryKindToString(kind));
+        err.Sprintf("iModel_to_ogc('%s') cannot convert %s; use iModel_footprint or iModel_tessellate explicitly.", exact ? "exact" : "linearize", EntryKindToString(kind));
         return false;
         }
 
-    if (outValue.m_entries.size() == 1)
+    if (exact)
+        outValue.m_ogcRootType = (input.m_value.m_ogcRootType != OgcType::None) ? input.m_value.m_ogcRootType : InferOgcRootType(outValue.m_entries);
+    else if (outValue.m_entries.size() == 1)
         outValue.m_ogcRootType = outValue.m_entries[0].m_ogcType;
     else if (outValue.m_entries.size() > 1)
         outValue.m_ogcRootType = OgcType::GeometryCollection;
@@ -1764,15 +1807,16 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
     if (atomsA.empty() || atomsB.empty())
         return true;
 
-    // Quick XY bbox containment reject.
-    if (a.m_value.m_hasBBox && b.m_value.m_hasBBox)
-        {
-        DRange3dCR ba = a.m_value.m_bbox;
-        DRange3dCR bb = b.m_value.m_bbox;
-        if (bb.low.x < ba.low.x - kGeomEps || bb.high.x > ba.high.x + kGeomEps
-            || bb.low.y < ba.low.y - kGeomEps || bb.high.y > ba.high.y + kGeomEps)
-            return true;
-        }
+    // Quick XY reject on exact atom extents (m_value.m_bbox may be a looser placement range).
+    DRange3d boxA = DRange3d::NullRange();
+    DRange3d boxB = DRange3d::NullRange();
+    for (OgcAtom const& ga : atomsA)
+        boxA.Extend(ga.m_box);
+    for (OgcAtom const& gb : atomsB)
+        boxB.Extend(gb.m_box);
+    if (boxB.low.x < boxA.low.x - kGeomEps || boxB.high.x > boxA.high.x + kGeomEps
+        || boxB.low.y < boxA.low.y - kGeomEps || boxB.high.y > boxA.high.y + kGeomEps)
+        return true;
 
     // Check every atom of B against A:
     // 1. Every point of B must lie inside or on boundary of A.
