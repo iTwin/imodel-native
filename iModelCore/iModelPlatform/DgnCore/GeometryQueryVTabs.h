@@ -16,7 +16,7 @@ namespace GeometryQuery {
 //! - GeomVLib.Candidates3d(queryRangeOrGeometry, distance)
 //! - GeomVLib.Candidates2d(queryRangeOrGeometry, distance)
 //! - GeomVLib.Nearest3d(queryGeometry, k [, excludeElementId [, modelId]])
-//! - GeomVLib.Capabilities()
+//! - GeomVLib.Capabilities(kindFilter)
 void RegisterGeometryQueryVTabs(DgnDbR db);
 
 } // namespace GeometryQuery

@@ -11,7 +11,7 @@ BEGIN_BENTLEY_DGN_NAMESPACE
 namespace GeometryQuery {
 
 //=======================================================================================
-// Queryable capability metadata surfaced by GeomVLib.Capabilities().
+// Queryable capability metadata surfaced by GeomVLib.Capabilities(kindFilter).
 //=======================================================================================
 struct CapabilityEntry
 {

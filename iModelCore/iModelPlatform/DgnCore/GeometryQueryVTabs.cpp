@@ -284,8 +284,14 @@ struct ElementGeometryModule final : BeSQLite::EC::ECDbModule
                     case Columns::BBox:
                         if (!m_meta.m_hasPlacement || m_meta.m_placementRange.IsNull())
                             ctx.SetResultNull();
-                        else
+                        else if (m_meta.m_frame.m_kind == FrameKind::Spatial3d)
                             ctx.SetResultBlob(&m_meta.m_placementRange, static_cast<int>(sizeof(DRange3d)), CopyData::Yes);
+                        else
+                            {
+                            bvector<Byte> framedBBox;
+                            GeometryQueryValue::SerializeFramedBBox(m_meta.m_frame, m_meta.m_placementRange, framedBBox);
+                            ctx.SetResultBlob(framedBBox.data(), static_cast<int>(framedBBox.size()), CopyData::Yes);
+                            }
                         return BE_SQLITE_OK;
 
                     case Columns::Geometry:
@@ -2005,8 +2011,9 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
 };
 
 //=======================================================================================
-// 6. GeomVLib.Capabilities()
+// 6. GeomVLib.Capabilities(kindFilter)
 //    - Queryable capability matrix of all registered geometry functions, TVFs, and R-tree matches.
+//    - Accepts NULL, '', or 'all' for all entries, or a kind filter ('tvf', 'function', 'rtree_match').
 //=======================================================================================
 struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
 {
@@ -2024,37 +2031,75 @@ struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
                 Semantics           = 3,
                 ApproximationPolicy = 4,
                 Status              = 5,
+                InputFilter         = 6, // HIDDEN
             };
 
             bvector<CapabilityEntry> const& m_caps;
+            bvector<size_t>                 m_matchingIndices;
             size_t                          m_index = 0;
+            EchoedArg                       m_inputFilter;
 
             explicit Cursor(Table& vt) : ECDbCursor(vt), m_caps(GetCapabilities()) {}
 
-            bool Eof() final {return m_index >= m_caps.size();}
+            bool Eof() final {return m_index >= m_matchingIndices.size();}
 
             DbResult Next() final
                 {
-                if (m_index < m_caps.size())
+                if (m_index < m_matchingIndices.size())
                     ++m_index;
                 return BE_SQLITE_OK;
                 }
 
             DbResult GetRowId(int64_t& rowId) final
                 {
-                rowId = static_cast<int64_t>(m_index + 1);
+                rowId = static_cast<int64_t>(m_matchingIndices[m_index] + 1);
                 return BE_SQLITE_OK;
                 }
 
             DbResult Filter(int idxNum, const char* idxStr, int argc, DbValue* argv) final
                 {
+                m_matchingIndices.clear();
                 m_index = 0;
+                m_inputFilter.Clear();
+
+                Utf8String filter;
+                if ((idxNum & 1) != 0 && argc >= 1)
+                    {
+                    m_inputFilter.Assign(argv[0]);
+                    if (!argv[0].IsNull())
+                        {
+                        if (argv[0].GetValueType() != DbValueType::TextVal)
+                            {
+                            GetTable().SetError("GeomVLib.Capabilities(kindFilter) filter must be NULL or a string ('tvf', 'function', 'rtree_match', or 'all').");
+                            return BE_SQLITE_ERROR;
+                            }
+                        Utf8CP raw = argv[0].GetValueText();
+                        if (raw != nullptr)
+                            {
+                            filter = raw;
+                            filter.Trim();
+                            }
+                        }
+                    }
+
+                bool const includeAll = filter.empty() || filter.EqualsIAscii("all");
+                m_matchingIndices.reserve(m_caps.size());
+                for (size_t i = 0; i < m_caps.size(); ++i)
+                    {
+                    if (includeAll || Utf8String(m_caps[i].m_kind).EqualsIAscii(filter.c_str()))
+                        m_matchingIndices.push_back(i);
+                    }
                 return BE_SQLITE_OK;
                 }
 
             DbResult GetColumn(int i, Context& ctx) final
                 {
-                CapabilityEntry const& e = m_caps[m_index];
+                if (static_cast<Columns>(i) == Columns::InputFilter)
+                    {
+                    m_inputFilter.Emit(ctx);
+                    return BE_SQLITE_OK;
+                    }
+                CapabilityEntry const& e = m_caps[m_matchingIndices[m_index]];
                 Utf8CP text = "";
                 switch (static_cast<Columns>(i))
                     {
@@ -2064,6 +2109,7 @@ struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
                     case Columns::Semantics:           text = e.m_semantics; break;
                     case Columns::ApproximationPolicy: text = e.m_approximationPolicy; break;
                     case Columns::Status:              text = e.m_status; break;
+                    case Columns::InputFilter:         break;
                     }
                 ctx.SetResultText(text, static_cast<int>(strlen(text)), CopyData::No);
                 return BE_SQLITE_OK;
@@ -2080,6 +2126,27 @@ struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
 
         DbResult BestIndex(IndexInfo& indexInfo) final
             {
+            int filterIdx = -1;
+            for (int i = 0; i < indexInfo.GetConstraintCount(); ++i)
+                {
+                auto pConstraint = indexInfo.GetConstraint(i);
+                if (!pConstraint->IsUsable() || pConstraint->GetOp() != IndexInfo::Operator::EQ)
+                    continue;
+                if (pConstraint->GetColumn() == static_cast<int>(Cursor::Columns::InputFilter) && filterIdx < 0)
+                    filterIdx = i;
+                }
+
+            if (filterIdx >= 0)
+                {
+                indexInfo.GetConstraintUsage(filterIdx)->SetArgvIndex(1);
+                indexInfo.GetConstraintUsage(filterIdx)->SetOmit(true);
+                indexInfo.SetIdxNum(1);
+                }
+            else
+                {
+                indexInfo.SetIdxNum(0);
+                }
+
             indexInfo.SetEstimatedCost(10.0);
             indexInfo.SetEstimatedRows(static_cast<int64_t>(GetCapabilities().size()));
             return BE_SQLITE_OK;
@@ -2090,7 +2157,7 @@ struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
         : ECDbModule(
             db,
             NAME,
-            "CREATE TABLE x(Name, Kind, Signature, Semantics, ApproximationPolicy, Status)",
+            "CREATE TABLE x(Name, Kind, Signature, Semantics, ApproximationPolicy, Status, InputFilter HIDDEN)",
             R"xml(<?xml version="1.0" encoding="utf-8" ?>
             <ECSchema schemaName="GeomVLib" alias="GeomVLib" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
                 <ECSchemaReference name="ECDbVirtual" version="01.00.00" alias="ecdbvir" />

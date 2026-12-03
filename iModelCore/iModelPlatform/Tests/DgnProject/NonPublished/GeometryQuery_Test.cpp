@@ -140,7 +140,7 @@ TEST_F(GeometryQueryTests, ExperimentalGateAndWorkerExclusion)
     EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT g.ElementId FROM GeomVLib.ElementGeometry(?) g"));
     EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT ST_AsText(ST_GeomFromText('POINT(1 2)')) FROM BisCore.Subject LIMIT 1"));
     EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT iModel_is_solid(NULL) FROM BisCore.Subject LIMIT 1"));
-    EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT Name FROM GeomVLib.Capabilities()"));
+    EXPECT_NE(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT Name FROM GeomVLib.Capabilities(NULL)"));
     }
 
     // 2. Existing iModel_bbox / iModel_point functions remain unaffected when gate is OFF.
@@ -166,20 +166,26 @@ TEST_F(GeometryQueryTests, ExperimentalGateAndWorkerExclusion)
     EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
     }
 
-    // 4. Capabilities TVF reports implemented functions and TVFs.
+    // 4. Capabilities TVF reports implemented functions and TVFs (NULL = all, or kind filter).
     {
     ECSqlStatement stmt;
     ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
-        "SELECT COUNT(*) FROM GeomVLib.Capabilities() ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
+        "SELECT COUNT(*) FROM GeomVLib.Capabilities(NULL) ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
     ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
     EXPECT_GT(stmt.GetValueInt(0), 25);
+
+    ECSqlStatement tvfStmt;
+    ASSERT_EQ(ECSqlStatus::Success, tvfStmt.Prepare(*m_db,
+        "SELECT COUNT(*) FROM GeomVLib.Capabilities('tvf') ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
+    ASSERT_EQ(BE_SQLITE_ROW, tvfStmt.Step());
+    EXPECT_EQ(6, tvfStmt.GetValueInt(0));
     }
 
     // 5. ConcurrentQuery worker path (usePrimaryConn = false) rejects GeomVLib, ST_*, and new iModel_* functions,
     //    while existing iModel_bbox remains available on workers.
     ConcurrentQueryMgr::WithInstance(*m_db, [&](ConcurrentQueryMgr& mgr)
         {
-        auto reqVtab = ECSqlRequest::MakeRequest("SELECT Name FROM GeomVLib.Capabilities() ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES");
+        auto reqVtab = ECSqlRequest::MakeRequest("SELECT Name FROM GeomVLib.Capabilities(NULL) ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES");
         reqVtab->SetUsePrimaryConnection(false);
         auto respVtab = mgr.Enqueue(std::move(reqVtab)).Get();
         EXPECT_TRUE(respVtab->IsError());
@@ -700,7 +706,7 @@ TEST_F(GeometryQueryTests, InterruptReturnsError)
     // Keep an active statement open so SQLite preserves the interrupt flag across steps
     // (sqlite3_step clears isInterrupted only when db->nVdbeActive == 0).
     ECSqlStatement activeStmt;
-    ASSERT_EQ(ECSqlStatus::Success, activeStmt.Prepare(*m_db, "SELECT Name FROM GeomVLib.Capabilities()"));
+    ASSERT_EQ(ECSqlStatus::Success, activeStmt.Prepare(*m_db, "SELECT Name FROM GeomVLib.Capabilities(NULL)"));
     ASSERT_EQ(BE_SQLITE_ROW, activeStmt.Step());
 
     m_db->Interrupt();

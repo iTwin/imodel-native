@@ -181,8 +181,13 @@ struct GeometryQueryValue
     static bool IsGeometryQueryBlob(void const* data, int size);
     static bool TryExtractHeader(void const* data, int size, HeaderInfo& outHeader, Utf8StringR err);
 
-    //! Accept either a 48-byte AxisAlignedBox3d (from ElementGeometry.BBox / iModel_bbox)
-    //! or a GeometryQueryValue blob, returning its conservative query range and frame.
+    //! Serialize a 64-byte framed bounding box ('IMGB') for non-Spatial3d frames
+    //! (ModelLocal3d / ModelLocal2d) so ElementGeometry.BBox preserves frame identity.
+    static void SerializeFramedBBox(GeometryFrame const& frame, DRange3dCR box, bvector<Byte>& outBytes);
+
+    //! Accept either a 48-byte AxisAlignedBox3d (Spatial3d, e.g. ElementGeometry.BBox / iModel_bbox),
+    //! a 64-byte framed bbox ('IMGB'), or a GeometryQueryValue blob ('IMGQ'),
+    //! returning its conservative query range and frame.
     static bool TryExtractQueryRangeAndFrame(void const* data, int size, DRange3dR outRange, GeometryFrame& outFrame, bool& outIsEmpty, Utf8StringR err);
 
     size_t EstimateMemoryBytes() const;

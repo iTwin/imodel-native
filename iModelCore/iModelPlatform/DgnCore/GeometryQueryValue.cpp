@@ -16,7 +16,9 @@ namespace GeometryQuery {
 namespace {
 
 static constexpr Byte kMagic[4] = {'I', 'M', 'G', 'Q'};
-static constexpr size_t kFixedHeaderBytes = 88;
+static constexpr size_t kFixedHeaderBytes = 84;
+static constexpr Byte kBBoxMagic[4] = {'I', 'M', 'G', 'B'};
+static constexpr size_t kFramedBBoxBytes = 64;
 
 // Little-endian binary reader/writer helpers (platform independent).
 struct ByteWriter
@@ -1170,13 +1172,34 @@ static bool WriteSingleEntryWkb(ByteWriter& w, GeometryEntry const& entry, uint8
         return true;
         }
 
+    if (entry.m_kind == EntryKind::MultiPoint)
+        {
+        auto cp = geom->GetAsICurvePrimitive();
+        bvector<DPoint3d> const* pts = cp.IsValid() ? cp->GetPointStringCP() : nullptr;
+        if (pts == nullptr || pts->empty())
+            {
+            err = "Invalid MultiPoint entry for WKB export.";
+            return false;
+            }
+        w.WriteU8(1);
+        w.WriteU32(4u + zOff);
+        w.WriteU32(static_cast<uint32_t>(pts->size()));
+        for (auto const& pt : *pts)
+            {
+            w.WriteU8(1);
+            w.WriteU32(1u + zOff);
+            writePt(pt);
+            }
+        return true;
+        }
+
     if (entry.m_kind == EntryKind::LineString || entry.m_kind == EntryKind::CurvePrimitive)
         {
         bvector<DPoint3d> pts;
         auto cp = geom->GetAsICurvePrimitive();
         if (!cp.IsValid() || !TryExtractLineStringPoints(*cp, pts))
             {
-            err = "Cannot export non-linear curve to WKB without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+            err = "Cannot export non-linear curve to WKB without explicit iModel_to_ogc(..., 'linearize', chordTolerance).";
             return false;
             }
         w.WriteU8(1);
@@ -1200,7 +1223,7 @@ static bool WriteSingleEntryWkb(ByteWriter& w, GeometryEntry const& entry, uint8
             bvector<DPoint3d> pts;
             if (!TryExtractCurveVectorLinePoints(*cv, pts))
                 {
-                err = "Cannot export curved path to WKB without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+                err = "Cannot export curved path to WKB without explicit iModel_to_ogc(..., 'linearize', chordTolerance).";
                 return false;
                 }
             w.WriteU8(1);
@@ -1260,13 +1283,40 @@ static bool WriteSingleEntryWkt(Utf8StringR out, GeometryEntry const& entry, uin
         return true;
         }
 
+    if (entry.m_kind == EntryKind::MultiPoint)
+        {
+        auto cp = geom->GetAsICurvePrimitive();
+        bvector<DPoint3d> const* pts = cp.IsValid() ? cp->GetPointStringCP() : nullptr;
+        if (pts == nullptr || pts->empty())
+            {
+            err = "Invalid MultiPoint entry for WKT export.";
+            return false;
+            }
+        if (includeTypePrefix)
+            {
+            out.append("MULTIPOINT");
+            out.append(zSuffix);
+            }
+        out.push_back('(');
+        for (size_t i = 0; i < pts->size(); ++i)
+            {
+            if (i > 0)
+                out.push_back(',');
+            out.push_back('(');
+            AppendPointWkt(out, (*pts)[i], dim);
+            out.push_back(')');
+            }
+        out.push_back(')');
+        return true;
+        }
+
     if (entry.m_kind == EntryKind::LineString || entry.m_kind == EntryKind::CurvePrimitive)
         {
         bvector<DPoint3d> pts;
         auto cp = geom->GetAsICurvePrimitive();
         if (!cp.IsValid() || !TryExtractLineStringPoints(*cp, pts))
             {
-            err = "Cannot export non-linear curve to WKT without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+            err = "Cannot export non-linear curve to WKT without explicit iModel_to_ogc(..., 'linearize', chordTolerance).";
             return false;
             }
         if (includeTypePrefix)
@@ -1291,7 +1341,7 @@ static bool WriteSingleEntryWkt(Utf8StringR out, GeometryEntry const& entry, uin
             bvector<DPoint3d> pts;
             if (!TryExtractCurveVectorLinePoints(*cv, pts))
                 {
-                err = "Cannot export curved path to WKT without explicit iModel_to_ogc(..., 'linear', chordTolerance).";
+                err = "Cannot export curved path to WKT without explicit iModel_to_ogc(..., 'linearize', chordTolerance).";
                 return false;
                 }
             if (includeTypePrefix)
@@ -1640,7 +1690,7 @@ bool GeometryQueryValue::Serialize(bvector<Byte>& outBytes, Utf8StringR err) con
     outBytes.reserve(std::min<size_t>(kMaxSerializedValueBytes, kFixedHeaderBytes + 256 + m_entries.size() * 64));
     ByteWriter w(outBytes);
 
-    // Fixed 88-byte header
+    // Fixed 84-byte header
     w.WriteBytes(kMagic, 4);
     w.WriteU16(kFormatVersion);
     w.WriteU8(static_cast<uint8_t>(m_frame.m_kind));
@@ -1659,6 +1709,11 @@ bool GeometryQueryValue::Serialize(bvector<Byte>& outBytes, Utf8StringR err) con
     w.WriteDouble(m_approximationTolerance);
     w.WriteRange(m_bbox);
     BeAssert(outBytes.size() == kFixedHeaderBytes);
+    if (outBytes.size() != kFixedHeaderBytes)
+        {
+        err = "Internal error: geometry query value header size mismatch.";
+        return false;
+        }
 
     // Parts table (each referenced GeometryPart stored at most once in part-local coordinates)
     w.WriteU32(static_cast<uint32_t>(m_parts.size()));
@@ -1716,7 +1771,8 @@ bool GeometryQueryValue::TryExtractHeader(void const* data, int size, HeaderInfo
         || !r.ReadU8(flags) || !r.ReadU8(pad)
         || !r.ReadU64(outHeader.m_frame.m_modelId) || !r.ReadI32(outHeader.m_frame.m_srid) || !r.ReadU32(pad2)
         || !r.ReadDouble(outHeader.m_approximationTolerance)
-        || !r.ReadRange(outHeader.m_bbox))
+        || !r.ReadRange(outHeader.m_bbox)
+        || r.m_pos != kFixedHeaderBytes - 4)
         {
         err = "Malformed or unsupported geometry query value version.";
         return false;
@@ -1796,6 +1852,21 @@ bool GeometryQueryValue::Deserialize(Byte const* data, size_t size, GeometryQuer
     return true;
     }
 
+void GeometryQueryValue::SerializeFramedBBox(GeometryFrame const& frame, DRange3dCR box, bvector<Byte>& outBytes)
+    {
+    outBytes.clear();
+    outBytes.reserve(kFramedBBoxBytes);
+    ByteWriter w(outBytes);
+    w.WriteBytes(kBBoxMagic, 4);
+    w.WriteU8(static_cast<uint8_t>(frame.m_kind));
+    w.WriteU8(0u);
+    w.WriteU8(0u);
+    w.WriteU8(0u);
+    w.WriteU64(frame.m_modelId);
+    w.WriteRange(box);
+    BeAssert(outBytes.size() == kFramedBBoxBytes);
+    }
+
 bool GeometryQueryValue::TryExtractQueryRangeAndFrame(void const* data, int size, DRange3dR outRange, GeometryFrame& outFrame, bool& outIsEmpty, Utf8StringR err)
     {
     outIsEmpty = false;
@@ -1805,7 +1876,7 @@ bool GeometryQueryValue::TryExtractQueryRangeAndFrame(void const* data, int size
         return false;
         }
 
-    // Fast path: 48-byte AxisAlignedBox3d / DRange3d blob (e.g., ElementGeometry.BBox or iModel_bbox).
+    // Fast path: 48-byte AxisAlignedBox3d / DRange3d blob (Spatial3d, e.g. ElementGeometry.BBox or iModel_bbox).
     if (size == static_cast<int>(sizeof(DRange3d)) && !IsGeometryQueryBlob(data, size))
         {
         DRange3d box;
@@ -1824,6 +1895,42 @@ bool GeometryQueryValue::TryExtractQueryRangeAndFrame(void const* data, int size
             }
         outRange = box;
         outFrame = GeometryFrame{FrameKind::Spatial3d, 0, 0};
+        return true;
+        }
+
+    // Fast path: 64-byte framed bounding box ('IMGB') emitted by ElementGeometry.BBox for ModelLocal3d / ModelLocal2d.
+    if (size == static_cast<int>(kFramedBBoxBytes) && std::memcmp(data, kBBoxMagic, 4) == 0)
+        {
+        auto const* b = static_cast<Byte const*>(data);
+        ByteReader r(b + 4, kFramedBBoxBytes - 4);
+        uint8_t frameKind = 0, pad0 = 0, pad1 = 0, pad2 = 0;
+        uint64_t modelId = 0;
+        DRange3d box;
+        if (!r.ReadU8(frameKind) || !r.ReadU8(pad0) || !r.ReadU8(pad1) || !r.ReadU8(pad2)
+            || !r.ReadU64(modelId) || !r.ReadRange(box))
+            {
+            err = "Malformed framed bounding box value.";
+            return false;
+            }
+        FrameKind const fk = static_cast<FrameKind>(frameKind);
+        if (fk != FrameKind::Spatial3d && fk != FrameKind::ModelLocal3d && fk != FrameKind::ModelLocal2d)
+            {
+            err = "Framed bounding box carries an unsupported frame kind.";
+            return false;
+            }
+        outFrame = GeometryFrame{fk, modelId, 0};
+        if (box.IsNull())
+            {
+            outRange = DRange3d::NullRange();
+            outIsEmpty = true;
+            return true;
+            }
+        if (!IsFiniteRange(box))
+            {
+            err = "Query bounding box contains non-finite coordinates.";
+            return false;
+            }
+        outRange = box;
         return true;
         }
 
@@ -2121,8 +2228,12 @@ bool WriteWkt(GeometryQueryValue const& val, Utf8StringR outWkt, Utf8StringR err
         return true;
         }
 
-    if (val.m_entries.size() == 1 && (val.m_ogcRootType == OgcType::None
-        || val.m_ogcRootType == OgcType::Point || val.m_ogcRootType == OgcType::LineString || val.m_ogcRootType == OgcType::Polygon))
+    if (val.m_entries.size() == 1
+        && (val.m_ogcRootType == OgcType::None
+            || val.m_ogcRootType == OgcType::Point
+            || val.m_ogcRootType == OgcType::LineString
+            || val.m_ogcRootType == OgcType::Polygon
+            || (val.m_ogcRootType == OgcType::MultiPoint && val.m_entries[0].m_kind == EntryKind::MultiPoint)))
         {
         return WriteSingleEntryWkt(outWkt, val.m_entries[0], val.m_coordDim, true, err);
         }
@@ -2246,8 +2357,12 @@ bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR 
             }
         }
 
-    if (val.m_entries.size() == 1 && (val.m_ogcRootType == OgcType::None
-        || val.m_ogcRootType == OgcType::Point || val.m_ogcRootType == OgcType::LineString || val.m_ogcRootType == OgcType::Polygon))
+    if (val.m_entries.size() == 1
+        && (val.m_ogcRootType == OgcType::None
+            || val.m_ogcRootType == OgcType::Point
+            || val.m_ogcRootType == OgcType::LineString
+            || val.m_ogcRootType == OgcType::Polygon
+            || (val.m_ogcRootType == OgcType::MultiPoint && val.m_entries[0].m_kind == EntryKind::MultiPoint)))
         {
         return WriteSingleEntryWkb(w, val.m_entries[0], val.m_coordDim, err);
         }
