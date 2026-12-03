@@ -414,4 +414,53 @@ TEST_F(ECDbVirtualTableTests, TokenizeModuleTestWithMultipleVTabs) {
     }
 }
 
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ECDbVirtualTableTests, ParametersInSelectAndFromTvf) {
+    ASSERT_EQ(BE_SQLITE_OK, SetupECDb("vtab_params.ecdb"));
+    ASSERT_EQ(BE_SQLITE_OK, (new TokenizeModule(m_ecdb))->Register());
+
+    // Named parameters appearing in both SELECT and FROM TVF arguments must bind to their own slots.
+    {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT :prefix || t.token FROM test.tokenize_text(:buf, :delim) t"));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(stmt.GetParameterIndex("prefix"), "p:", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(stmt.GetParameterIndex("buf"), "alpha,beta", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(stmt.GetParameterIndex("delim"), ",", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("p:alpha", stmt.GetValueText(0));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("p:beta", stmt.GetValueText(0));
+        ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // Positional '?' parameters must follow SQL textual order (SELECT first, then FROM TVF arguments).
+    {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT ? || t.token FROM test.tokenize_text(?, ?) t"));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(1, "q:", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(2, "one|two", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(3, "|", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("q:one", stmt.GetValueText(0));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("q:two", stmt.GetValueText(0));
+        ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // Repeated named parameter shared between SELECT and FROM TVF must reuse the same binder.
+    {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT t.token || :delim FROM test.tokenize_text(:buf, :delim) t"));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(stmt.GetParameterIndex("buf"), "x;y", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(stmt.GetParameterIndex("delim"), ";", IECSqlBinder::MakeCopy::No));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("x;", stmt.GetValueText(0));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("y;", stmt.GetValueText(0));
+        ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+}
+
 END_ECDBUNITTESTS_NAMESPACE

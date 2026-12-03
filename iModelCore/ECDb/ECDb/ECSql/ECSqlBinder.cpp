@@ -325,7 +325,11 @@ ECSqlBinder* ECSqlParameterMap::AddBinder(ECSqlPrepareContext& ctx, ParameterExp
     m_ownedBinders.push_back(std::move(binder));
     m_binders.push_back(binderP);
 
-    BeAssert(((int) m_binders.size()) == parameterExp.GetParameterIndex()); //Parameter indices are 1-based
+    // Parameter binders are indexed 1-based in prepare (SQL textual) order. SingleSelectStatementExp finalizes
+    // clauses in scope-resolution order (FROM before SELECT, ORDER BY before GROUP BY/HAVING), so
+    // parameterExp.GetParameterIndex() can differ from m_binders.size() when parameters appear in both SELECT
+    // and FROM (e.g. table-valued functions or FROM subqueries) or across GROUP BY/HAVING and ORDER BY.
+    const int binderIndex = (int) m_binders.size();
 
     if (binderP->HasToCallOnBeforeStep())
         m_bindersToCallOnStep.push_back(binderP);
@@ -335,7 +339,7 @@ ECSqlBinder* ECSqlParameterMap::AddBinder(ECSqlPrepareContext& ctx, ParameterExp
 
     //insert name to index mapping.
     if (parameterExp.IsNamedParameter())
-        m_nameToIndexMapping[parameterExp.GetParameterName()] = parameterExp.GetParameterIndex();
+        m_nameToIndexMapping[parameterExp.GetParameterName()] = binderIndex;
 
     return binderP;
     }
