@@ -485,6 +485,7 @@ export declare namespace IModelJsNative {
     doNotConvertClassIdsToClassNamesWhenAliased?: boolean; // backward compatibility
     /** Include null-valued properties and trailing columns; native JavaScript values are undefined. */
     includeNulls?: boolean;
+    useClassFullNameInsteadofClassName?: boolean;
   }
 
   interface EmbeddedFileProps {
