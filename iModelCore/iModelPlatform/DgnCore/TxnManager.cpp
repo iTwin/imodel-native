@@ -4522,6 +4522,14 @@ void TxnManager::PullMergeRebaseReinstateTxn() {
     }
 
     changeset.DetermineSchemaSyncPrecedence();
+    // A schema txn can change how tables are mapped, so what the filter learned from earlier txns goes.
+    if (isSchemaTxn)
+        m_reservedElementRebaseFilter.reset();
+    if (m_dgndb.Schemas().GetSchemaSync().IsEnabled()) {
+        if (nullptr == m_reservedElementRebaseFilter)
+            m_reservedElementRebaseFilter = CreateReservedElementRebaseFilter(m_dgndb);
+        changeset.SetReservedElementFilter(m_reservedElementRebaseFilter.get());
+    }
 
     rc = ApplyChanges(changeset, TxnAction::Merge, isSchemaTxn, false);
     if (rc != BE_SQLITE_OK) {
@@ -4535,6 +4543,7 @@ void TxnManager::PullMergeRebaseReinstateTxn() {
     if (rc != BE_SQLITE_OK) {
         PullMergeAbortRebase(txnId, "failed to write the rows this txn supersedes", rc);
     }
+    changeset.LogSkippedRows();
     TXN_DEBUG(">> PullMergeRebaseReinstateTxn() txnId=%s", BeInt64Id(txnId.GetValue()).ToHexStr().c_str());
 }
 
@@ -4640,6 +4649,8 @@ std::vector<TxnManager::TxnId> TxnManager::PullMergeRebaseBegin() {
         conf.SetMergeStage(PullMergeStage::Rebasing).Save(m_dgndb);
         m_dgndb.SaveChanges();
     }
+    // What the reserved element filter looks up holds for one rebase. See PullMergeRebaseReinstateTxn.
+    m_reservedElementRebaseFilter.reset();
 
     TxnId startTxnId = QueryNextTxnId(TxnId(0));
     TxnId endTxnId = conf.GetEndTxnId();
@@ -4711,6 +4722,7 @@ void TxnManager::PullMergeRebaseEnd() {
 
     m_curr = conf.GetEndTxnId();
     m_reversedTxn.clear();
+    m_reservedElementRebaseFilter.reset();
     conf.SetMergeStage(PullMergeStage::None)
         .SetEndTxnId(TxnId(0))
         .SetStartTxnId(TxnId(0))
