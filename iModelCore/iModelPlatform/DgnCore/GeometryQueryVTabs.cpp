@@ -149,11 +149,55 @@ InterruptCheck MakeDbInterruptCheck(DgnDbR db)
     }
 
 //=======================================================================================
+// Base class for geometry query virtual table modules.
+// Tracks destruction via an optional registration-time flag so RegisterModule can clean
+// up without leaking if _OnRegister() fails and without double-freeing if
+// sqlite3_create_module_v2() fails after invoking its xDestroy callback.
+//=======================================================================================
+struct GeometryQueryModuleBase : BeSQLite::EC::ECDbModule
+{
+    bool* m_destroyedFlag = nullptr;
+
+    GeometryQueryModuleBase(ECDbR db, Utf8CP name, Utf8CP tableDecl, Utf8CP ecSchema)
+        : ECDbModule(db, name, tableDecl, ecSchema)
+        {}
+
+    ~GeometryQueryModuleBase() override
+        {
+        if (m_destroyedFlag != nullptr)
+            *m_destroyedFlag = true;
+        }
+};
+
+template <typename TModule>
+DbResult RegisterModule(DgnDbR db)
+    {
+    bool destroyed = false;
+    TModule* mod = new TModule(db);
+    mod->m_destroyedFlag = &destroyed;
+    DbResult const rc = mod->Register();
+    if (rc == BE_SQLITE_OK)
+        {
+        mod->m_destroyedFlag = nullptr;
+        return BE_SQLITE_OK;
+        }
+
+    if (!destroyed)
+        {
+        mod->m_destroyedFlag = nullptr;
+        delete mod;
+        }
+    LOG.errorv("Failed to register GeomVLib.%s virtual table module (DbResult=%d)", TModule::NAME, static_cast<int>(rc));
+    BeAssert(false);
+    return rc;
+    }
+
+//=======================================================================================
 // 1. GeomVLib.ElementGeometry(elementId)
 //    - Cheap placement BBox and metadata read with ZERO GeometryStream decompression.
 //    - Geometry column decoded & serialized LAZILY only when GetColumn(Geometry) is called.
 //=======================================================================================
-struct ElementGeometryModule final : BeSQLite::EC::ECDbModule
+struct ElementGeometryModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "ElementGeometry";
 
@@ -378,7 +422,7 @@ struct ElementGeometryModule final : BeSQLite::EC::ECDbModule
     };
 
     explicit ElementGeometryModule(DgnDbR db)
-        : ECDbModule(
+        : GeometryQueryModuleBase(
             db,
             NAME,
             "CREATE TABLE x(ElementId, ModelId, FrameId, CoordinateDimension, Representation, BBox, Geometry, InputElementId HIDDEN)",
@@ -416,7 +460,7 @@ struct ElementGeometryModule final : BeSQLite::EC::ECDbModule
 //    - Expands PartInstance occurrences in query coordinates preserving EntryPath & PartId.
 //    - Emits self-contained IMGQ value (Geometry) and lossless FlatBuffer (IGeometry) column.
 //=======================================================================================
-struct GeometryEntriesModule final : BeSQLite::EC::ECDbModule
+struct GeometryEntriesModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "GeometryEntries";
 
@@ -592,7 +636,7 @@ struct GeometryEntriesModule final : BeSQLite::EC::ECDbModule
                             }
                         if (row.m_entry.m_subCategoryId == 0)
                             row.m_entry.m_subCategoryId = topEntry.m_subCategoryId;
-                        if (row.m_entry.m_geometryClass == 0)
+                        if (!row.m_entry.m_hasExplicitGeometryClass)
                             row.m_entry.m_geometryClass = topEntry.m_geometryClass;
 
                         if (IsIGeometryBackedKind(partEntry.m_kind) && !partEntry.m_payload.empty())
@@ -602,6 +646,14 @@ struct GeometryEntriesModule final : BeSQLite::EC::ECDbModule
                                 {
                                 GetTable().SetError("GeometryEntries failed to transform GeometryPart entry into query space.");
                                 return BE_SQLITE_ERROR;
+                                }
+                            if (!m_meta.m_is3d)
+                                {
+                                Transform const flatten = Transform::FromRowValues(
+                                    1.0, 0.0, 0.0, 0.0,
+                                    0.0, 1.0, 0.0, 0.0,
+                                    0.0, 0.0, 0.0, 0.0);
+                                geom->TryTransformInPlace(flatten);
                                 }
                             row.m_entry.m_payload.clear();
                             BentleyGeometryFlatBuffer::GeometryToBytes(*geom, row.m_entry.m_payload);
@@ -702,6 +754,7 @@ struct GeometryEntriesModule final : BeSQLite::EC::ECDbModule
                             singleVal.m_frame = m_meta.m_frame;
                             singleVal.m_coordDim = m_meta.m_coordDim;
                             singleVal.m_sourceKind = SourceKind::SingleEntry;
+                            singleVal.m_ogcRootType = row.m_entry.m_ogcType;
                             singleVal.m_entries.push_back(row.m_entry);
                             singleVal.RecomputeFlagsAndBBox();
                             Utf8String err;
@@ -765,7 +818,7 @@ struct GeometryEntriesModule final : BeSQLite::EC::ECDbModule
     };
 
     explicit GeometryEntriesModule(DgnDbR db)
-        : ECDbModule(
+        : GeometryQueryModuleBase(
             db,
             NAME,
             "CREATE TABLE x(ElementId, ModelId, FrameId, EntryPath, NativeType, PartId, SubCategoryId, GeometryClass, Geometry, IGeometry, InputElementId HIDDEN)",
@@ -1151,14 +1204,7 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
             m_inputQuery.Assign(argv[0]);
             m_inputDistance.Assign(argv[1]);
 
-            if ((idxNum & 4) != 0 && argc >= 3)
-                {
-                if (argv[2].IsNull() || argv[2].GetValueType() != DbValueType::IntegerVal)
-                    return BE_SQLITE_OK;
-                m_hasModelFilter = true;
-                m_modelFilter = static_cast<uint64_t>(argv[2].GetValueInt64());
-                }
-
+            // Always validate required TVF arguments before short-circuiting on optional ModelId filter.
             if (argv[0].IsNull() || argv[1].IsNull())
                 return BE_SQLITE_OK;
 
@@ -1189,6 +1235,33 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                 {
                 GetTable().SetError(err.c_str());
                 return BE_SQLITE_ERROR;
+                }
+
+            if ((idxNum & 4) != 0 && argc >= 3)
+                {
+                if (argv[2].IsNull())
+                    return BE_SQLITE_OK;
+                if (argv[2].GetValueType() == DbValueType::IntegerVal)
+                    {
+                    m_hasModelFilter = true;
+                    m_modelFilter = static_cast<uint64_t>(argv[2].GetValueInt64());
+                    }
+                else if (argv[2].GetValueType() == DbValueType::FloatVal)
+                    {
+                    double const d = argv[2].GetValueDouble();
+                    if (!std::isfinite(d) || std::trunc(d) != d
+                        || d < static_cast<double>(std::numeric_limits<int64_t>::min())
+                        || d >= 9223372036854775808.0)
+                        return BE_SQLITE_OK;
+                    m_hasModelFilter = true;
+                    m_modelFilter = static_cast<uint64_t>(static_cast<int64_t>(d));
+                    }
+                else
+                    {
+                    // ModelId values are emitted as Int64 in an untyped vtab column, so text/blob
+                    // equality can never match in SQLite; return empty after required args validated.
+                    return BE_SQLITE_OK;
+                    }
                 }
 
             if (isEmpty || queryRange.IsNull())
@@ -1335,12 +1408,12 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
 //=======================================================================================
 // 3. GeomVLib.Candidates3d(queryRangeOrGeometry, distance)
 //=======================================================================================
-struct Candidates3dModule final : BeSQLite::EC::ECDbModule
+struct Candidates3dModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "Candidates3d";
 
     explicit Candidates3dModule(DgnDbR db)
-        : ECDbModule(
+        : GeometryQueryModuleBase(
             db,
             NAME,
             "CREATE TABLE x(ElementId, ModelId, InSpatialIndex, InputQuery HIDDEN, InputDistance HIDDEN)",
@@ -1372,12 +1445,12 @@ struct Candidates3dModule final : BeSQLite::EC::ECDbModule
 //=======================================================================================
 // 4. GeomVLib.Candidates2d(queryRangeOrGeometry, distance)
 //=======================================================================================
-struct Candidates2dModule final : BeSQLite::EC::ECDbModule
+struct Candidates2dModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "Candidates2d";
 
     explicit Candidates2dModule(DgnDbR db)
-        : ECDbModule(
+        : GeometryQueryModuleBase(
             db,
             NAME,
             "CREATE TABLE x(ElementId, ModelId, InSpatialIndex, InputQuery HIDDEN, InputDistance HIDDEN)",
@@ -1414,7 +1487,7 @@ struct Candidates2dModule final : BeSQLite::EC::ECDbModule
 //    - Filters (excludeElementId, modelId) applied BEFORE the k limit.
 //    - Deterministic ordering by (Distance ASC, ElementId ASC).
 //=======================================================================================
-struct Nearest3dModule final : BeSQLite::EC::ECDbModule
+struct Nearest3dModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "Nearest3d";
 
@@ -1612,8 +1685,6 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
                     GetTable().SetError("GeomVLib.Nearest3d(): k must be non-negative and within limits.");
                     return BE_SQLITE_ERROR;
                     }
-                if (kSigned == 0)
-                    return BE_SQLITE_OK;
                 size_t const k = static_cast<size_t>(kSigned);
 
                 Utf8String err;
@@ -1625,9 +1696,6 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
                     }
 
                 GeometryQueryValue const& qv = queryPrepared->m_value;
-                if (qv.m_isEmpty || !qv.m_hasBBox || qv.m_bbox.IsNull())
-                    return BE_SQLITE_OK;
-
                 if (qv.m_frame.m_kind == FrameKind::UnframedOgc)
                     {
                     GetTable().SetError("GeomVLib.Nearest3d() requires a framed geometry value; associate a frame with iModel_in_frame(geom, frameId).");
@@ -1640,6 +1708,17 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
                     }
 
                 auto isInt = MakeDbInterruptCheck(db);
+                // Upfront validation so non-OGC or 2D query geometries error deterministically even on empty models or k=0.
+                if (!ValidateOgc3dQueryGeometry(*queryPrepared, "GeomVLib.Nearest3d", isInt, err))
+                    {
+                    bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
+                    GetTable().SetError(err.c_str());
+                    return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                    }
+
+                if (k == 0 || qv.m_isEmpty || !qv.m_hasBBox || qv.m_bbox.IsNull())
+                    return BE_SQLITE_OK;
+
                 if (!queryPrepared->EnsureAllDecoded(isInt, err))
                     {
                     bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
@@ -1914,9 +1993,21 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
             for (int i = 0; i < indexInfo.GetConstraintCount(); ++i)
                 {
                 auto pConstraint = indexInfo.GetConstraint(i);
-                if (!pConstraint->IsUsable() || pConstraint->GetOp() != IndexInfo::Operator::EQ)
+                if (pConstraint->GetOp() != IndexInfo::Operator::EQ)
                     continue;
                 int const col = pConstraint->GetColumn();
+                bool const isHiddenArg = col == static_cast<int>(Cursor::Columns::InputQuery)
+                    || col == static_cast<int>(Cursor::Columns::InputK)
+                    || col == static_cast<int>(Cursor::Columns::InputExcludeElementId)
+                    || col == static_cast<int>(Cursor::Columns::InputModelId);
+                if (!pConstraint->IsUsable())
+                    {
+                    // Never drop an unusable EQ on a hidden TVF argument; force SQLite to pick
+                    // a join order where all supplied TVF arguments are bound before Filter().
+                    if (isHiddenArg)
+                        return BE_SQLITE_CONSTRAINT;
+                    continue;
+                    }
                 if (col == static_cast<int>(Cursor::Columns::InputQuery) && queryIdx < 0)
                     queryIdx = i;
                 else if (col == static_cast<int>(Cursor::Columns::InputK) && kIdx < 0)
@@ -1975,7 +2066,7 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
     };
 
     explicit Nearest3dModule(DgnDbR db)
-        : ECDbModule(
+        : GeometryQueryModuleBase(
             db,
             NAME,
             "CREATE TABLE x(ElementId, ModelId, Distance, InputQuery HIDDEN, InputK HIDDEN, InputExcludeElementId HIDDEN, InputModelId HIDDEN)",
@@ -2009,7 +2100,7 @@ struct Nearest3dModule final : BeSQLite::EC::ECDbModule
 //    - Queryable capability matrix of all registered geometry functions, TVFs, and R-tree matches.
 //    - Accepts NULL, '', or 'all' for all entries, or a kind filter ('tvf', 'function', 'rtree_match').
 //=======================================================================================
-struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
+struct CapabilitiesModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "Capabilities";
 
@@ -2124,10 +2215,15 @@ struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
             for (int i = 0; i < indexInfo.GetConstraintCount(); ++i)
                 {
                 auto pConstraint = indexInfo.GetConstraint(i);
-                if (!pConstraint->IsUsable() || pConstraint->GetOp() != IndexInfo::Operator::EQ)
+                if (pConstraint->GetOp() != IndexInfo::Operator::EQ)
                     continue;
-                if (pConstraint->GetColumn() == static_cast<int>(Cursor::Columns::InputFilter) && filterIdx < 0)
-                    filterIdx = i;
+                if (pConstraint->GetColumn() == static_cast<int>(Cursor::Columns::InputFilter))
+                    {
+                    if (!pConstraint->IsUsable())
+                        return BE_SQLITE_CONSTRAINT;
+                    if (filterIdx < 0)
+                        filterIdx = i;
+                    }
                 }
 
             if (filterIdx >= 0)
@@ -2148,7 +2244,7 @@ struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
     };
 
     explicit CapabilitiesModule(DgnDbR db)
-        : ECDbModule(
+        : GeometryQueryModuleBase(
             db,
             NAME,
             "CREATE TABLE x(Name, Kind, Signature, Semantics, ApproximationPolicy, Status, InputFilter HIDDEN)",
@@ -2185,14 +2281,22 @@ struct CapabilitiesModule final : BeSQLite::EC::ECDbModule
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-void RegisterGeometryQueryVTabs(DgnDbR db)
+DbResult RegisterGeometryQueryVTabs(DgnDbR db)
     {
-    (new ElementGeometryModule(db))->Register();
-    (new GeometryEntriesModule(db))->Register();
-    (new Candidates3dModule(db))->Register();
-    (new Candidates2dModule(db))->Register();
-    (new Nearest3dModule(db))->Register();
-    (new CapabilitiesModule(db))->Register();
+    DbResult firstErr = BE_SQLITE_OK;
+    auto recordErr = [&](DbResult rc)
+        {
+        if (rc != BE_SQLITE_OK && firstErr == BE_SQLITE_OK)
+            firstErr = rc;
+        };
+
+    recordErr(RegisterModule<ElementGeometryModule>(db));
+    recordErr(RegisterModule<GeometryEntriesModule>(db));
+    recordErr(RegisterModule<Candidates3dModule>(db));
+    recordErr(RegisterModule<Candidates2dModule>(db));
+    recordErr(RegisterModule<Nearest3dModule>(db));
+    recordErr(RegisterModule<CapabilitiesModule>(db));
+    return firstErr;
     }
 
 } // namespace GeometryQuery

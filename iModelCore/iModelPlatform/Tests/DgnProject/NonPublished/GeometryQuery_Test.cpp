@@ -5,6 +5,10 @@
 
 #include "../TestFixture/DgnDbTestFixtures.h"
 #include <ECDb/ConcurrentQueryManager.h>
+#include <GeomSerialization/GeomSerializationApi.h>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 USING_NAMESPACE_BENTLEY_DGN
 USING_NAMESPACE_BENTLEY_SQLITE
@@ -278,7 +282,7 @@ TEST_F(GeometryQueryTests, WktWkbRoundTripAndNullEmpty)
     // Malformed WKT raises an error (not NULL).
     ECSqlStatement badStmt;
     ASSERT_EQ(ECSqlStatus::Success, badStmt.Prepare(*m_db, "SELECT ST_GeomFromText('NOT_A_GEOMETRY') FROM BisCore.Subject LIMIT 1"));
-    EXPECT_NE(BE_SQLITE_ROW, badStmt.Step());
+    EXPECT_EQ(BE_SQLITE_ERROR, badStmt.Step());
     }
 
 //---------------------------------------------------------------------------------------
@@ -356,7 +360,7 @@ TEST_F(GeometryQueryTests, Ogc2dVs3dSemanticsAndMixedZError)
     ECSqlStatement stmt;
     ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
         "SELECT ST_3DDistance(ST_GeomFromText('POINT(0 0)'), ST_GeomFromText('POINT Z (0 0 5)')) FROM BisCore.Subject LIMIT 1"));
-    EXPECT_NE(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
     }
 
     // Frame mismatch error: unframed WKT vs spatial3d element must error unless iModel_in_frame is applied.
@@ -365,7 +369,7 @@ TEST_F(GeometryQueryTests, Ogc2dVs3dSemanticsAndMixedZError)
     ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
         "SELECT ST_Distance(a.Geometry, ST_GeomFromText('POINT(5 5)')) FROM GeomVLib.ElementGeometry(?) a"));
     stmt.BindId(1, lineLow);
-    EXPECT_NE(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
 
     ECSqlStatement framedStmt;
     ASSERT_EQ(ECSqlStatus::Success, framedStmt.Prepare(*m_db,
@@ -424,8 +428,10 @@ TEST_F(GeometryQueryTests, ContainsIgnoresLoosePlacementRange)
     void const* triangleBoxBlob = stmt.GetValueBlob(4, &triangleBoxBytes);
     ASSERT_TRUE(squareBoxBlob != nullptr && squareBoxBytes == static_cast<int>(sizeof(DRange3d)));
     ASSERT_TRUE(triangleBoxBlob != nullptr && triangleBoxBytes == static_cast<int>(sizeof(DRange3d)));
-    DRange3d squareBox = *static_cast<DRange3dCP>(squareBoxBlob);
-    DRange3d triangleBox = *static_cast<DRange3dCP>(triangleBoxBlob);
+    DRange3d squareBox;
+    DRange3d triangleBox;
+    std::memcpy(&squareBox, squareBoxBlob, sizeof(squareBox));
+    std::memcpy(&triangleBox, triangleBoxBlob, sizeof(triangleBox));
     EXPECT_GT(triangleBox.high.y, squareBox.high.y + 1.0);
     }
 
@@ -499,12 +505,12 @@ TEST_F(GeometryQueryTests, StrictNativeSolidsAndExplicitConversions)
     ECSqlStatement badSt;
     ASSERT_EQ(ECSqlStatus::Success, badSt.Prepare(*m_db, "SELECT ST_Area(a.Geometry) FROM GeomVLib.ElementGeometry(?) a"));
     badSt.BindId(1, boxA);
-    EXPECT_NE(BE_SQLITE_ROW, badSt.Step());
+    EXPECT_EQ(BE_SQLITE_ERROR, badSt.Step());
 
     ECSqlStatement badVol;
     ASSERT_EQ(ECSqlStatus::Success, badVol.Prepare(*m_db, "SELECT iModel_volume(o.Geometry) FROM GeomVLib.ElementGeometry(?) o"));
     badVol.BindId(1, openMesh);
-    EXPECT_NE(BE_SQLITE_ROW, badVol.Step());
+    EXPECT_EQ(BE_SQLITE_ERROR, badVol.Step());
     }
 
     // Explicit iModel_footprint and iModel_tessellate conversions succeed with positive chordTolerance.
@@ -662,7 +668,7 @@ TEST_F(GeometryQueryTests, GeometryEntriesWithRepeatedPartsAndNullJoins)
     ECSqlStatement stmt;
     ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT iModel_volume(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
     stmt.BindId(1, multiPartElemId);
-    EXPECT_NE(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
     }
 
     // NULL ID and non-geometric ID (RootSubject) yield 0 rows (ordinary join semantics).
@@ -851,7 +857,7 @@ TEST_F(GeometryQueryTests, IndexCandidatesNearestAndCorrelatedClashJoin)
     solidNearest.BindId(1, pipe1);
     solidNearest.BindId(2, pipe1);
     solidNearest.BindId(3, model->GetModelId());
-    EXPECT_NE(BE_SQLITE_ROW, solidNearest.Step());
+    EXPECT_EQ(BE_SQLITE_ERROR, solidNearest.Step());
     }
     }
 
@@ -885,3 +891,680 @@ TEST_F(GeometryQueryTests, InterruptReturnsError)
     stmt.Reset();
     activeStmt.Reset();
     }
+
+//---------------------------------------------------------------------------------------
+// Regression coverage for coplanar 3D distance/intersection, 3D line piercing a polygon
+// interior, multi-shell closed polyface containment, and non-triangulated concave solids.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, Coplanar3dDistanceLinePiercingAndMultiShellContainment)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    // 1. Coplanar disjoint 3D polygons (z = 0): exact distance sqrt(2), not false 0.0.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_3DDistance(ST_GeomFromText('POLYGON Z ((0 0 0, 1 0 0, 1 1 0, 0 1 0, 0 0 0))'), "
+        "                     ST_GeomFromText('POLYGON Z ((2 2 0, 3 2 0, 3 3 0, 2 3 0, 2 2 0))')), "
+        "       ST_3DIntersects(ST_GeomFromText('POLYGON Z ((0 0 0, 1 0 0, 1 1 0, 0 1 0, 0 0 0))'), "
+        "                       ST_GeomFromText('POLYGON Z ((2 2 0, 3 2 0, 3 3 0, 2 3 0, 2 2 0))')), "
+        "       ST_3DDistance(ST_GeomFromText('POLYGON Z ((0 0 0, 2 0 0, 2 2 0, 0 2 0, 0 0 0))'), "
+        "                     ST_GeomFromText('POLYGON Z ((1 1 0, 3 1 0, 3 3 0, 1 3 0, 1 1 0))')), "
+        "       ST_3DIntersects(ST_GeomFromText('POLYGON Z ((0 0 0, 2 0 0, 2 2 0, 0 2 0, 0 0 0))'), "
+        "                       ST_GeomFromText('POLYGON Z ((1 1 0, 3 1 0, 3 3 0, 1 3 0, 1 1 0))')) "
+        "FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(std::sqrt(2.0), stmt.GetValueDouble(0), 1e-6);
+    EXPECT_EQ(0, stmt.GetValueInt(1));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-6);
+    EXPECT_EQ(1, stmt.GetValueInt(3));
+    }
+
+    // 2. 3D LineString transversely piercing a 3D Polygon interior (away from all edges).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_3DDistance(ST_GeomFromText('LINESTRING Z (0.5 0.5 -1, 0.5 0.5 1)'), "
+        "                     ST_GeomFromText('POLYGON Z ((0 0 0, 1 0 0, 1 1 0, 0 1 0, 0 0 0))')), "
+        "       ST_3DIntersects(ST_GeomFromText('LINESTRING Z (0.5 0.5 -1, 0.5 0.5 1)'), "
+        "                       ST_GeomFromText('POLYGON Z ((0 0 0, 1 0 0, 1 1 0, 0 1 0, 0 0 0))')) "
+        "FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(0), 1e-6);
+    EXPECT_EQ(1, stmt.GetValueInt(1));
+    }
+
+    // 3. Coplanar disjoint 3D solid boxes sharing the z = 0 plane: exact distance sqrt(2), not false 0.0.
+    DgnElementId boxA = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(0.5, 0.5, 0.5), DPoint3d::From(1, 1, 1));
+    DgnElementId boxB = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(2.5, 2.5, 0.5), DPoint3d::From(1, 1, 1));
+    ASSERT_TRUE(boxA.IsValid() && boxB.IsValid());
+
+    // 4. Multi-shell closed polyface: shell 0 is outside boxA at [10,11]^3, shell 1 is strictly inside boxA at [0.25,0.75]^3.
+    DgnElementId multiShellId;
+    {
+    IFacetOptionsPtr opts = IFacetOptions::Create();
+    opts->SetMaxPerFace(3);
+    opts->SetConvexFacetsRequired(true);
+    IPolyfaceConstructionPtr meshBuilder = IPolyfaceConstruction::Create(*opts);
+    ISolidPrimitivePtr outerShell = ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(10.5, 10.5, 0.5), DPoint3d::From(1, 1, 1), true));
+    ISolidPrimitivePtr innerShell = ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(0.5, 0.5, 0.5), DPoint3d::From(0.5, 0.5, 0.5), true));
+    ASSERT_TRUE(meshBuilder->AddSolidPrimitive(*outerShell));
+    ASSERT_TRUE(meshBuilder->AddSolidPrimitive(*innerShell));
+    PolyfaceHeaderPtr mesh = meshBuilder->GetClientMeshPtr();
+    ASSERT_TRUE(mesh.IsValid() && mesh->IsClosedByEdgePairing());
+
+    auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*mesh));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    multiShellId = inserted->GetElementId();
+    }
+
+    m_db->SaveChanges();
+
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_solid_distance(a.Geometry, b.Geometry), "
+        "       iModel_solid_intersects(a.Geometry, b.Geometry), "
+        "       iModel_solid_distance(a.Geometry, m.Geometry), "
+        "       iModel_solid_intersects(a.Geometry, m.Geometry) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) m"));
+    stmt.BindId(1, boxA);
+    stmt.BindId(2, boxB);
+    stmt.BindId(3, multiShellId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(std::sqrt(2.0), stmt.GetValueDouble(0), 1e-5);
+    EXPECT_EQ(0, stmt.GetValueInt(1));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-5);
+    EXPECT_EQ(1, stmt.GetValueInt(3));
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Regression coverage for OGC ST_Contains (MultiLineString mod-2 boundary, gap detection,
+// mixed GeometryCollection), CurveVector LineString WKT/WKB export, and GeometryEntries OgcType.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, OgcContains2dMod2MixedCollectionAndCurveVectorExport)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    // 1. MultiLineString mod-2 boundary rule (degree 2 interior vs degree 3 boundary),
+    //    H-shaped gap rejection, and mixed GeometryCollection(Polygon, LineString).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT "
+        "  ST_Contains(ST_GeomFromText('MULTILINESTRING((0 0, 1 0), (1 0, 2 0))'), ST_GeomFromText('POINT(1 0)')), "
+        "  ST_Contains(ST_GeomFromText('MULTILINESTRING((0 0, 1 0), (1 0, 2 0), (1 0, 1 1))'), ST_GeomFromText('POINT(1 0)')), "
+        "  ST_Contains(ST_GeomFromText('MULTILINESTRING((0 0, 0 2), (0 1, 2 1), (2 0, 2 2))'), ST_GeomFromText('LINESTRING(0 0, 2 2)')), "
+        "  ST_Contains(ST_GeomFromText('GEOMETRYCOLLECTION(POLYGON((0 0, 2 0, 2 2, 0 2, 0 0)), LINESTRING(2 1, 4 1))'), ST_GeomFromText('LINESTRING(1 1, 3 1)')), "
+        "  ST_Contains(ST_GeomFromText('GEOMETRYCOLLECTION(POLYGON((0 0, 2 0, 2 2, 0 2, 0 0)), LINESTRING(2 1, 4 1))'), ST_GeomFromText('LINESTRING(0 0, 2 0)')) "
+        "FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(1, stmt.GetValueInt(0));
+    EXPECT_EQ(0, stmt.GetValueInt(1));
+    EXPECT_EQ(0, stmt.GetValueInt(2));
+    EXPECT_EQ(1, stmt.GetValueInt(3));
+    EXPECT_EQ(0, stmt.GetValueInt(4));
+    }
+
+    // 2. Multi-segment open CurveVector LineString exports via ST_AsText & ST_AsBinary,
+    //    and GeometryEntries.Geometry preserves OgcType on individual entries.
+    DgnElementId multiSegLineId;
+    {
+    auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    CurveVectorPtr path = CurveVector::Create(CurveVector::BOUNDARY_TYPE_Open);
+    path->Add(ICurvePrimitive::CreateLine(DSegment3d::From(DPoint3d::From(0, 0, 0), DPoint3d::From(1, 0, 0))));
+    path->Add(ICurvePrimitive::CreateLine(DSegment3d::From(DPoint3d::From(1, 0, 0), DPoint3d::From(1, 2, 0))));
+    ASSERT_TRUE(gb->Append(*path));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    multiSegLineId = inserted->GetElementId();
+    }
+    m_db->SaveChanges();
+
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_AsText(g.Geometry), "
+        "       ST_Length(ST_GeomFromWKB(ST_AsBinary(g.Geometry))), "
+        "       ST_GeometryType(e.Geometry), "
+        "       ST_AsText(e.Geometry) "
+        "FROM GeomVLib.ElementGeometry(?) g, GeomVLib.GeometryEntries(?) e"));
+    stmt.BindId(1, multiSegLineId);
+    stmt.BindId(2, multiSegLineId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_TRUE(Utf8String(stmt.GetValueText(0)).StartsWith("LINESTRING Z ("));
+    EXPECT_NEAR(3.0, stmt.GetValueDouble(1), 1e-6);
+    EXPECT_STREQ("ST_LineString", stmt.GetValueText(2));
+    EXPECT_TRUE(Utf8String(stmt.GetValueText(3)).StartsWith("LINESTRING Z ("));
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Regression coverage for BsplineSurface and mirrored-part surface area, UnionRegion
+// linearization in iModel_to_ogc('linearize'), and pathological chordTolerance guards.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, SurfaceAreaBsplineUnionRegionLinearizeAndToleranceGuards)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    // 1. Planar 2x3 BsplineSurface (area = 6.0).
+    DgnElementId bsurfId;
+    {
+    bvector<DPoint3d> poles = {
+        DPoint3d::From(0, 0, 0), DPoint3d::From(2, 0, 0),
+        DPoint3d::From(0, 3, 0), DPoint3d::From(2, 3, 0)
+    };
+    MSBsplineSurfacePtr surf = MSBsplineSurface::CreateFromPolesAndOrder(poles, nullptr, nullptr, 2, 2, false, nullptr, 2, 2, false, false);
+    ASSERT_TRUE(surf.IsValid());
+    auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*surf));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    bsurfId = inserted->GetElementId();
+    }
+
+    // 2. Unit-cube SolidPrimitive in a GeometryPart placed with mirrored uniform scale (-2, 2, 2): area = 6 * 2^2 = 24.
+    DgnElementId mirroredPartHostId;
+    {
+    GeometryBuilderPtr partBuilder = GeometryBuilder::CreateGeometryPart(*m_db, true);
+    ISolidPrimitivePtr unitBox = ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(0.5, 0.5, 0.5), DPoint3d::From(1, 1, 1), true));
+    ASSERT_TRUE(partBuilder->Append(*unitBox));
+    DgnGeometryPartPtr part = DgnGeometryPart::Create(m_db->GetDictionaryModel(), "MirroredUnitBoxPart");
+    ASSERT_EQ(SUCCESS, partBuilder->Finish(*part));
+    ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*part).IsValid());
+
+    auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    Transform mirroredScale = Transform::FromRowValues(-2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0);
+    ASSERT_TRUE(gb->Append(part->GetId(), mirroredScale));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    mirroredPartHostId = inserted->GetElementId();
+    }
+
+    // 3. UnionRegion of two curved circular disks linearized via iModel_to_ogc('linearize').
+    DgnElementId unionRegionId;
+    {
+    CurveVectorPtr unionCv = CurveVector::Create(CurveVector::BOUNDARY_TYPE_UnionRegion);
+    CurveVectorPtr diskA = CurveVector::CreateDisk(DEllipse3d::FromCenterRadiusXY(DPoint3d::From(0, 0, 0), 1.0));
+    CurveVectorPtr diskB = CurveVector::CreateDisk(DEllipse3d::FromCenterRadiusXY(DPoint3d::From(5, 0, 0), 1.0));
+    ASSERT_TRUE(diskA.IsValid() && diskB.IsValid());
+    unionCv->Add(diskA);
+    unionCv->Add(diskB);
+
+    auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*unionCv));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    unionRegionId = inserted->GetElementId();
+    }
+
+    m_db->SaveChanges();
+
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_surface_area(b.Geometry), "
+        "       iModel_surface_area(m.Geometry), "
+        "       ST_GeometryType(iModel_to_ogc(u.Geometry, 'linearize', 0.01)), "
+        "       ST_Area(iModel_to_ogc(u.Geometry, 'linearize', 0.01)), "
+        "       ST_AsText(iModel_to_ogc(u.Geometry, 'linearize', 0.01)) "
+        "FROM GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) m, GeomVLib.ElementGeometry(?) u"));
+    stmt.BindId(1, bsurfId);
+    stmt.BindId(2, mirroredPartHostId);
+    stmt.BindId(3, unionRegionId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(6.0, stmt.GetValueDouble(0), 1e-4);
+    EXPECT_NEAR(24.0, stmt.GetValueDouble(1), 1e-4);
+    EXPECT_STREQ("ST_MultiPolygon", stmt.GetValueText(2));
+    EXPECT_NEAR(2.0 * msGeomConst_pi, stmt.GetValueDouble(3), 0.15);
+    EXPECT_TRUE(Utf8String(stmt.GetValueText(4)).StartsWith("MULTIPOLYGON Z ("));
+    }
+
+    // 4. Pathologically tiny chordTolerance is rejected before unbounded GeomLibs allocation.
+    {
+    ECSqlStatement badTess;
+    ASSERT_EQ(ECSqlStatus::Success, badTess.Prepare(*m_db,
+        "SELECT iModel_tessellate(b.Geometry, 1e-12) FROM GeomVLib.ElementGeometry(?) b"));
+    badTess.BindId(1, bsurfId);
+    EXPECT_EQ(BE_SQLITE_ERROR, badTess.Step());
+
+    ECSqlStatement badLin;
+    ASSERT_EQ(ECSqlStatus::Success, badLin.Prepare(*m_db,
+        "SELECT iModel_to_ogc(u.Geometry, 'linearize', 1e-12) FROM GeomVLib.ElementGeometry(?) u"));
+    badLin.BindId(1, unionRegionId);
+    EXPECT_EQ(BE_SQLITE_ERROR, badLin.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Regression coverage for R-tree MATCH validation, VTab constraint/input validation,
+// strict WKT/FrameId parsing, and malformed WKB/IMGQ blob hardening.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, RTreeMatchVTabConstraintAndParserHardening)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    DgnElementId boxId = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(1, 1, 1), DPoint3d::From(2, 2, 2));
+    ASSERT_TRUE(boxId.IsValid());
+    m_db->SaveChanges();
+
+    auto expectStepError = [](DbResult rc)
+        {
+        EXPECT_EQ(BE_SQLITE_ERROR, rc);
+        };
+
+    // 1. R-tree MATCH functions reject non-blob, wrong-size blob, and NaN/inverted boxes,
+    //    and return 0 rows cleanly on NullRange.
+    {
+    ECSqlStatement badType;
+    ASSERT_EQ(ECSqlStatus::Success, badType.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt WHERE rt.ECInstanceId MATCH iModel_spatial_overlap_aabb_xy(123)"));
+    expectStepError(badType.Step());
+
+    Byte const shortBlob[2] = { 0x01, 0x02 };
+    ECSqlStatement badSize;
+    ASSERT_EQ(ECSqlStatus::Success, badSize.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt WHERE rt.ECInstanceId MATCH iModel_spatial_distance_aabb(?)"));
+    badSize.BindBlob(1, shortBlob, sizeof(shortBlob), IECSqlBinder::MakeCopy::Yes);
+    expectStepError(badSize.Step());
+
+    DRange3d nanRange = DRange3d::From(0, 0, 0, 2, 2, 2);
+    nanRange.low.x = std::numeric_limits<double>::quiet_NaN();
+    ECSqlStatement badNan;
+    ASSERT_EQ(ECSqlStatus::Success, badNan.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt WHERE rt.ECInstanceId MATCH iModel_spatial_overlap_aabb_xy(?)"));
+    badNan.BindBlob(1, &nanRange, sizeof(nanRange), IECSqlBinder::MakeCopy::Yes);
+    expectStepError(badNan.Step());
+
+    DRange3d nullRange = DRange3d::NullRange();
+    ECSqlStatement nullBox;
+    ASSERT_EQ(ECSqlStatus::Success, nullBox.Prepare(*m_db,
+        "SELECT rt.ECInstanceId FROM BisCore.SpatialIndex rt WHERE rt.ECInstanceId MATCH iModel_spatial_overlap_aabb_xy(?)"));
+    nullBox.BindBlob(1, &nullRange, sizeof(nullRange), IECSqlBinder::MakeCopy::Yes);
+    EXPECT_EQ(BE_SQLITE_DONE, nullBox.Step());
+    }
+
+    // 2. Candidates3d validates required query/distance even when pushed-down ModelId EQ constraint is NULL,
+    //    and Capabilities works when joined on its optional hidden filter argument.
+    {
+    ECSqlStatement badDistWithNullModel;
+    ASSERT_EQ(ECSqlStatus::Success, badDistWithNullModel.Prepare(*m_db,
+        "SELECT c.ElementId FROM GeomVLib.Candidates3d(iModel_bbox(0, 0, 0, 2, 2, 2), -1.0) c WHERE c.ModelId = ?"));
+    badDistWithNullModel.BindNull(1);
+    expectStepError(badDistWithNullModel.Step());
+
+    DRange3d nanBox = DRange3d::From(0, 0, 0, 2, 2, 2);
+    nanBox.high.z = std::numeric_limits<double>::quiet_NaN();
+    ECSqlStatement badNanQuery;
+    ASSERT_EQ(ECSqlStatus::Success, badNanQuery.Prepare(*m_db,
+        "SELECT c.ElementId FROM GeomVLib.Candidates3d(?, 0.0) c"));
+    badNanQuery.BindBlob(1, &nanBox, sizeof(nanBox), IECSqlBinder::MakeCopy::Yes);
+    expectStepError(badNanQuery.Step());
+
+    ECSqlStatement capJoin;
+    ASSERT_EQ(ECSqlStatus::Success, capJoin.Prepare(*m_db,
+        "SELECT COUNT(*) FROM (SELECT 'tvf' AS k FROM BisCore.Subject LIMIT 1) p, GeomVLib.Capabilities(p.k) c"));
+    ASSERT_EQ(BE_SQLITE_ROW, capJoin.Step());
+    EXPECT_EQ(6, capJoin.GetValueInt(0));
+    }
+
+    // 3. Strict WKT number grammar, strict FrameId parsing, and hostile WKB/IMGQ blob rejection.
+    {
+    Utf8CP const badQueries[] = {
+        "SELECT ST_GeomFromText('POINT(0x1p4 2)') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromText('POINT(nan 2)') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromText('POINT(1-2 3)') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromText('POINT(1 2)', 'model2d:010') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromText('POINT(1 2)', 'model2d:+5') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromText('POINT(1 2)', 'model2d:999999999999999999999999') FROM BisCore.Subject LIMIT 1"
+    };
+    for (Utf8CP sql : badQueries)
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, sql));
+        expectStepError(stmt.Step());
+        }
+
+    // Truncated WKB MultiPoint with forged huge count (0x7FFFFFFF) must fail without huge allocation.
+    Byte const forgedWkb[9] = { 0x01, 0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x7F };
+    ECSqlStatement badWkb;
+    ASSERT_EQ(ECSqlStatus::Success, badWkb.Prepare(*m_db, "SELECT ST_GeomFromWKB(?) FROM BisCore.Subject LIMIT 1"));
+    badWkb.BindBlob(1, forgedWkb, sizeof(forgedWkb), IECSqlBinder::MakeCopy::Yes);
+    expectStepError(badWkb.Step());
+
+    // Valid IMGQ blob corrupted with a trailing byte and forged huge entry count must both fail cleanly.
+    bvector<Byte> validImgq;
+    {
+    ECSqlStatement getValid;
+    ASSERT_EQ(ECSqlStatus::Success, getValid.Prepare(*m_db, "SELECT ST_GeomFromText('POINT(1 2)') FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, getValid.Step());
+    int blobLen = 0;
+    void const* blobPtr = getValid.GetValueBlob(0, &blobLen);
+    ASSERT_TRUE(blobPtr != nullptr && blobLen > 92);
+    validImgq.assign(static_cast<Byte const*>(blobPtr), static_cast<Byte const*>(blobPtr) + blobLen);
+    }
+
+    bvector<Byte> trailingImgq = validImgq;
+    trailingImgq.push_back(0x00);
+    ECSqlStatement trailingStmt;
+    ASSERT_EQ(ECSqlStatus::Success, trailingStmt.Prepare(*m_db, "SELECT ST_AsText(?) FROM BisCore.Subject LIMIT 1"));
+    trailingStmt.BindBlob(1, trailingImgq.data(), static_cast<int>(trailingImgq.size()), IECSqlBinder::MakeCopy::Yes);
+    expectStepError(trailingStmt.Step());
+
+    bvector<Byte> forgedImgq(validImgq.begin(), validImgq.begin() + 92);
+    // Offset 84 = nParts (0), offset 88 = nEntries (0x7FFFFFFF, truncated).
+    forgedImgq[84] = 0x00; forgedImgq[85] = 0x00; forgedImgq[86] = 0x00; forgedImgq[87] = 0x00;
+    forgedImgq[88] = 0xFF; forgedImgq[89] = 0xFF; forgedImgq[90] = 0xFF; forgedImgq[91] = 0x7F;
+    ECSqlStatement forgedStmt;
+    ASSERT_EQ(ECSqlStatus::Success, forgedStmt.Prepare(*m_db, "SELECT ST_AsText(?) FROM BisCore.Subject LIMIT 1"));
+    forgedStmt.BindBlob(1, forgedImgq.data(), static_cast<int>(forgedImgq.size()), IECSqlBinder::MakeCopy::Yes);
+    expectStepError(forgedStmt.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Regression coverage for footprint edge cases, singular part scale solid validation,
+// GeometryEntries 2D part flattening and explicit GeometryClass::Primary preservation,
+// strict ParityRegion/PointString OGC classification, and Nearest3d upfront validation.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, MediumReviewRegressions)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    // 1. iModel_footprint rejects open CurveVector and returns POLYGON EMPTY for a vertical polygon.
+    DgnElementId openLineId = InsertLineElement(*model, GetDefaultCategoryId(), DPoint3d::From(0, 0, 0), DPoint3d::From(5, 0, 0));
+    ASSERT_TRUE(openLineId.IsValid());
+
+    // 2. Closed solid and closed polyface GeometryParts placed with singular scale (1, 1, 0).
+    DgnElementId singularSolidElemId;
+    DgnElementId singularMeshElemId;
+    {
+    Transform singularScale = Transform::FromRowValues(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0);
+
+    GeometryBuilderPtr solidPartBuilder = GeometryBuilder::CreateGeometryPart(*m_db, true);
+    ISolidPrimitivePtr unitBox = ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(0.5, 0.5, 0.5), DPoint3d::From(1, 1, 1), true));
+    ASSERT_TRUE(unitBox.IsValid() && solidPartBuilder->Append(*unitBox));
+    DgnGeometryPartPtr solidPart = DgnGeometryPart::Create(m_db->GetDictionaryModel(), "SingularSolidPart");
+    ASSERT_EQ(SUCCESS, solidPartBuilder->Finish(*solidPart));
+    ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*solidPart).IsValid());
+
+    auto solidHost = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr solidHostGb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(solidHostGb->Append(solidPart->GetId(), singularScale));
+    ASSERT_EQ(SUCCESS, solidHostGb->Finish(*solidHost->ToGeometrySourceP()));
+    auto insertedSolidHost = m_db->Elements().Insert(*solidHost);
+    ASSERT_TRUE(insertedSolidHost.IsValid());
+    singularSolidElemId = insertedSolidHost->GetElementId();
+
+    IFacetOptionsPtr opts = IFacetOptions::Create();
+    IPolyfaceConstructionPtr meshCtor = IPolyfaceConstruction::Create(*opts);
+    ASSERT_TRUE(meshCtor.IsValid() && meshCtor->AddSolidPrimitive(*unitBox));
+    PolyfaceHeaderPtr closedMesh = meshCtor->GetClientMeshPtr();
+    ASSERT_TRUE(closedMesh.IsValid());
+
+    GeometryBuilderPtr meshPartBuilder = GeometryBuilder::CreateGeometryPart(*m_db, true);
+    ASSERT_TRUE(meshPartBuilder->Append(*closedMesh));
+    DgnGeometryPartPtr meshPart = DgnGeometryPart::Create(m_db->GetDictionaryModel(), "SingularMeshPart");
+    ASSERT_EQ(SUCCESS, meshPartBuilder->Finish(*meshPart));
+    ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*meshPart).IsValid());
+
+    auto meshHost = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr meshHostGb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(meshHostGb->Append(meshPart->GetId(), singularScale));
+    ASSERT_EQ(SUCCESS, meshHostGb->Finish(*meshHost->ToGeometrySourceP()));
+    auto insertedMeshHost = m_db->Elements().Insert(*meshHost);
+    ASSERT_TRUE(insertedMeshHost.IsValid());
+    singularMeshElemId = insertedMeshHost->GetElementId();
+    }
+
+    // 3. GeometryEntries preserves explicit Primary (0) in a part placed under Construction (1),
+    //    and flattens 3D part entries to Z = 0 when queried from a 2D DrawingModel element.
+    DgnElementId classOverrideHostId;
+    {
+    GeometryBuilderPtr partGb = GeometryBuilder::CreateGeometryPart(*m_db, true);
+    ASSERT_TRUE(partGb->Append(*CurveVector::CreateRectangle(0, 0, 1, 1, 7.0, CurveVector::BOUNDARY_TYPE_Outer))); // inherits instance class
+    Render::GeometryParams dimParams;
+    dimParams.SetGeometryClass(DgnGeometryClass::Dimension);
+    ASSERT_TRUE(partGb->Append(dimParams));
+    ASSERT_TRUE(partGb->Append(*CurveVector::CreateRectangle(2, 0, 3, 1, 7.0, CurveVector::BOUNDARY_TYPE_Outer))); // explicit Dimension (2)
+    Render::GeometryParams primParams;
+    primParams.SetGeometryClass(DgnGeometryClass::Primary);
+    ASSERT_TRUE(partGb->Append(primParams));
+    ASSERT_TRUE(partGb->Append(*CurveVector::CreateRectangle(4, 0, 5, 1, 7.0, CurveVector::BOUNDARY_TYPE_Outer))); // explicit Primary (0)
+    DgnGeometryPartPtr classPart = DgnGeometryPart::Create(m_db->GetDictionaryModel(), "GeomClassPart");
+    ASSERT_EQ(SUCCESS, partGb->Finish(*classPart));
+    ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*classPart).IsValid());
+
+    auto host = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr hostGb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    Render::GeometryParams hostParams(GetDefaultCategoryId());
+    hostParams.SetGeometryClass(DgnGeometryClass::Construction);
+    ASSERT_TRUE(hostGb->Append(hostParams));
+    ASSERT_TRUE(hostGb->Append(classPart->GetId(), DPoint3d::FromZero()));
+    ASSERT_EQ(SUCCESS, hostGb->Finish(*host->ToGeometrySourceP()));
+    auto insertedHost = m_db->Elements().Insert(*host);
+    ASSERT_TRUE(insertedHost.IsValid());
+    classOverrideHostId = insertedHost->GetElementId();
+    }
+
+    DgnCategoryId drawCat = DgnDbTestUtils::InsertDrawingCategory(*m_db, "MedRegDrawCat");
+    DocumentListModelPtr docList = DgnDbTestUtils::InsertDocumentListModel(*m_db, "MedRegDrawList");
+    DrawingPtr drawing = DgnDbTestUtils::InsertDrawing(*docList, "MedRegDrawing");
+    DrawingModelPtr drawingModel = DgnDbTestUtils::InsertDrawingModel(*drawing);
+    ASSERT_TRUE(drawingModel.IsValid());
+
+    DgnElementId drawingPartHostId;
+    {
+    GeometryBuilderPtr part3dGb = GeometryBuilder::CreateGeometryPart(*m_db, true);
+    ASSERT_TRUE(part3dGb->Append(*CurveVector::CreateRectangle(0, 0, 2, 2, 7.0, CurveVector::BOUNDARY_TYPE_Outer)));
+    DgnGeometryPartPtr part3d = DgnGeometryPart::Create(m_db->GetDictionaryModel(), "ElevatedRectPart");
+    ASSERT_EQ(SUCCESS, part3dGb->Finish(*part3d));
+    ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*part3d).IsValid());
+
+    auto drawElem = DrawingGraphic::Create(*drawingModel, drawCat);
+    ASSERT_TRUE(drawElem.IsValid());
+    GeometryBuilderPtr drawGb = GeometryBuilder::Create(*drawingModel, drawCat, DPoint2d::FromZero());
+    ASSERT_TRUE(drawGb->Append(part3d->GetId(), DPoint2d::FromZero()));
+    ASSERT_EQ(SUCCESS, drawGb->Finish(*drawElem->ToGeometrySourceP()));
+    auto insertedDraw = m_db->Elements().Insert(*drawElem);
+    ASSERT_TRUE(insertedDraw.IsValid());
+    drawingPartHostId = insertedDraw->GetElementId();
+    }
+
+    // 4. Multi-outer ParityRegion and PointString CurveVector are rejected by strict OGC ops.
+    DgnElementId multiOuterParityId;
+    DgnElementId pointStringElemId;
+    {
+    CurveVectorPtr parity = CurveVector::Create(CurveVector::BOUNDARY_TYPE_ParityRegion);
+    parity->Add(CurveVector::CreateRectangle(0, 0, 2, 2, 0, CurveVector::BOUNDARY_TYPE_Outer));
+    parity->Add(CurveVector::CreateRectangle(4, 0, 6, 2, 0, CurveVector::BOUNDARY_TYPE_Outer));
+    auto parityElem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr parityGb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(parityGb->Append(*parity));
+    ASSERT_EQ(SUCCESS, parityGb->Finish(*parityElem->ToGeometrySourceP()));
+    auto insertedParity = m_db->Elements().Insert(*parityElem);
+    ASSERT_TRUE(insertedParity.IsValid());
+    multiOuterParityId = insertedParity->GetElementId();
+
+    bvector<DPoint3d> pts = { DPoint3d::From(0, 0, 0), DPoint3d::From(1, 0, 0), DPoint3d::From(2, 1, 0) };
+    CurveVectorPtr ptCv = CurveVector::Create(CurveVector::BOUNDARY_TYPE_Open);
+    ptCv->Add(ICurvePrimitive::CreatePointString(pts));
+    auto ptElem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    GeometryBuilderPtr ptGb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(ptGb->Append(*ptCv));
+    ASSERT_EQ(SUCCESS, ptGb->Finish(*ptElem->ToGeometrySourceP()));
+    auto insertedPt = m_db->Elements().Insert(*ptElem);
+    ASSERT_TRUE(insertedPt.IsValid());
+    pointStringElemId = insertedPt->GetElementId();
+    }
+
+    // Empty physical model for Nearest3d upfront validation test.
+    DgnModelId emptyModelId;
+    {
+    PhysicalPartitionCPtr emptyPart = PhysicalPartition::CreateAndInsert(*m_db->Elements().GetRootSubject(), "EmptyNearestModel");
+    ASSERT_TRUE(emptyPart.IsValid());
+    PhysicalModelPtr emptyModel = PhysicalModel::CreateAndInsert(*emptyPart);
+    ASSERT_TRUE(emptyModel.IsValid());
+    emptyModelId = emptyModel->GetModelId();
+    }
+
+    DgnElementId solidBoxId = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(1, 1, 1), DPoint3d::From(2, 2, 2));
+    ASSERT_TRUE(solidBoxId.IsValid());
+    m_db->SaveChanges();
+
+    // Verify 1: footprint rejections & vertical polygon -> POLYGON EMPTY.
+    {
+    ECSqlStatement openFootprint;
+    ASSERT_EQ(ECSqlStatus::Success, openFootprint.Prepare(*m_db, "SELECT iModel_footprint(g.Geometry, 0.05) FROM GeomVLib.ElementGeometry(?) g"));
+    openFootprint.BindId(1, openLineId);
+    EXPECT_EQ(BE_SQLITE_ERROR, openFootprint.Step());
+
+    ECSqlStatement verticalFootprint;
+    ASSERT_EQ(ECSqlStatus::Success, verticalFootprint.Prepare(*m_db,
+        "SELECT ST_AsText(iModel_footprint(ST_GeomFromText('POLYGON Z ((0 0 0, 2 0 0, 2 0 3, 0 0 3, 0 0 0))'))), "
+        "       ST_IsEmpty(iModel_footprint(ST_GeomFromText('POLYGON Z ((0 0 0, 2 0 0, 2 0 3, 0 0 3, 0 0 0))'))) "
+        "FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, verticalFootprint.Step());
+    EXPECT_STREQ("POLYGON EMPTY", verticalFootprint.GetValueText(0));
+    EXPECT_EQ(1, verticalFootprint.GetValueInt(1));
+    }
+
+    // Verify 2: singular-scale solid and polyface parts are not valid solids and reject iModel_volume.
+    {
+    ECSqlStatement isSolidStmt;
+    ASSERT_EQ(ECSqlStatus::Success, isSolidStmt.Prepare(*m_db,
+        "SELECT iModel_is_solid(a.Geometry), iModel_is_solid(b.Geometry) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b"));
+    isSolidStmt.BindId(1, singularSolidElemId);
+    isSolidStmt.BindId(2, singularMeshElemId);
+    ASSERT_EQ(BE_SQLITE_ROW, isSolidStmt.Step());
+    EXPECT_EQ(0, isSolidStmt.GetValueInt(0));
+    EXPECT_EQ(0, isSolidStmt.GetValueInt(1));
+
+    ECSqlStatement badSolidVol;
+    ASSERT_EQ(ECSqlStatus::Success, badSolidVol.Prepare(*m_db, "SELECT iModel_volume(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    badSolidVol.BindId(1, singularSolidElemId);
+    EXPECT_EQ(BE_SQLITE_ERROR, badSolidVol.Step());
+
+    ECSqlStatement badMeshVol;
+    ASSERT_EQ(ECSqlStatus::Success, badMeshVol.Prepare(*m_db, "SELECT iModel_volume(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    badMeshVol.BindId(1, singularMeshElemId);
+    EXPECT_EQ(BE_SQLITE_ERROR, badMeshVol.Step());
+    }
+
+    // Verify 3: GeometryEntries class inheritance + explicit Primary (0), and 2D part Z=0 flattening.
+    {
+    ECSqlStatement classStmt;
+    ASSERT_EQ(ECSqlStatus::Success, classStmt.Prepare(*m_db,
+        "SELECT p.GeometryClass FROM GeomVLib.GeometryEntries(?) p ORDER BY p.EntryPath"));
+    classStmt.BindId(1, classOverrideHostId);
+    bvector<int> classes;
+    while (BE_SQLITE_ROW == classStmt.Step())
+        classes.push_back(classStmt.GetValueInt(0));
+    ASSERT_EQ(3U, classes.size());
+    EXPECT_EQ(static_cast<int>(DgnGeometryClass::Construction), classes[0]);
+    EXPECT_EQ(static_cast<int>(DgnGeometryClass::Dimension), classes[1]);
+    EXPECT_EQ(static_cast<int>(DgnGeometryClass::Primary), classes[2]);
+
+    ECSqlStatement drawStmt;
+    ASSERT_EQ(ECSqlStatus::Success, drawStmt.Prepare(*m_db,
+        "SELECT p.IGeometry FROM GeomVLib.GeometryEntries(?) p"));
+    drawStmt.BindId(1, drawingPartHostId);
+    ASSERT_EQ(BE_SQLITE_ROW, drawStmt.Step());
+    int fbBytes = 0;
+    void const* fbPtr = drawStmt.GetValueBlob(0, &fbBytes);
+    ASSERT_TRUE(fbPtr != nullptr && fbBytes > 0);
+    bvector<Byte> fbBuf(static_cast<Byte const*>(fbPtr), static_cast<Byte const*>(fbPtr) + fbBytes);
+    IGeometryPtr flatGeom = BentleyGeometryFlatBuffer::BytesToGeometry(fbBuf);
+    ASSERT_TRUE(flatGeom.IsValid());
+    DRange3d flatRange;
+    ASSERT_TRUE(flatGeom->TryGetRange(flatRange));
+    EXPECT_NEAR(0.0, flatRange.low.z, 1e-9);
+    EXPECT_NEAR(0.0, flatRange.high.z, 1e-9);
+    }
+
+    // Verify 4: multi-outer ParityRegion and PointString rejected by strict OGC ops; footprint still handles multi-outer ParityRegion.
+    {
+    ECSqlStatement parityWkt;
+    ASSERT_EQ(ECSqlStatus::Success, parityWkt.Prepare(*m_db, "SELECT ST_AsText(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    parityWkt.BindId(1, multiOuterParityId);
+    EXPECT_EQ(BE_SQLITE_ERROR, parityWkt.Step());
+
+    ECSqlStatement parityArea;
+    ASSERT_EQ(ECSqlStatus::Success, parityArea.Prepare(*m_db, "SELECT ST_Area(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    parityArea.BindId(1, multiOuterParityId);
+    EXPECT_EQ(BE_SQLITE_ERROR, parityArea.Step());
+
+    ECSqlStatement parityFootprint;
+    ASSERT_EQ(ECSqlStatus::Success, parityFootprint.Prepare(*m_db, "SELECT ST_Area(iModel_footprint(g.Geometry)) FROM GeomVLib.ElementGeometry(?) g"));
+    parityFootprint.BindId(1, multiOuterParityId);
+    ASSERT_EQ(BE_SQLITE_ROW, parityFootprint.Step());
+    EXPECT_NEAR(8.0, parityFootprint.GetValueDouble(0), 1e-9);
+
+    ECSqlStatement ptWkt;
+    ASSERT_EQ(ECSqlStatus::Success, ptWkt.Prepare(*m_db, "SELECT ST_AsText(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    ptWkt.BindId(1, pointStringElemId);
+    EXPECT_EQ(BE_SQLITE_ERROR, ptWkt.Step());
+
+    ECSqlStatement ptLen;
+    ASSERT_EQ(ECSqlStatus::Success, ptLen.Prepare(*m_db, "SELECT ST_Length(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    ptLen.BindId(1, pointStringElemId);
+    EXPECT_EQ(BE_SQLITE_ERROR, ptLen.Step());
+    }
+
+    // Verify 5: Nearest3d rejects non-OGC and 2D query geometries upfront even with k = 0 or empty model.
+    {
+    ECSqlStatement solidK0;
+    ASSERT_EQ(ECSqlStatus::Success, solidK0.Prepare(*m_db,
+        "SELECT n.ElementId FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 0) n"));
+    solidK0.BindId(1, solidBoxId);
+    EXPECT_EQ(BE_SQLITE_ERROR, solidK0.Step());
+
+    ECSqlStatement solidEmptyModel;
+    ASSERT_EQ(ECSqlStatus::Success, solidEmptyModel.Prepare(*m_db,
+        "SELECT n.ElementId FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 5, NULL, ?) n"));
+    solidEmptyModel.BindId(1, solidBoxId);
+    solidEmptyModel.BindId(2, emptyModelId);
+    EXPECT_EQ(BE_SQLITE_ERROR, solidEmptyModel.Step());
+
+    ECSqlStatement drawK0;
+    ASSERT_EQ(ECSqlStatus::Success, drawK0.Prepare(*m_db,
+        "SELECT n.ElementId FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 0) n"));
+    drawK0.BindId(1, drawingPartHostId);
+    EXPECT_EQ(BE_SQLITE_ERROR, drawK0.Step());
+    }
+    }
+

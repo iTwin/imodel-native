@@ -48,6 +48,7 @@ struct NonIndexedSpatialElement
 // Invariants:
 // - NEVER calls DgnElements::GetElement / DgnDb::Elements().Get<...>.
 // - NEVER uses CachedStatement / CachedECSqlStatement (avoids StatementCache deadlock).
+// - NEVER uses ECSqlStatement (avoids ECDb::Impl::m_mutex re-entrancy inside virtual-table callbacks).
 // - NEVER calls Render::GeometryParams::Resolve (no display appearance or subcategory loads).
 // - NEVER creates TextString via TextString::Create(m_db).
 // - Owns its own SnappyFromMemory decompression buffer and bounded part/nonindexed caches
@@ -59,12 +60,13 @@ private:
     DgnDbR                         m_db;
     BeSQLite::SnappyFromMemory     m_snappy;
 
-    // Cursor-owned non-cached statements (lazily prepared on first use).
+    // Cursor-owned non-cached raw SQLite statements (lazily prepared on first use).
     BeSQLite::Statement            m_elem3dMetaStmt;
     BeSQLite::Statement            m_elem3dStreamStmt;
     BeSQLite::Statement            m_elem2dMetaStmt;
     BeSQLite::Statement            m_elem2dStreamStmt;
-    ECSqlStatement                 m_partStmt;
+    BeSQLite::Statement            m_partStmt;
+    ECClassId                      m_geometryPartClassId;
 
     // Once-per-cursor model spatial-location classification cache.
     bool                           m_spatialModelsLoaded = false;

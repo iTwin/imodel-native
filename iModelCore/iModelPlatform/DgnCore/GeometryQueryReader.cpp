@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 #include "DgnPlatformInternal.h"
 #include "GeometryQueryReader.h"
+#include <cctype>
 #include <cmath>
 
 BEGIN_BENTLEY_DGN_NAMESPACE
@@ -11,6 +12,19 @@ BEGIN_BENTLEY_DGN_NAMESPACE
 namespace GeometryQuery {
 
 namespace {
+
+static bool IsSafeSqlIdentifier(Utf8CP name)
+    {
+    if (name == nullptr || name[0] == '\0')
+        return false;
+    for (Utf8CP p = name; *p != '\0'; ++p)
+        {
+        unsigned char const ch = static_cast<unsigned char>(*p);
+        if (!(std::isalnum(ch) || ch == '_'))
+            return false;
+        }
+    return true;
+    }
 
 static bool TransformRange(TransformCR xform, DRange3dCR inRange, DRange3dR outRange)
     {
@@ -122,8 +136,7 @@ static bool ClassifyAndPackIGeometry(
                     entry.m_kind = EntryKind::LineString;
                     entry.m_ogcType = OgcType::LineString;
                     }
-                else if (cv->GetBoundaryType() == CurveVector::BOUNDARY_TYPE_Outer
-                    || cv->GetBoundaryType() == CurveVector::BOUNDARY_TYPE_ParityRegion)
+                else if (IsSingleOgcPolygonCurveVector(*cv))
                     {
                     entry.m_kind = EntryKind::Polygon;
                     entry.m_ogcType = OgcType::Polygon;
@@ -183,6 +196,7 @@ void GeometryStreamCursorReader::Reset()
     m_elem2dMetaStmt.Finalize();
     m_elem2dStreamStmt.Finalize();
     m_partStmt.Finalize();
+    m_geometryPartClassId.Invalidate();
     m_spatialModelsLoaded = false;
     m_spatialModelIds.clear();
     m_nonIndexedLoaded = false;
@@ -198,27 +212,183 @@ bool GeometryStreamCursorReader::EnsureSpatialModelsLoaded(Utf8StringR err)
     if (m_spatialModelsLoaded)
         return true;
 
-    ECSqlStatement stmt;
-    ECSqlStatus status = stmt.Prepare(m_db, "SELECT ECInstanceId, IsTemplate, IsNotSpatiallyLocated FROM BisCore.GeometricModel3d");
-    bool hasNotSpatiallyLocated = status.IsSuccess();
-    if (!hasNotSpatiallyLocated)
+    m_spatialModelIds.clear();
+
+    // 1. Collect all ECClassIds deriving from BisCore.GeometricModel3d using raw SQLite
+    //    metadata tables (never ECSqlStatement, to avoid ECDb::Impl::m_mutex re-entrancy).
+    std::unordered_set<uint64_t> geomModel3dClasses;
+    {
+    BeSQLite::Statement hierarchyStmt;
+    DbResult rc = hierarchyStmt.Prepare(m_db,
+        "SELECT ch.ClassId"
+        " FROM ec_cache_ClassHierarchy ch"
+        " JOIN ec_Class bc ON bc.Id = ch.BaseClassId"
+        " JOIN ec_Schema bs ON bs.Id = bc.SchemaId"
+        " WHERE bs.Name = 'BisCore' AND bc.Name = 'GeometricModel3d'");
+    if (rc != BE_SQLITE_OK)
         {
-        // Pre-BisCore 1.0.8 fallback where IsNotSpatiallyLocated does not exist.
-        status = stmt.Prepare(m_db, "SELECT ECInstanceId, IsTemplate FROM BisCore.GeometricModel3d");
-        if (!status.IsSuccess())
-            {
-            err = "Failed to query BisCore.GeometricModel3d spatial model classification.";
-            return false;
-            }
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while resolving BisCore.GeometricModel3d classes."
+            : "Failed to prepare BisCore.GeometricModel3d class hierarchy query.";
+        return false;
+        }
+    while ((rc = hierarchyStmt.Step()) == BE_SQLITE_ROW)
+        geomModel3dClasses.insert(hierarchyStmt.GetValueUInt64(0));
+    if (rc != BE_SQLITE_DONE)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading BisCore.GeometricModel3d classes."
+            : "Database error reading BisCore.GeometricModel3d class hierarchy.";
+        return false;
+        }
+    }
+
+    if (geomModel3dClasses.empty())
+        {
+        m_spatialModelsLoaded = true;
+        return true;
         }
 
-    while (stmt.Step() == BE_SQLITE_ROW)
+    // 2. Discover physical SQLite column mapping(s) for GeometricModel3d.IsNotSpatiallyLocated.
+    //    Pre-BisCore 1.0.8 iModels have no IsNotSpatiallyLocated property and return 0 rows cleanly.
+    struct ExtraJoinTable
         {
-        DgnModelId modelId = stmt.GetValue(0).GetId<DgnModelId>();
-        bool isTemplate = !stmt.GetValue(1).IsNull() && stmt.GetValue(1).GetBoolean();
-        bool isNotSpatial = hasNotSpatiallyLocated && !stmt.GetValue(2).IsNull() && stmt.GetValue(2).GetBoolean();
+        Utf8String m_tableName;
+        Utf8String m_pkColumn;
+        Utf8String m_alias;
+        };
+    bvector<ExtraJoinTable> extraTables;
+    std::unordered_map<std::string, Utf8String> tableAliasByName;
+    tableAliasByName.emplace("bis_Model", "m");
+
+    bvector<Utf8String> extraSelectExprs;
+    std::unordered_map<std::string, int> exprIndexByKey;
+    std::unordered_map<uint64_t, int> notSpatialColIdxByClass;
+
+    {
+    BeSQLite::Statement propMapStmt;
+    DbResult rc = propMapStmt.Prepare(m_db,
+        "SELECT pm.ClassId, t.Name, c.Name,"
+        " (SELECT pk.Name FROM ec_Column pk WHERE pk.TableId = t.Id AND pk.OrdinalInPrimaryKey IS NOT NULL"
+        "  ORDER BY pk.OrdinalInPrimaryKey ASC LIMIT 1)"
+        " FROM ec_PropertyMap pm"
+        " JOIN ec_cache_ClassHierarchy ch ON ch.ClassId = pm.ClassId"
+        " JOIN ec_Class bc ON bc.Id = ch.BaseClassId"
+        " JOIN ec_Schema bs ON bs.Id = bc.SchemaId"
+        " JOIN ec_PropertyPath pp ON pp.Id = pm.PropertyPathId"
+        " JOIN ec_Property p ON p.Id = pp.RootPropertyId"
+        " JOIN ec_Column c ON c.Id = pm.ColumnId"
+        " JOIN ec_Table t ON t.Id = c.TableId"
+        " WHERE bs.Name = 'BisCore' AND bc.Name = 'GeometricModel3d'"
+        "   AND p.Name = 'IsNotSpatiallyLocated'"
+        "   AND pp.AccessString = 'IsNotSpatiallyLocated'"
+        "   AND c.IsVirtual = 0");
+    if (rc != BE_SQLITE_OK)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while resolving IsNotSpatiallyLocated mapping."
+            : "Failed to prepare IsNotSpatiallyLocated property mapping query.";
+        return false;
+        }
+    while ((rc = propMapStmt.Step()) == BE_SQLITE_ROW)
+        {
+        uint64_t const classId = propMapStmt.GetValueUInt64(0);
+        Utf8CP const tableName = propMapStmt.GetValueText(1);
+        Utf8CP const colName = propMapStmt.GetValueText(2);
+        Utf8CP const pkName = propMapStmt.IsColumnNull(3) ? nullptr : propMapStmt.GetValueText(3);
+        if (!IsSafeSqlIdentifier(tableName) || !IsSafeSqlIdentifier(colName))
+            {
+            err = "Unexpected SQLite identifier in BisCore.GeometricModel3d property mapping.";
+            return false;
+            }
+
+        Utf8String alias;
+        auto aliasIt = tableAliasByName.find(tableName);
+        if (aliasIt != tableAliasByName.end())
+            {
+            alias = aliasIt->second;
+            }
+        else
+            {
+            if (!IsSafeSqlIdentifier(pkName))
+                {
+                err = "Missing primary key column for overflow/joined BisCore.Model table.";
+                return false;
+                }
+            alias.Sprintf("j%zu", extraTables.size());
+            extraTables.push_back(ExtraJoinTable{tableName, pkName, alias});
+            tableAliasByName.emplace(tableName, alias);
+            }
+
+        std::string key = std::string(tableName) + "." + colName;
+        int colIdx = 0;
+        auto exprIt = exprIndexByKey.find(key);
+        if (exprIt != exprIndexByKey.end())
+            {
+            colIdx = exprIt->second;
+            }
+        else
+            {
+            colIdx = 3 + static_cast<int>(extraSelectExprs.size());
+            extraSelectExprs.push_back(Utf8PrintfString("%s.[%s]", alias.c_str(), colName));
+            exprIndexByKey.emplace(std::move(key), colIdx);
+            }
+        notSpatialColIdxByClass[classId] = colIdx;
+        }
+    if (rc != BE_SQLITE_DONE)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading IsNotSpatiallyLocated mapping."
+            : "Database error reading IsNotSpatiallyLocated property mapping.";
+        return false;
+        }
+    }
+
+    // 3. Scan bis_Model (plus any overflow/joined table) to classify spatially-located 3D models.
+    Utf8String sql("SELECT m.Id, m.ECClassId, m.IsTemplate");
+    for (Utf8StringCR expr : extraSelectExprs)
+        {
+        sql.append(", ");
+        sql.append(expr);
+        }
+    sql.append(" FROM bis_Model m");
+    for (ExtraJoinTable const& jt : extraTables)
+        sql.AppendFormatted(" LEFT JOIN [%s] %s ON %s.[%s] = m.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str());
+
+    BeSQLite::Statement modelStmt;
+    DbResult rc = modelStmt.Prepare(m_db, sql.c_str());
+    if (rc != BE_SQLITE_OK)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while preparing spatial model scan."
+            : "Failed to prepare spatial model classification query.";
+        return false;
+        }
+
+    while ((rc = modelStmt.Step()) == BE_SQLITE_ROW)
+        {
+        uint64_t const classId = modelStmt.GetValueUInt64(1);
+        if (geomModel3dClasses.find(classId) == geomModel3dClasses.end())
+            continue;
+
+        DgnModelId const modelId = modelStmt.GetValueId<DgnModelId>(0);
+        bool const isTemplate = !modelStmt.IsColumnNull(2) && (modelStmt.GetValueInt(2) != 0);
+        bool isNotSpatial = false;
+        auto colIt = notSpatialColIdxByClass.find(classId);
+        if (colIt != notSpatialColIdxByClass.end())
+            isNotSpatial = !modelStmt.IsColumnNull(colIt->second) && (modelStmt.GetValueInt(colIt->second) != 0);
+
         if (modelId.IsValid() && !isTemplate && !isNotSpatial)
             m_spatialModelIds.insert(modelId.GetValue());
+        }
+
+    if (rc != BE_SQLITE_DONE)
+        {
+        m_spatialModelIds.clear();
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while classifying spatial models."
+            : "Database error classifying spatial models.";
+        return false;
         }
 
     m_spatialModelsLoaded = true;
@@ -306,11 +476,149 @@ bool GeometryStreamCursorReader::EnsurePartStmt(Utf8StringR err)
     {
     if (m_partStmt.IsPrepared())
         return true;
-    ECSqlStatus status = m_partStmt.Prepare(m_db,
-        "SELECT GeometryStream, BBoxLow, BBoxHigh FROM BisCore.GeometryPart WHERE ECInstanceId = ?");
-    if (!status.IsSuccess())
+
+    // Resolve BisCore.GeometryPart ECClassId and physical column mappings using raw SQLite
+    // metadata tables (never ECSqlStatement, to avoid ECDb::Impl::m_mutex re-entrancy).
+    {
+    BeSQLite::Statement clsStmt;
+    DbResult rc = clsStmt.Prepare(m_db,
+        "SELECT c.Id"
+        " FROM ec_Class c"
+        " JOIN ec_Schema s ON s.Id = c.SchemaId"
+        " WHERE s.Name = 'BisCore' AND c.Name = 'GeometryPart'");
+    if (rc != BE_SQLITE_OK)
         {
-        err = "Failed to prepare BisCore.GeometryPart read statement.";
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while resolving BisCore.GeometryPart."
+            : "Failed to prepare BisCore.GeometryPart class lookup.";
+        return false;
+        }
+    rc = clsStmt.Step();
+    if (rc != BE_SQLITE_ROW)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading BisCore.GeometryPart class id."
+            : "BisCore.GeometryPart class is missing from database schema.";
+        return false;
+        }
+    m_geometryPartClassId = clsStmt.GetValueId<ECClassId>(0);
+    }
+
+    static Utf8CP const kAccessStrings[7] = {
+        "GeometryStream",
+        "BBoxLow.X", "BBoxLow.Y", "BBoxLow.Z",
+        "BBoxHigh.X", "BBoxHigh.Y", "BBoxHigh.Z",
+    };
+
+    struct ExtraJoinTable
+        {
+        Utf8String m_tableName;
+        Utf8String m_pkColumn;
+        Utf8String m_alias;
+        };
+    bvector<ExtraJoinTable> extraTables;
+    std::unordered_map<std::string, Utf8String> tableAliasByName;
+    tableAliasByName.emplace("bis_Element", "e");
+    Utf8String selectExprs[7];
+
+    {
+    BeSQLite::Statement propMapStmt;
+    DbResult rc = propMapStmt.Prepare(m_db,
+        "SELECT pp.AccessString, t.Name, c.Name,"
+        " (SELECT pk.Name FROM ec_Column pk WHERE pk.TableId = t.Id AND pk.OrdinalInPrimaryKey IS NOT NULL"
+        "  ORDER BY pk.OrdinalInPrimaryKey ASC LIMIT 1)"
+        " FROM ec_PropertyMap pm"
+        " JOIN ec_PropertyPath pp ON pp.Id = pm.PropertyPathId"
+        " JOIN ec_Column c ON c.Id = pm.ColumnId"
+        " JOIN ec_Table t ON t.Id = c.TableId"
+        " WHERE pm.ClassId = ?"
+        "   AND pp.AccessString IN ('GeometryStream','BBoxLow.X','BBoxLow.Y','BBoxLow.Z','BBoxHigh.X','BBoxHigh.Y','BBoxHigh.Z')"
+        "   AND c.IsVirtual = 0");
+    if (rc != BE_SQLITE_OK)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while resolving BisCore.GeometryPart columns."
+            : "Failed to prepare BisCore.GeometryPart property mapping query.";
+        return false;
+        }
+    propMapStmt.BindId(1, m_geometryPartClassId);
+    while ((rc = propMapStmt.Step()) == BE_SQLITE_ROW)
+        {
+        Utf8CP const access = propMapStmt.GetValueText(0);
+        Utf8CP const tableName = propMapStmt.GetValueText(1);
+        Utf8CP const colName = propMapStmt.GetValueText(2);
+        Utf8CP const pkName = propMapStmt.IsColumnNull(3) ? nullptr : propMapStmt.GetValueText(3);
+        if (!IsSafeSqlIdentifier(tableName) || !IsSafeSqlIdentifier(colName))
+            {
+            err = "Unexpected SQLite identifier in BisCore.GeometryPart property mapping.";
+            return false;
+            }
+
+        int slot = -1;
+        for (int i = 0; i < 7; ++i)
+            {
+            if (0 == BeStringUtilities::StricmpAscii(access, kAccessStrings[i]))
+                {
+                slot = i;
+                break;
+                }
+            }
+        if (slot < 0)
+            continue;
+
+        Utf8String alias;
+        auto aliasIt = tableAliasByName.find(tableName);
+        if (aliasIt != tableAliasByName.end())
+            {
+            alias = aliasIt->second;
+            }
+        else
+            {
+            if (!IsSafeSqlIdentifier(pkName))
+                {
+                err = "Missing primary key column for overflow/joined BisCore.GeometryPart table.";
+                return false;
+                }
+            alias.Sprintf("j%zu", extraTables.size());
+            extraTables.push_back(ExtraJoinTable{tableName, pkName, alias});
+            tableAliasByName.emplace(tableName, alias);
+            }
+
+        selectExprs[slot].Sprintf("%s.[%s]", alias.c_str(), colName);
+        }
+    if (rc != BE_SQLITE_DONE)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading BisCore.GeometryPart columns."
+            : "Database error reading BisCore.GeometryPart property mapping.";
+        return false;
+        }
+    }
+
+    for (int i = 0; i < 7; ++i)
+        {
+        if (selectExprs[i].empty())
+            {
+            err.Sprintf("Missing SQLite column mapping for BisCore.GeometryPart.%s.", kAccessStrings[i]);
+            return false;
+            }
+        }
+
+    Utf8String sql;
+    sql.Sprintf("SELECT %s, %s, %s, %s, %s, %s, %s FROM bis_Element e",
+        selectExprs[0].c_str(),
+        selectExprs[1].c_str(), selectExprs[2].c_str(), selectExprs[3].c_str(),
+        selectExprs[4].c_str(), selectExprs[5].c_str(), selectExprs[6].c_str());
+    for (ExtraJoinTable const& jt : extraTables)
+        sql.AppendFormatted(" LEFT JOIN [%s] %s ON %s.[%s] = e.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str());
+    sql.append(" WHERE e.Id = ? AND e.ECClassId IN (SELECT ClassId FROM ec_cache_ClassHierarchy WHERE BaseClassId = ?)");
+
+    DbResult rc = m_partStmt.Prepare(m_db, sql.c_str());
+    if (rc != BE_SQLITE_OK)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while preparing GeometryPart read statement."
+            : "Failed to prepare BisCore.GeometryPart read statement.";
         return false;
         }
     return true;
@@ -339,13 +647,6 @@ bool GeometryStreamCursorReader::ReadElementMetadata(DgnElementId elementId, Ele
         outMeta.m_coordDim = 3;
         outMeta.m_inSpatialIndex = !m_elem3dMetaStmt.IsColumnNull(2) && (m_elem3dMetaStmt.GetValueInt(2) != 0);
         outMeta.m_hasGeometryStream = (m_elem3dMetaStmt.GetValueInt(15) != 0);
-
-        bool const isSpatialModel = IsModelSpatiallyLocated(outMeta.m_modelId, err);
-        if (!err.empty())
-            return false;
-        outMeta.m_frame = isSpatialModel
-            ? GeometryFrame{FrameKind::Spatial3d, 0, 0}
-            : GeometryFrame{FrameKind::ModelLocal3d, outMeta.m_modelId.GetValue(), 0};
 
         if (!m_elem3dMetaStmt.IsColumnNull(3) && !m_elem3dMetaStmt.IsColumnNull(4) && !m_elem3dMetaStmt.IsColumnNull(5))
             {
@@ -378,13 +679,28 @@ bool GeometryStreamCursorReader::ReadElementMetadata(DgnElementId elementId, Ele
             if (hasBox)
                 outMeta.m_placementRange = placement.CalculateRange();
             }
+        m_elem3dMetaStmt.Reset();
+        m_elem3dMetaStmt.ClearBindings();
+
+        bool const isSpatialModel = IsModelSpatiallyLocated(outMeta.m_modelId, err);
+        if (!err.empty())
+            return false;
+        outMeta.m_frame = isSpatialModel
+            ? GeometryFrame{FrameKind::Spatial3d, 0, 0}
+            : GeometryFrame{FrameKind::ModelLocal3d, outMeta.m_modelId.GetValue(), 0};
         return true;
         }
     if (rc != BE_SQLITE_DONE)
         {
-        err = "Database error reading 3D element metadata.";
+        m_elem3dMetaStmt.Reset();
+        m_elem3dMetaStmt.ClearBindings();
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading 3D element metadata."
+            : "Database error reading 3D element metadata.";
         return false;
         }
+    m_elem3dMetaStmt.Reset();
+    m_elem3dMetaStmt.ClearBindings();
 
     // Try 2D geometric element.
     if (!EnsureElem2dMetaStmt(err))
@@ -432,13 +748,21 @@ bool GeometryStreamCursorReader::ReadElementMetadata(DgnElementId elementId, Ele
                 outMeta.m_placementRange = r;
                 }
             }
+        m_elem2dMetaStmt.Reset();
+        m_elem2dMetaStmt.ClearBindings();
         return true;
         }
     if (rc != BE_SQLITE_DONE)
         {
-        err = "Database error reading 2D element metadata.";
+        m_elem2dMetaStmt.Reset();
+        m_elem2dMetaStmt.ClearBindings();
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading 2D element metadata."
+            : "Database error reading 2D element metadata.";
         return false;
         }
+    m_elem2dMetaStmt.Reset();
+    m_elem2dMetaStmt.ClearBindings();
 
     return false;
     }
@@ -470,6 +794,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
 
     DRange3d currentSubRange = DRange3d::NullRange();
     bool hasCurrentSubRange = false;
+    bool hasExplicitGeometryClass = false;
     size_t entrySeq = 0;
 
     GeometryStreamIO::Collection collection(rawData, rawSize);
@@ -492,11 +817,16 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 break;
 
             case GeometryStreamIO::OpCode::BasicSymbology:
+                // Update GeometryParams metadata (subcategory / geometry class) WITHOUT calling Resolve().
+                reader.Get(egOp, geomParams);
+                hasExplicitGeometryClass = true;
+                break;
+
             case GeometryStreamIO::OpCode::Material:
             case GeometryStreamIO::OpCode::Pattern:
             case GeometryStreamIO::OpCode::AreaFill:
             case GeometryStreamIO::OpCode::LineStyleModifiers:
-                // Update GeometryParams metadata (subcategory / geometry class) WITHOUT calling Resolve().
+                // Update GeometryParams metadata WITHOUT calling Resolve().
                 reader.Get(egOp, geomParams);
                 break;
 
@@ -557,6 +887,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 inst.m_partIndex = partIdx;
                 inst.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 inst.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                inst.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
                 inst.m_transform = Transform::FromProduct(baseTransform, partToElem);
                 inst.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (hasCurrentSubRange)
@@ -588,6 +919,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 entry.m_kind = EntryKind::BRepEntity;
                 entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
                 entry.m_transform = baseTransform;
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (egOp.m_data == nullptr || egOp.m_dataSize == 0)
@@ -611,6 +943,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 entry.m_kind = EntryKind::TextString;
                 entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (hasCurrentSubRange)
                     entry.m_hasSubRange = TransformRange(baseTransform, currentSubRange, entry.m_subRange);
@@ -625,6 +958,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 entry.m_kind = EntryKind::Image;
                 entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (hasCurrentSubRange)
                     entry.m_hasSubRange = TransformRange(baseTransform, currentSubRange, entry.m_subRange);
@@ -674,6 +1008,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 GeometryEntry entry;
                 entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
                 entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
                 entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
                 if (!ClassifyAndPackIGeometry(igeom, baseTransform, is2d, entry, err))
                     return false;
@@ -712,32 +1047,59 @@ bool GeometryStreamCursorReader::ReadPartDefinition(
     m_partStmt.Reset();
     m_partStmt.ClearBindings();
     m_partStmt.BindId(1, partId);
+    m_partStmt.BindId(2, m_geometryPartClassId);
     DbResult rc = m_partStmt.Step();
-    if (rc != BE_SQLITE_ROW)
+    if (rc == BE_SQLITE_DONE)
         {
+        m_partStmt.Reset();
+        m_partStmt.ClearBindings();
         err.Sprintf("Referenced GeometryPart 0x%" PRIx64 " does not exist.", partId.GetValue());
         return false;
         }
-
-    int blobSize = 0;
-    void const* blob = m_partStmt.GetValue(0).GetBlob(&blobSize);
-    auto part = std::make_shared<PartDefinition>();
-    part->m_partId = partId.GetValue();
-    if (!m_partStmt.GetValue(1).IsNull() && !m_partStmt.GetValue(2).IsNull())
+    if (rc != BE_SQLITE_ROW)
         {
-        part->m_localBox = DRange3d::From(m_partStmt.GetValue(1).GetPoint3d(), m_partStmt.GetValue(2).GetPoint3d());
+        m_partStmt.Reset();
+        m_partStmt.ClearBindings();
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading GeometryPart."
+            : "Database error reading GeometryPart.";
+        return false;
         }
 
-    if (blob != nullptr && blobSize > 0)
+    auto part = std::make_shared<PartDefinition>();
+    part->m_partId = partId.GetValue();
+    if (!m_partStmt.IsColumnNull(1) && !m_partStmt.IsColumnNull(2) && !m_partStmt.IsColumnNull(3)
+        && !m_partStmt.IsColumnNull(4) && !m_partStmt.IsColumnNull(5) && !m_partStmt.IsColumnNull(6))
         {
-        GeometryStream stream;
-        if (DgnDbStatus::Success != stream.ReadGeometryStream(m_snappy, m_db, blob, blobSize))
-            {
-            err.Sprintf("Failed to decompress GeometryStream for GeometryPart 0x%" PRIx64 ".", partId.GetValue());
-            return false;
-            }
-        ++m_streamDecodesCount;
+        part->m_localBox = DRange3d::From(
+            DPoint3d::FromXYZ(m_partStmt.GetValueDouble(1), m_partStmt.GetValueDouble(2), m_partStmt.GetValueDouble(3)),
+            DPoint3d::FromXYZ(m_partStmt.GetValueDouble(4), m_partStmt.GetValueDouble(5), m_partStmt.GetValueDouble(6)));
+        }
 
+    GeometryStream stream;
+    bool hasStream = false;
+    if (!m_partStmt.IsColumnNull(0))
+        {
+        int const blobSize = m_partStmt.GetColumnBytes(0);
+        void const* blob = m_partStmt.GetValueBlob(0);
+        if (blob != nullptr && blobSize > 0)
+            {
+            if (DgnDbStatus::Success != stream.ReadGeometryStream(m_snappy, m_db, blob, blobSize))
+                {
+                m_partStmt.Reset();
+                m_partStmt.ClearBindings();
+                err.Sprintf("Failed to decompress GeometryStream for GeometryPart 0x%" PRIx64 ".", partId.GetValue());
+                return false;
+                }
+            hasStream = true;
+            ++m_streamDecodesCount;
+            }
+        }
+    m_partStmt.Reset();
+    m_partStmt.ClearBindings();
+
+    if (hasStream)
+        {
         bvector<PartDefinition> unusedParts;
         std::unordered_map<uint64_t, uint32_t> unusedMap;
         // Parts are decoded in part-local coordinates (Identity transform) and reused across all instances.
@@ -822,8 +1184,27 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
     streamStmt->Reset();
     streamStmt->ClearBindings();
     streamStmt->BindId(1, meta.m_elementId);
-    if (streamStmt->Step() != BE_SQLITE_ROW || streamStmt->IsColumnNull(0))
+    DbResult rc = streamStmt->Step();
+    if (rc == BE_SQLITE_DONE)
         {
+        streamStmt->Reset();
+        streamStmt->ClearBindings();
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        }
+    if (rc != BE_SQLITE_ROW)
+        {
+        streamStmt->Reset();
+        streamStmt->ClearBindings();
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading element GeometryStream."
+            : "Database error reading element GeometryStream.";
+        return false;
+        }
+    if (streamStmt->IsColumnNull(0))
+        {
+        streamStmt->Reset();
+        streamStmt->ClearBindings();
         outValue.RecomputeFlagsAndBBox();
         return true;
         }
@@ -832,6 +1213,8 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
     void const* blob = streamStmt->GetValueBlob(0);
     if (blob == nullptr || blobSize <= 0)
         {
+        streamStmt->Reset();
+        streamStmt->ClearBindings();
         outValue.RecomputeFlagsAndBBox();
         return true;
         }
@@ -839,9 +1222,13 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
     GeometryStream stream;
     if (DgnDbStatus::Success != stream.ReadGeometryStream(m_snappy, m_db, blob, blobSize))
         {
+        streamStmt->Reset();
+        streamStmt->ClearBindings();
         err.Sprintf("Failed to decompress GeometryStream for element 0x%" PRIx64 ".", meta.m_elementId.GetValue());
         return false;
         }
+    streamStmt->Reset();
+    streamStmt->ClearBindings();
     ++m_streamDecodesCount;
 
     std::unordered_map<uint64_t, uint32_t> partIndexById;
@@ -939,7 +1326,10 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElements(
 
     if (rc != BE_SQLITE_DONE)
         {
-        err = "Database error scanning nonindexed spatial 3D elements.";
+        m_nonIndexedElements.clear();
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while scanning nonindexed spatial elements."
+            : "Database error scanning nonindexed spatial 3D elements.";
         return false;
         }
 
