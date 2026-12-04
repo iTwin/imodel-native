@@ -106,10 +106,11 @@ struct GeometryEntry
     EntryKind        m_kind              = EntryKind::EmptyOgc;
     OgcType          m_ogcType           = OgcType::None;
     uint32_t         m_partIndex         = UINT32_MAX; // Valid when m_kind == EntryKind::PartInstance
-    uint64_t         m_subCategoryId     = 0;
-    uint32_t         m_geometryClass     = 0;
-    bool             m_hasSubRange       = false;
-    DRange3d         m_subRange          = DRange3d::NullRange();
+    uint64_t         m_subCategoryId            = 0;
+    uint32_t         m_geometryClass            = 0;
+    bool             m_hasSubRange              = false;
+    bool             m_hasExplicitGeometryClass = false;
+    DRange3d         m_subRange                 = DRange3d::NullRange();
     Transform        m_transform         = Transform::FromIdentity(); // PartInstance->query or BRep->query
     Utf8String       m_entryPath;
     bvector<Byte>    m_payload;          // BentleyGeometryFlatBuffer (for IGeometry kinds) or FB::BRepData (for BRepEntity)
@@ -242,6 +243,7 @@ bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR 
 // Helper for extracting linear polygon/ring coordinates from a CurveVector.
 bool IsLinearCurvePrimitive(ICurvePrimitiveCR prim);
 bool IsLinearCurveVector(CurveVectorCR cv);
+bool IsSingleOgcPolygonCurveVector(CurveVectorCR cv);
 bool TryExtractSinglePoint(ICurvePrimitiveCR prim, DPoint3dR outPt);
 bool TryExtractLineStringPoints(ICurvePrimitiveCR prim, bvector<DPoint3d>& outPts);
 bool TryExtractCurveVectorLinePoints(CurveVectorCR cv, bvector<DPoint3d>& outPts);

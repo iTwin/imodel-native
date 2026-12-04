@@ -6,7 +6,9 @@
 #include "GeometryQueryFunctions.h"
 #include "GeometryQueryVTabs.h"
 #include <BeSQLite/RTreeMatch.h>
+#include <cfloat>
 #include <cmath>
+#include <cstring>
 
 BEGIN_BENTLEY_DGN_NAMESPACE
 
@@ -1107,29 +1109,69 @@ struct Func_iModel_solid_dwithin final : ScalarFunction
 //=======================================================================================
 // R-tree Match Functions: XY-only overlap and monotone 3D lower-bound distance score
 //=======================================================================================
+static bool IsExactNullRange(DRange3dCR r)
+    {
+    return r.low.x == DBL_MAX && r.low.y == DBL_MAX && r.low.z == DBL_MAX
+        && r.high.x == -DBL_MAX && r.high.y == -DBL_MAX && r.high.z == -DBL_MAX;
+    }
+
+static bool ReadRTreeQueryBox(RTreeMatchFunction::QueryInfo const& info, DRange3dR outBox, bool& outIsNullRange)
+    {
+    outIsNullRange = false;
+    if (info.m_nParam != 1 || info.m_args == nullptr || info.m_coords == nullptr)
+        return false;
+    if (info.m_args[0].GetValueType() != DbValueType::BlobVal
+        || info.m_args[0].GetValueBytes() != static_cast<int>(sizeof(DRange3d)))
+        return false;
+    void const* blob = info.m_args[0].GetValueBlob();
+    if (blob == nullptr)
+        return false;
+    std::memcpy(&outBox, blob, sizeof(DRange3d));
+    if (IsExactNullRange(outBox))
+        {
+        outIsNullRange = true;
+        return true;
+        }
+    return true;
+    }
+
 struct RTree_spatial_overlap_aabb_xy final : RTreeMatchFunction
 {
     RTree_spatial_overlap_aabb_xy() : RTreeMatchFunction("iModel_spatial_overlap_aabb_xy", 1) {}
 
     int _TestRange(QueryInfo const& info) override
         {
-        if (info.m_nParam != 1 || info.m_args[0].GetValueBytes() != static_cast<int>(sizeof(DRange3d)))
+        DRange3d queryBox;
+        bool isNullRange = false;
+        if (info.m_nCoord < 4 || !ReadRTreeQueryBox(info, queryBox, isNullRange))
             return BE_SQLITE_ERROR;
 
         info.m_within = Within::Outside;
+        if (isNullRange)
+            return BE_SQLITE_OK;
 
-        RTree3dVal const bounds(*static_cast<DRange3dCP>(info.m_args[0].GetValueBlob()));
-        RTree3dValCP pt = reinterpret_cast<RTree3dValCP>(info.m_coords);
+        if (!std::isfinite(queryBox.low.x) || !std::isfinite(queryBox.high.x)
+            || !std::isfinite(queryBox.low.y) || !std::isfinite(queryBox.high.y)
+            || queryBox.low.x > queryBox.high.x || queryBox.low.y > queryBox.high.y)
+            return BE_SQLITE_ERROR;
 
-        bool const passedTest = (info.m_parentWithin == Within::Inside) ? true : bounds.Intersects2d(*pt);
+        double const minX = info.m_coords[0];
+        double const maxX = info.m_coords[1];
+        double const minY = info.m_coords[2];
+        double const maxY = info.m_coords[3];
+
+        bool const passedTest = (info.m_parentWithin == Within::Inside)
+            ? true
+            : (queryBox.low.x <= maxX && queryBox.high.x >= minX
+                && queryBox.low.y <= maxY && queryBox.high.y >= minY);
         if (!passedTest)
             return BE_SQLITE_OK;
 
         if (info.m_level > 0)
             {
             bool const containedXY = (info.m_parentWithin == Within::Inside)
-                || (bounds.m_minx <= pt->m_minx && bounds.m_maxx >= pt->m_maxx
-                    && bounds.m_miny <= pt->m_miny && bounds.m_maxy >= pt->m_maxy);
+                || (queryBox.low.x <= minX && queryBox.high.x >= maxX
+                    && queryBox.low.y <= minY && queryBox.high.y >= maxY);
             info.m_score = info.m_level;
             info.m_within = containedXY ? Within::Inside : Within::Partly;
             }
@@ -1148,16 +1190,30 @@ struct RTree_spatial_distance_aabb final : RTreeMatchFunction
 
     int _TestRange(QueryInfo const& info) override
         {
-        if (info.m_nParam != 1 || info.m_args[0].GetValueBytes() != static_cast<int>(sizeof(DRange3d)))
+        DRange3d queryBox;
+        bool isNullRange = false;
+        if (info.m_nCoord < 6 || !ReadRTreeQueryBox(info, queryBox, isNullRange))
             return BE_SQLITE_ERROR;
 
-        DRange3d const& queryBox = *static_cast<DRange3dCP>(info.m_args[0].GetValueBlob());
-        RTree3dValCP pt = reinterpret_cast<RTree3dValCP>(info.m_coords);
+        if (isNullRange)
+            {
+            info.m_within = Within::Outside;
+            return BE_SQLITE_OK;
+            }
+
+        if (!std::isfinite(queryBox.low.x) || !std::isfinite(queryBox.low.y) || !std::isfinite(queryBox.low.z)
+            || !std::isfinite(queryBox.high.x) || !std::isfinite(queryBox.high.y) || !std::isfinite(queryBox.high.z)
+            || queryBox.low.x > queryBox.high.x || queryBox.low.y > queryBox.high.y || queryBox.low.z > queryBox.high.z)
+            return BE_SQLITE_ERROR;
+
+        DRange3d const nodeRange = DRange3d::From(
+            info.m_coords[0], info.m_coords[2], info.m_coords[4],
+            info.m_coords[1], info.m_coords[3], info.m_coords[5]);
 
         // Child boxes are contained in parent boxes, so BoxDistance3d is a valid monotone
         // lower bound; SQLite pops its priority queue in nondecreasing m_score order.
         info.m_within = Within::Partly;
-        info.m_score = BoxDistance3d(queryBox, pt->ToRange());
+        info.m_score = BoxDistance3d(queryBox, nodeRange);
         return BE_SQLITE_OK;
         }
 };
@@ -1176,7 +1232,7 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"GeomVLib.GeometryEntries", "tvf", "(elementId)", "Read-only stream entry iterator expanding PartInstance occurrences with EntryPath, NativeType, PartId, SubCategoryId, GeometryClass, Geometry, and IGeometry.", "exact", "experimental"},
         {"GeomVLib.Candidates3d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative 3D spatial candidates via R-tree plus once-per-cursor cached nonindexed spatial elements.", "conservative_broad_phase", "experimental"},
         {"GeomVLib.Candidates2d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XY-only spatial candidates ignoring Z via XY R-tree match plus cached nonindexed elements.", "conservative_broad_phase", "experimental"},
-        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId]])", "Exact global 3D nearest-k using score-ordered R-tree best-first traversal with nonindexed population folded into stopping bound.", "exact", "experimental"},
+        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId]])", "Exact global 3D nearest-k over OGC-compatible 3D geometries using score-ordered R-tree best-first traversal with nonindexed population folded into stopping bound (errors on non-OGC query or candidate elements; scope with modelId or use Candidates3d + iModel_solid_distance for solids).", "exact", "experimental"},
         {"GeomVLib.Capabilities",    "tvf", "(kindFilter)", "Queryable capability matrix for registered geometry query functions, TVFs, and R-tree match functions (pass NULL or 'all', or filter by 'tvf'/'function'/'rtree_match').", "metadata", "experimental"},
 
         // OGC Construction & Interchange
@@ -1302,7 +1358,9 @@ void RegisterGeometryQueryExtensions(DgnDbR db)
         }
 
     ecsqlConfig.GetExperimentalVirtualSchemas().Add("GeomVLib");
-    RegisterGeometryQueryVTabs(db);
+    DbResult const vtabRc = RegisterGeometryQueryVTabs(db);
+    if (vtabRc != BE_SQLITE_OK)
+        LOG.errorv("One or more GeomVLib virtual table modules failed to register (DbResult=%d).", static_cast<int>(vtabRc));
     }
 
 } // namespace GeometryQuery

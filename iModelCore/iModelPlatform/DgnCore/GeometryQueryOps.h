@@ -66,6 +66,7 @@ bool OgcArea2d(PreparedGeometry const& a, double& outArea, InterruptCheck const&
 
 // --- 3D OGC Predicates & Metrics (true XYZ semantics; rejects mixed 2D/3D missing Z) ---
 
+bool ValidateOgc3dQueryGeometry(PreparedGeometry const& geom, Utf8CP opName, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool Ogc3DDistance(PreparedGeometry const& a, PreparedGeometry const& b, std::optional<double>& outDist, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool Ogc3DDWithin(PreparedGeometry const& a, PreparedGeometry const& b, double maxDistance, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool Ogc3DIntersects(PreparedGeometry const& a, PreparedGeometry const& b, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
