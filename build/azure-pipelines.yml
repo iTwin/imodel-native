@@ -19,6 +19,14 @@ parameters:
   displayName: Default itwinjs-core Branch Used for PR Validation
   type: string
   default: 'master' # Change to appropriate branch name when creating new release branch
+- name: windowsStaticAddon
+  displayName: Build the static Windows Node addon (MSVC)
+  type: boolean
+  default: false
+- name: windowsClangStaticAddon
+  displayName: Build the static Windows Node addon (Clang)
+  type: boolean
+  default: false
 
 
 resources:
@@ -47,4 +55,6 @@ extends:
     otherRepo: imodel-native-internal
     defaultNativeBranch: ${{ parameters.defaultNativeBranch }}
     defaultCoreBranch: ${{ parameters.defaultCoreBranch }}
+    windowsStaticAddon: ${{ parameters.windowsStaticAddon }}
+    windowsClangStaticAddon: ${{ parameters.windowsClangStaticAddon }}
 

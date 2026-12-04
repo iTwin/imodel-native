@@ -65,6 +65,18 @@ Run TypeScript tests and sample apps.
 
 ## Checking the WindowsStatic x64 package
 
+To try the static package in Azure DevOps, manually run the imodel-native or
+imodel-native-internal pipeline and enable **Build the static Windows Node addon
+(MSVC)** (`windowsStaticAddon`), **Build the static Windows Node addon (Clang)**
+(`windowsClangStaticAddon`), or both. These settings default to off and are
+available for non-release runs with the production configuration.
+
+The selected job builds the static package instead of the usual Windows Node
+addon; other native targets are unchanged. The static strategy does not run the
+addon's own unit-test target. The MSVC job publishes the package as
+`imodeljs-win32-x64` for the downstream Windows iTwin.js build. The Clang job
+publishes it separately as `imodeljs-win32-x64-clang-static`.
+
 In an initialized Windows x64 BentleyBuild shell, select the opt-in strategy:
 
 ```powershell
