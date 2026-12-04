@@ -183,6 +183,7 @@ using namespace connectivity;
 %precedence <pParseNode> '*'
 %token <pParseNode> '/' '%'
 
+%token <pParseNode> SQL_DOUBLE_COLON
 %precedence SQL_TOKEN_NATURAL SQL_TOKEN_CROSS SQL_TOKEN_FULL SQL_TOKEN_LEFT SQL_TOKEN_RIGHT SQL_TOKEN_INNER SQL_TOKEN_JOIN SQL_TOKEN_ON
 %precedence ')'
 %precedence '.'
@@ -209,7 +210,7 @@ using namespace connectivity;
 %type <pParseNode> column_ref column parameter range_variable
 /* neue Regeln bei OJ */
 %type <pParseNode> derived_column as_clause num_primary term num_value_exp term_add_sub
-%type <pParseNode> value_exp_primary simple_value_exp_primary unsigned_value_spec cast_spec fct_spec scalar_subquery
+%type <pParseNode> value_exp_primary simple_value_exp_primary unsigned_value_spec cast_spec postfix_cast_spec fct_spec scalar_subquery
 %type <pParseNode> general_value_spec iif_spec
 %type <pParseNode> aggregate_fct set_fct_type joined_table ecrelationship_join op_relationship_direction
 %type <pParseNode> row_value_constructor_commalist row_value_constructor row_value_constructor_elem
@@ -1142,7 +1143,7 @@ character_like_predicate_part_2:
         }
     ;
 other_like_predicate_part_2:
-    sql_not SQL_TOKEN_LIKE value_exp_primary opt_escape
+    sql_not SQL_TOKEN_LIKE num_primary opt_escape
         {
             $$ = SQL_NEW_RULE; // like_predicate: rule 1
             $$->append($1);
@@ -2196,6 +2197,31 @@ value_exp_primary:
 
 num_primary:
         value_exp_primary
+    |   postfix_cast_spec
+    ;
+
+postfix_cast_spec:
+        num_primary SQL_DOUBLE_COLON cast_target
+        {
+            $$ = SQL_NEW_RULE;
+            $$->append($1);
+            $$->append($2);
+            $$->append($3);
+        }
+    |   char_primary SQL_DOUBLE_COLON cast_target
+        {
+            $$ = SQL_NEW_RULE;
+            $$->append($1);
+            $$->append($2);
+            $$->append($3);
+        }
+    |   datetime_primary SQL_DOUBLE_COLON cast_target
+        {
+            $$ = SQL_NEW_RULE;
+            $$->append($1);
+            $$->append($2);
+            $$->append($3);
+        }
     ;
 
 factor:

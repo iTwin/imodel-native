@@ -1079,6 +1079,32 @@ BentleyStatus ECSqlParser::ParseCastSpec(std::unique_ptr<ValueExp>& exp, OSQLPar
     if (SUCCESS != ParseValueExp(castOperandExp, castOperandNode))
         return ERROR;
 
+    return ParseCastTarget(exp, std::move(castOperandExp), castTargetNode);
+    }
+
+//-----------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+BentleyStatus ECSqlParser::ParsePostfixCastSpec(std::unique_ptr<ValueExp>& exp, OSQLParseNode const* parseNode) const
+    {
+    if (!SQL_ISRULE(parseNode, postfix_cast_spec) || parseNode->count() != 3)
+        {
+        BeAssert(false && "Wrong grammar");
+        return ERROR;
+        }
+
+    std::unique_ptr<ValueExp> castOperandExp = nullptr;
+    if (SUCCESS != ParseValueExp(castOperandExp, parseNode->getChild(0)))
+        return ERROR;
+
+    return ParseCastTarget(exp, std::move(castOperandExp), parseNode->getChild(2));
+    }
+
+//-----------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+BentleyStatus ECSqlParser::ParseCastTarget(std::unique_ptr<ValueExp>& exp, std::unique_ptr<ValueExp> castOperandExp, OSQLParseNode const* castTargetNode) const
+    {
     const bool isArrayTargetType = SQL_ISRULE(castTargetNode, cast_target_array);
     OSQLParseNode const* scalarTargetNode = nullptr;
 
@@ -2790,7 +2816,7 @@ BentleyStatus ECSqlParser::ParseLikePredicate(std::unique_ptr<BooleanExp>& exp, 
 BentleyStatus ECSqlParser::ParseLikePredicatePart2(std::unique_ptr<ComputedExp>& exp, BooleanSqlOperator& likeOperator, OSQLParseNode const* parseNode) const
     {
     //character_like_predicate_part_2: sql_not SQL_TOKEN_LIKE string_value_exp opt_escape
-    //other_like_predicate_part_2: sql_not SQL_TOKEN_LIKE value_exp_primary opt_escape
+    //other_like_predicate_part_2: sql_not SQL_TOKEN_LIKE num_primary opt_escape
     if (!SQL_ISRULE(parseNode, character_like_predicate_part_2) && !SQL_ISRULE(parseNode, other_like_predicate_part_2))
         {
         BeAssert(false && "Invalid grammar. Expecting character_like_predicate_part_2 or other_like_predicate_part_2");
@@ -3657,6 +3683,8 @@ BentleyStatus ECSqlParser::ParseValueExp(std::unique_ptr<ValueExp>& valueExp, OS
             {
                 case OSQLParseNode::cast_spec:
                     return ParseCastSpec(valueExp, parseNode);
+                case OSQLParseNode::postfix_cast_spec:
+                    return ParsePostfixCastSpec(valueExp, parseNode);
                 case OSQLParseNode::column_ref:
                     return ParseColumnRef(valueExp, parseNode, false);
                 case OSQLParseNode::num_value_exp:
@@ -3667,6 +3695,13 @@ BentleyStatus ECSqlParser::ParseValueExp(std::unique_ptr<ValueExp>& valueExp, OS
                     return ParseConcatenation(valueExp, parseNode);
                 case OSQLParseNode::datetime_value_exp:
                     return ParseDatetimeValueExp(valueExp, parseNode);
+                case OSQLParseNode::datetime_primary:
+                    {
+                    OSQLParseNode const* valueFctNode = parseNode->getByRule(OSQLParseNode::datetime_value_fct);
+                    if (valueFctNode == nullptr)
+                        return ERROR;
+                    return ParseDatetimeValueFct(valueExp, *valueFctNode);
+                    }
                 case OSQLParseNode::factor:
                     return ParseFactor(valueExp, parseNode);
                 case OSQLParseNode::aggregate_fct:
@@ -4694,6 +4729,40 @@ BentleyStatus ECSqlParseContext::FinalizeParsing(Exp& rootExp)
         {
         if (!parameterExp->TryDetermineParameterExpType(*this, *parameterExp))
             parameterExp->SetDefaultTargetExpInfo();
+        }
+
+    // Named parameters share one binder. If any occurrence was typed explicitly by a cast,
+    // all explicit types must agree and the other occurrences adopt that type.
+    bmap<Utf8String, ParameterExp*, CompareIUtf8Ascii> explicitlyTypedParams;
+    for (ParameterExp* parameterExp : m_parameterExpList)
+        {
+        if (!parameterExp->IsNamedParameter() || !parameterExp->HasExplicitType())
+            continue;
+
+        auto it = explicitlyTypedParams.find(parameterExp->GetParameterName());
+        if (it == explicitlyTypedParams.end())
+            {
+            explicitlyTypedParams[parameterExp->GetParameterName()] = parameterExp;
+            continue;
+            }
+
+        if (it->second->GetTypeInfo() != parameterExp->GetTypeInfo())
+            {
+            Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECSQL, ECDbIssueId::ECDb_0755,
+                "Parameter ':%s' is cast to incompatible input types '%s' and '%s'. All casts of a named parameter must use the same input type.",
+                parameterExp->GetParameterName().c_str(), CastExp::TypeToString(it->second->GetTypeInfo()).c_str(), CastExp::TypeToString(parameterExp->GetTypeInfo()).c_str());
+            return ERROR;
+            }
+        }
+
+    for (ParameterExp* parameterExp : m_parameterExpList)
+        {
+        if (!parameterExp->IsNamedParameter() || parameterExp->HasExplicitType())
+            continue;
+
+        auto it = explicitlyTypedParams.find(parameterExp->GetParameterName());
+        if (it != explicitlyTypedParams.end())
+            parameterExp->SetTargetExpInfo(it->second->GetTypeInfo());
         }
 
     if (GetDeferFinalize()) {
