@@ -168,7 +168,6 @@ DbResult InstanceRepository::Read(ECInstanceKeyCR instKey, BeJsValue outInstance
             ECSqlRowAdaptor adaptor(m_ecdb);
             bool wantGeometry = userOptions["wantGeometry"].asBool(false);
             bool convertClassIdsToClassNames = userOptions["convertClassIdsToClassNames"].asBool(false);
-            bool useClassFullNameInsteadofClassName = userOptions["useClassFullNameInsteadofClassName"].asBool(false);
             adaptor.GetOptions().SetAbbreviateBlobs(false);
             adaptor.GetOptions().SetConvertClassIdsToClassNames(convertClassIdsToClassNames || fmt == JsFormat::JsName);
             adaptor.GetOptions().SetUseJsNames(fmt == JsFormat::JsName);
