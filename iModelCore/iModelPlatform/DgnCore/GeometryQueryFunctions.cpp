@@ -1106,6 +1106,96 @@ struct Func_iModel_solid_dwithin final : ScalarFunction
         }
 };
 
+struct Func_iModel_is_ogc final : ScalarFunction
+{
+    Func_iModel_is_ogc() : ScalarFunction("iModel_is_ogc", 1, DbValueType::IntegerVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        bool isOgc = false;
+        if (!NativeIsOgc(*g.Get(), isOgc, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultInt(isOgc ? 1 : 0);
+        }
+};
+
+struct Func_iModel_entry_count final : ScalarFunction
+{
+    Func_iModel_entry_count() : ScalarFunction("iModel_entry_count", 1, DbValueType::IntegerVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        size_t count = 0;
+        if (!NativeEntryCount(*g.Get(), count, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultInt64(static_cast<int64_t>(count));
+        }
+};
+
+struct Func_iModel_can_footprint final : ScalarFunction
+{
+    Func_iModel_can_footprint() : ScalarFunction("iModel_can_footprint", 1, DbValueType::IntegerVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        bool canFootprint = false;
+        if (!NativeCanFootprint(*g.Get(), canFootprint, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultInt(canFootprint ? 1 : 0);
+        }
+};
+
 //=======================================================================================
 // R-tree Match Functions: XY-only overlap and monotone 3D lower-bound distance score
 //=======================================================================================
@@ -1232,7 +1322,7 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"GeomVLib.GeometryEntries", "tvf", "(elementId)", "Read-only stream entry iterator expanding PartInstance occurrences with EntryPath, NativeType, PartId, SubCategoryId, GeometryClass, Geometry, and IGeometry.", "exact", "experimental"},
         {"GeomVLib.Candidates3d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative 3D spatial candidates via R-tree plus once-per-cursor cached nonindexed spatial elements.", "conservative_broad_phase", "experimental"},
         {"GeomVLib.Candidates2d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XY-only spatial candidates ignoring Z via XY R-tree match plus cached nonindexed elements.", "conservative_broad_phase", "experimental"},
-        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId]])", "Exact global 3D nearest-k over OGC-compatible 3D geometries using score-ordered R-tree best-first traversal with nonindexed population folded into stopping bound (errors on non-OGC query or candidate elements; scope with modelId or use Candidates3d + iModel_solid_distance for solids).", "exact", "experimental"},
+        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId [, chordTolerance]]])", "Exact global 3D nearest-k using score-ordered R-tree best-first traversal with nonindexed population folded into stopping bound. With 4 args (or NULL chordTolerance), evaluates strict OGC 3D geometries only (errors on non-OGC). With an explicit positive 5th chordTolerance argument, supports mixed 3D geometry (solids, meshes, curved surfaces, BReps, curves, OGC) by stroking/faceting curved primitives at chordTolerance and skipping text/image-only candidates.", "exact_or_explicit_tolerance", "experimental"},
         {"GeomVLib.Capabilities",    "tvf", "(kindFilter)", "Queryable capability matrix for registered geometry query functions, TVFs, and R-tree match functions (pass NULL or 'all', or filter by 'tvf'/'function'/'rtree_match').", "metadata", "experimental"},
 
         // OGC Construction & Interchange
@@ -1266,6 +1356,9 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"iModel_footprint",       "function", "(geom [, chordTolerance])",                  "Explicit 2D XY occupied-area footprint polygon/multipolygon preserving holes.", "explicit_tolerance", "experimental"},
         {"iModel_tessellate",      "function", "(geom, chordTolerance)",                     "Explicit boundary tessellation of solids, surfaces, or BReps into Polyface meshes.", "explicit_tolerance", "experimental"},
         {"iModel_is_solid",        "function", "(geom)",                                     "Returns 1 iff value represents valid closed solid(s) supported by native solid operations.", "exact", "experimental"},
+        {"iModel_is_ogc",          "function", "(geom)",                                     "Returns 1 iff value is empty or all resolved entries are lossless OGC primitives (Point, MultiPoint, LineString, Polygon).", "exact", "experimental"},
+        {"iModel_entry_count",     "function", "(geom)",                                     "Returns the number of resolved geometry entries after GeometryPart expansion (0 for empty).", "metadata", "experimental"},
+        {"iModel_can_footprint",   "function", "(geom)",                                     "Returns 1 iff value is empty or all resolved entries support iModel_footprint (solids, meshes, surfaces, BReps, areal curves/polygons).", "exact", "experimental"},
         {"iModel_volume",          "function", "(geom)",                                     "Strict closed-solid volume for a single validated solid (errors on open meshes or multi-solid unions).", "exact", "experimental"},
         {"iModel_surface_area",    "function", "(geom)",                                     "True 3D surface area of a single solid, mesh, surface, or closed planar region entry (solid closure not required; errors on multi-entry values).", "exact", "experimental"},
         {"iModel_solid_intersects","function", "(geomA, geomB)",                             "Strict occupied-solid intersection including touching and containment.", "exact", "experimental"},
@@ -1318,6 +1411,9 @@ void RegisterGeometryQueryExtensions(DgnDbR db)
         new Func_iModel_footprint(2),
         new Func_iModel_tessellate(),
         new Func_iModel_is_solid(),
+        new Func_iModel_is_ogc(),
+        new Func_iModel_entry_count(),
+        new Func_iModel_can_footprint(),
         new Func_iModel_volume(),
         new Func_iModel_surface_area(),
         new Func_iModel_solid_intersects(),

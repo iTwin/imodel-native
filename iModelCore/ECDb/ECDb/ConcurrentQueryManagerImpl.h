@@ -227,7 +227,7 @@ struct CachedConnection final : std::enable_shared_from_this<CachedConnection> {
         QueryAdaptorCache const& GetAdaptorCache() const { return m_adaptorCache; }
         QueryAdaptorCache& GetAdaptorCacheR() { return m_adaptorCache; }
         ~CachedConnection();
-        void SyncAttachDbs();
+        void SyncAttachDbs(std::vector<AttachFileInfo> const* preloadedPrimaryAttachDbs = nullptr);
         ECDB_EXPORT void Execute(std::function<void(QueryAdaptorCache&,RunnableRequestBase&)>, std::unique_ptr<RunnableRequestBase>, std::unique_ptr<RunnableRequestBase>* completedRequest = nullptr);
         void Reset(bool detachDbs);
         void InterruptIf(std::function<bool(RunnableRequestBase const&)>,bool cancel);
@@ -268,6 +268,10 @@ struct ConnectionCache final {
         bool m_observerOpenFailed = false;
         ECDb const& m_primaryDb;
         recursive_mutex_t m_mutex;
+        // Serializes background PRAGMA database_list probes on m_primaryDb against synchronous
+        // primary-connection queries so worker/monitor attachment sync never clobbers primaryDb's
+        // SQLite error state between Step() and GetLastError().
+        recursive_mutex_t m_primaryQueryMutex;
         uint32_t m_poolSize;
         uint64_t m_primaryAttachFileHash = 0;
         uint32_t m_primaryDataVersion = 0; // guarded by m_versionMutex
@@ -282,6 +286,7 @@ struct ConnectionCache final {
         // Only read-only, worker-only managers may auto-shutdown. Blocks primary use atomically with that decision.
         ECDB_EXPORT bool TryBlockPrimaryConnectionForShutdown();
         ECDb const& GetPrimaryDb() const { return m_primaryDb; }
+        recursive_mutex_t& GetPrimaryQueryMutex() { return m_primaryQueryMutex; }
         ECDB_EXPORT std::shared_ptr<CachedConnection> GetConnection(RunnableRequestBase&);
         ECDB_EXPORT CachedConnection* TryGetSyncConnection();
         // Lazily creates and returns the shared schema-source connection, or nullptr if it cannot be

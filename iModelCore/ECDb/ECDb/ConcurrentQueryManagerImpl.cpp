@@ -429,7 +429,16 @@ void CachedQueryAdaptor::CachedQueryAdaptor::ReleaseMemory() {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-void CachedConnection::SyncAttachDbs() {
+void CachedConnection::SyncAttachDbs(std::vector<AttachFileInfo> const* preloadedPrimaryAttachDbs) {
+    // Acquire primary attachment list outside m_mutexReq (or use preloaded snapshot from ConnectionCache)
+    // to preserve lock order: m_primaryQueryMutex -> m_mutex -> m_mutexReq.
+    std::vector<AttachFileInfo> localPrimaryAttachDbs;
+    if (preloadedPrimaryAttachDbs == nullptr) {
+        recursive_guard_t primaryLock(m_cache.GetPrimaryQueryMutex());
+        localPrimaryAttachDbs = GetPrimaryDb().GetAttachedDbs();
+        preloadedPrimaryAttachDbs = &localPrimaryAttachDbs;
+    }
+
     recursive_guard_t lock(m_mutexReq);
     if (m_request != nullptr || !m_db.IsDbOpen()) {
         // cannot sync attach dbs if request is pending.
@@ -437,7 +446,7 @@ void CachedConnection::SyncAttachDbs() {
     }
 
     // simple fast way to verify if attach file have changed or not.
-    const auto primaryAttachDbs = GetPrimaryDb().GetAttachedDbs();
+    const auto& primaryAttachDbs = *preloadedPrimaryAttachDbs;
     m_adaptorCache.SetHasAttachedData(std::any_of(primaryAttachDbs.begin(), primaryAttachDbs.end(), [](auto const& file) {
         return file.m_type != AttachFileType::Main && file.m_type != AttachFileType::Temp && file.m_type != AttachFileType::SchemaSync;
     }));
@@ -511,9 +520,9 @@ void CachedConnection::Execute(std::function<void(QueryAdaptorCache&,RunnableReq
     };
     try {
         auto dataVersion = m_cache.GetDataVersion();
+        SyncAttachDbs();
         {
             recursive_guard_t lock(m_mutexReq);
-            SyncAttachDbs();
             SetRequest(std::move(request));
             RefreshIfPrimaryChanged(dataVersion);
         }
@@ -752,8 +761,18 @@ std::shared_ptr<CachedConnection> CachedConnection::Make(ConnectionCache& cache,
 // @bsimethod
 //---------------------------------------------------------------------------------------
 void ConnectionCache::SyncAttachDbs() {
+    std::vector<AttachFileInfo> primaryAttachDbs;
+    {
+        // Skip monitor poll while a synchronous primary-connection query is running so we neither
+        // stall the monitor thread nor clobber primaryDb's SQLite error state.
+        std::unique_lock<recursive_mutex_t> primaryLock(m_primaryQueryMutex, std::try_to_lock);
+        if (!primaryLock.owns_lock())
+            return;
+        primaryAttachDbs = GetPrimaryDb().GetAttachedDbs();
+    }
+
     FNV1HashBuilder builder;
-    for (auto& file : GetPrimaryDb().GetAttachedDbs()) {
+    for (auto& file : primaryAttachDbs) {
         if (file.m_type == AttachFileType::SchemaSync  || file.m_type == AttachFileType::Main || file.m_type == AttachFileType::Temp) {
             continue;
         }
@@ -770,7 +789,7 @@ void ConnectionCache::SyncAttachDbs() {
     m_primaryAttachFileHash = hashCode;
     for (auto& conn: m_conns) {
         if (conn != nullptr)
-            conn->SyncAttachDbs();
+            conn->SyncAttachDbs(&primaryAttachDbs);
     }
 }
 
@@ -1305,6 +1324,7 @@ void RunnableRequestQueue::ExecuteSynchronously(ConnectionCache& conns, std::uni
         runnableReq->SetResponse(runnableReq->CreateShutDownResponse());
         return;
     }
+    recursive_guard_t primaryGuard(conns.GetPrimaryQueryMutex());
     log_trace("%s executing query synchronously [id=%" PRIu32 "] started.", GetTimestamp().c_str(), runnableReq->GetId());
     runnableReq->OnDequeued();
     conn->Execute([](QueryAdaptorCache& adaptorCache, RunnableRequestBase& runnableQuery) {
@@ -1881,8 +1901,11 @@ void QueryHelper::Execute(QueryAdaptorCache& adaptorCache, CachedQueryAdaptor& c
     if (rc == BE_SQLITE_INTERRUPT || rc == BE_SQLITE_BUSY) {
         setResult(status::partial, false);
     } else if (rc != BE_SQLITE_DONE) {
-        DbResult lastError;
-        std::string sqlStepError = cachedAdaptor.GetWorkerConn()->GetLastError(&lastError);
+        DbResult lastError = BE_SQLITE_OK;
+        Db const* stepConn = (cachedAdaptor.GetUsePrimaryConn() && stmt.GetECDb() != nullptr)
+            ? static_cast<Db const*>(stmt.GetECDb())
+            : static_cast<Db const*>(cachedAdaptor.GetWorkerConn());
+        std::string sqlStepError = (stepConn != nullptr) ? stepConn->GetLastError(&lastError) : std::string();
         if (lastError != BE_SQLITE_OK) {
             setError(QueryResponse::Status::Error_ECSql_StepFailed, SqlPrintfString("concurrent query step() failed: %s", sqlStepError.c_str()).GetUtf8CP());
         }

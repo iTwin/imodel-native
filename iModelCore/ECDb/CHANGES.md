@@ -20,6 +20,11 @@ This document including important changes to syntax or file format.
 * Schema remapping cleans virtual `RelECClassId` property maps only alongside shared navigation `Id` columns, preventing partial cleanup of non-shared foreign-key navigation properties.
 * `DbMapValidator` now reports `ECDb_0754` when a foreign-key partition view fails to load (Error during schema import and diagnostic validation; Warning during `AfterSchemaChangeSetApplied`) and reports `ECDb_0755` as a diagnostic Warning in `PRAGMA validate_persisted_mappings` when a foreign-key relationship splits across multiple columns in one table hierarchy. `PRAGMA validate_persisted_mappings` clears the ECDb cache before reloading `DbSchema` so live statements and writers cannot retain stale pointers.
 
+## `12/04/2026`: Propagate SQLite step errors for `usePrimaryConn` ConcurrentQuery requests
+* `QueryHelper::Execute` in `ConcurrentQueryManagerImpl` now reads `GetLastError` from `stmt.GetECDb()` when `cachedAdaptor.GetUsePrimaryConn()` is true instead of from the worker connection, so SQLite/virtual-table step errors executed on the primary connection are returned in `QueryResponse::GetError()` rather than being swallowed as empty strings.
+* `ConnectionCache::SyncAttachDbs` and `CachedConnection::SyncAttachDbs` now synchronize `GetPrimaryDb().GetAttachedDbs()` (`PRAGMA database_list`) with `RunnableRequestQueue::ExecuteSynchronously` via `ConnectionCache::m_primaryQueryMutex` (skipping the periodic monitor poll with `try_to_lock` while a synchronous primary query is active), preventing background attachment checks from overwriting `m_primaryDb`'s SQLite error code and message between `Step()` and `GetLastError()`.
+* Profile and ECSql versions are unchanged.
+
 ## `12/03/2026`: Fix ECSQL parameter index mapping when `SELECT` and `FROM` both contain parameters
 * `ECSqlParameterMap::AddBinder` now maps named parameters to their 1-based prepare-order slot (`m_binders.size()`) instead of `ParameterExp::GetParameterIndex()`. Because `SingleSelectStatementExp` finalizes `FROM` before `SELECT`, queries containing parameters in both `SELECT` and `FROM` (such as table-valued functions) previously rotated named parameter binders to the wrong slots in release builds and triggered a `BeAssert` in debug builds.
 * Profile and ECSql versions are unchanged.

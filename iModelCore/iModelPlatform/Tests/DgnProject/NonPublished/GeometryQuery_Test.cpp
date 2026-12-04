@@ -1568,3 +1568,400 @@ TEST_F(GeometryQueryTests, MediumReviewRegressions)
     }
     }
 
+//---------------------------------------------------------------------------------------
+// Regression coverage for real-world analytics fixes:
+// 1. Primary-connection ConcurrentQuery step error propagation
+// 2. Empty GeometryStream IS NULL filtering & model-scoped non-indexed scan
+// 3. GeomVLib.Nearest3d explicit 5th chordTolerance arg for mixed 3D geometry
+// 4. Single-pass footprint union with XY centering (large mesh + State Plane)
+// 5. Local-origin faceting for State Plane hollow parity-region extrusions
+// 6. Filter/introspection predicates: iModel_is_ogc, iModel_entry_count, iModel_can_footprint
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, RealWorldAnalyticsFixes)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    PhysicalModelPtr isolatedModel = DgnDbTestUtils::InsertPhysicalModel(*m_db, "AnalyticsIsolatedModel");
+    ASSERT_TRUE(isolatedModel.IsValid());
+
+    // Empty geometric element (NULL GeometryStream, not in SpatialIndex) should never appear in candidates.
+    DgnElementId emptyGeomElemId;
+    {
+    auto emptyElem = GenericPhysicalObject::Create(*isolatedModel, GetDefaultCategoryId());
+    ASSERT_TRUE(emptyElem.IsValid());
+    auto inserted = m_db->Elements().Insert(*emptyElem);
+    ASSERT_TRUE(inserted.IsValid());
+    emptyGeomElemId = inserted->GetElementId();
+    }
+
+    // State Plane coordinates (~1e6) hollow parity-region extrusion (CW inner hole listed first),
+    // adjacent box, partial hole-overlapping union, and mesh with a near-vertical hairline sheet.
+    double const spX = 1.25e6;
+    double const spY = 4.75e6;
+    DgnElementId spHollowExtrusionId;
+    DgnElementId spAdjacentBoxId;
+    DgnElementId spPartialOverlapId;
+    DgnElementId spHairlineSheetMeshId;
+    {
+    CurveVectorPtr parity = CurveVector::Create(CurveVector::BOUNDARY_TYPE_ParityRegion);
+    bvector<DPoint3d> cwHole = {
+        DPoint3d::From(spX + 3.0, spY + 3.0, 0.0),
+        DPoint3d::From(spX + 3.0, spY + 7.0, 0.0),
+        DPoint3d::From(spX + 7.0, spY + 7.0, 0.0),
+        DPoint3d::From(spX + 7.0, spY + 3.0, 0.0),
+        DPoint3d::From(spX + 3.0, spY + 3.0, 0.0),
+    };
+    parity->Add(CurveVector::CreateLinear(cwHole, CurveVector::BOUNDARY_TYPE_Inner));
+    parity->Add(CurveVector::CreateRectangle(spX, spY, spX + 10.0, spY + 10.0, 0.0, CurveVector::BOUNDARY_TYPE_Outer));
+    ISolidPrimitivePtr extrusion = ISolidPrimitive::CreateDgnExtrusion(DgnExtrusionDetail(parity, DVec3d::From(0, 0, 5.0), true));
+    ASSERT_TRUE(extrusion.IsValid());
+
+    auto elem = GenericPhysicalObject::Create(*isolatedModel, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*isolatedModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*extrusion));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    spHollowExtrusionId = inserted->GetElementId();
+
+    spAdjacentBoxId = InsertSolidBox(*isolatedModel, GetDefaultCategoryId(), DPoint3d::From(spX + 13.0, spY + 5.0, 2.5), DPoint3d::From(2.0, 2.0, 5.0), true);
+    ASSERT_TRUE(spAdjacentBoxId.IsValid());
+
+    // Multi-entry element: hollow [0..10]^2 minus [3..7]^2 (area 84) + slab [5..12] x [0..10]
+    // covering half the hole [5..7]x[3..7] (area 8) + extension [10..12]x[0..10] (area 20) -> 112.
+    ISolidPrimitivePtr overlapSlab = ISolidPrimitive::CreateDgnBox(
+        DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(spX + 8.5, spY + 5.0, 2.5), DPoint3d::From(7.0, 10.0, 3.0), true));
+    auto overlapElem = GenericPhysicalObject::Create(*isolatedModel, GetDefaultCategoryId());
+    GeometryBuilderPtr ogb = GeometryBuilder::Create(*isolatedModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(ogb->Append(*extrusion));
+    ASSERT_TRUE(ogb->Append(*overlapSlab));
+    ASSERT_EQ(SUCCESS, ogb->Finish(*overlapElem->ToGeometrySourceP()));
+    auto overlapInserted = m_db->Elements().Insert(*overlapElem);
+    ASSERT_TRUE(overlapInserted.IsValid());
+    spPartialOverlapId = overlapInserted->GetElementId();
+
+    // Disconnected open mesh combining a near-vertical hairline sheet (y-width 1e-10) + horizontal 2x2 quad.
+    PolyfaceHeaderPtr sliverMesh = PolyfaceHeader::CreateVariableSizeIndexed();
+    sliverMesh->Point().push_back(DPoint3d::From(spX, spY, 0.0));
+    sliverMesh->Point().push_back(DPoint3d::From(spX + 1.0, spY + 1.0e-10, 0.0));
+    sliverMesh->Point().push_back(DPoint3d::From(spX + 1.0, spY + 1.0e-10, 1.0));
+    sliverMesh->Point().push_back(DPoint3d::From(spX, spY, 1.0));
+    sliverMesh->Point().push_back(DPoint3d::From(spX + 5.0, spY + 5.0, 2.0));
+    sliverMesh->Point().push_back(DPoint3d::From(spX + 7.0, spY + 5.0, 2.0));
+    sliverMesh->Point().push_back(DPoint3d::From(spX + 7.0, spY + 7.0, 2.0));
+    sliverMesh->Point().push_back(DPoint3d::From(spX + 5.0, spY + 7.0, 2.0));
+    int const idx[] = {1, 2, 3, 0, 1, 3, 4, 0, 5, 6, 7, 0, 5, 7, 8, 0};
+    for (int v : idx)
+        sliverMesh->PointIndex().push_back(v);
+    auto sliverElem = GenericPhysicalObject::Create(*isolatedModel, GetDefaultCategoryId());
+    GeometryBuilderPtr sgb = GeometryBuilder::Create(*isolatedModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(sgb->Append(*sliverMesh));
+    ASSERT_EQ(SUCCESS, sgb->Finish(*sliverElem->ToGeometrySourceP()));
+    auto sliverInserted = m_db->Elements().Insert(*sliverElem);
+    ASSERT_TRUE(sliverInserted.IsValid());
+    spHairlineSheetMeshId = sliverInserted->GetElementId();
+    }
+
+    // Large grid mesh (~400 triangles) for footprint union performance & hole preservation.
+    DgnElementId largeGridMeshId;
+    {
+    PolyfaceHeaderPtr mesh = PolyfaceHeader::CreateVariableSizeIndexed();
+    int const n = 14;
+    for (int iy = 0; iy <= n; ++iy)
+        for (int ix = 0; ix <= n; ++ix)
+            mesh->Point().push_back(DPoint3d::From(spX + 100.0 + ix, spY + 100.0 + iy, 1.0));
+    for (int iy = 0; iy < n; ++iy)
+        {
+        for (int ix = 0; ix < n; ++ix)
+            {
+            // Leave a 4x4 hole in the center [5..9) x [5..9).
+            if (ix >= 5 && ix < 9 && iy >= 5 && iy < 9)
+                continue;
+            int const v00 = iy * (n + 1) + ix + 1;
+            int const v10 = v00 + 1;
+            int const v01 = (iy + 1) * (n + 1) + ix + 1;
+            int const v11 = v01 + 1;
+            mesh->PointIndex().push_back(v00);
+            mesh->PointIndex().push_back(v10);
+            mesh->PointIndex().push_back(v11);
+            mesh->PointIndex().push_back(0);
+            mesh->PointIndex().push_back(v00);
+            mesh->PointIndex().push_back(v11);
+            mesh->PointIndex().push_back(v01);
+            mesh->PointIndex().push_back(0);
+            }
+        }
+    auto elem = GenericPhysicalObject::Create(*isolatedModel, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*isolatedModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*mesh));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    largeGridMeshId = inserted->GetElementId();
+    }
+
+    // Mixed-geometry neighborhood in a separate model for 5-arg Nearest3d & predicate tests.
+    PhysicalModelPtr mixedModel = DgnDbTestUtils::InsertPhysicalModel(*m_db, "MixedNearestModel");
+    ASSERT_TRUE(mixedModel.IsValid());
+    DgnElementId seedBoxId = InsertSolidBox(*mixedModel, GetDefaultCategoryId(), DPoint3d::From(0, 0, 0), DPoint3d::From(2, 2, 2), true);
+    DgnElementId nearCylId;
+    {
+    ISolidPrimitivePtr cyl = ISolidPrimitive::CreateDgnCone(DgnConeDetail(DPoint3d::From(4, 0, -1), DPoint3d::From(4, 0, 1), 1.0, 1.0, true));
+    auto elem = GenericPhysicalObject::Create(*mixedModel, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*mixedModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*cyl));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    nearCylId = inserted->GetElementId();
+    }
+    DgnElementId farLineId = InsertLineElement(*mixedModel, GetDefaultCategoryId(), DPoint3d::From(7, 0, 0), DPoint3d::From(9, 0, 0));
+    DgnElementId textOnlyId;
+    {
+    auto elem = GenericPhysicalObject::Create(*mixedModel, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*mixedModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    TextStringPtr ts = TextString::Create(*m_db);
+    ts->SetText("Annotation");
+    ts->SetOrigin(DPoint3d::From(1.5, 0, 0));
+    ASSERT_TRUE(gb->Append(*ts));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    textOnlyId = inserted->GetElementId();
+    }
+    DgnElementId multiEntryId;
+    {
+    auto elem = GenericPhysicalObject::Create(*mixedModel, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*mixedModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(50, 0, 0), DPoint3d::From(1, 1, 1), true))));
+    ASSERT_TRUE(gb->Append(*ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(55, 0, 0), DPoint3d::From(1, 1, 1), true))));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    multiEntryId = inserted->GetElementId();
+    }
+    m_db->SaveChanges();
+
+    // 1. Primary-connection ConcurrentQuery propagates step errors instead of returning empty message.
+    ConcurrentQueryMgr::WithInstance(*m_db, [&](ConcurrentQueryMgr& mgr)
+        {
+        auto req = ECSqlRequest::MakeRequest(
+            "SELECT ST_GeomFromText('NOT_A_VALID_WKT') FROM BisCore.Subject LIMIT 1 ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES");
+        req->SetUsePrimaryConnection(true);
+        auto resp = mgr.Enqueue(std::move(req)).Get();
+        EXPECT_TRUE(resp->IsError());
+        EXPECT_FALSE(resp->GetError().empty());
+        });
+
+    // 2. Empty GeometryStream element is excluded from Candidates3d even when model-filtered.
+    {
+    ECSqlStatement candStmt;
+    ASSERT_EQ(ECSqlStatus::Success, candStmt.Prepare(*m_db,
+        "SELECT c.ElementId FROM GeomVLib.Candidates3d(iModel_bbox(?, ?, -10, ?, ?, 10), 1000.0) c WHERE c.ModelId = ?"));
+    candStmt.BindDouble(1, spX - 10.0);
+    candStmt.BindDouble(2, spY - 10.0);
+    candStmt.BindDouble(3, spX + 20.0);
+    candStmt.BindDouble(4, spY + 20.0);
+    candStmt.BindId(5, isolatedModel->GetModelId());
+    bool foundEmpty = false;
+    bool foundHollow = false;
+    while (BE_SQLITE_ROW == candStmt.Step())
+        {
+        DgnElementId id = candStmt.GetValueId<DgnElementId>(0);
+        if (id == emptyGeomElemId) foundEmpty = true;
+        if (id == spHollowExtrusionId) foundHollow = true;
+        }
+    EXPECT_FALSE(foundEmpty);
+    EXPECT_TRUE(foundHollow);
+    }
+
+    // 3. State Plane hollow parity-region extrusion (CW hole first) tessellation stays closed solid
+    //    with exact volume, solid distance, partial-hole-overlap footprint, and hairline-sliver mesh footprint.
+    {
+    ECSqlStatement spStmt;
+    ASSERT_EQ(ECSqlStatus::Success, spStmt.Prepare(*m_db,
+        "SELECT iModel_is_solid(iModel_tessellate(a.Geometry, 0.01)), "
+        "       iModel_volume(iModel_tessellate(a.Geometry, 0.01)), "
+        "       iModel_solid_distance(iModel_tessellate(a.Geometry, 0.01), b.Geometry), "
+        "       ST_Area(iModel_footprint(a.Geometry)), "
+        "       ST_Area(iModel_footprint(m.Geometry)), "
+        "       ST_Area(iModel_footprint(o.Geometry)), "
+        "       ST_Area(iModel_footprint(s.Geometry)) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b, "
+        "     GeomVLib.ElementGeometry(?) m, GeomVLib.ElementGeometry(?) o, GeomVLib.ElementGeometry(?) s"));
+    spStmt.BindId(1, spHollowExtrusionId);
+    spStmt.BindId(2, spAdjacentBoxId);
+    spStmt.BindId(3, largeGridMeshId);
+    spStmt.BindId(4, spPartialOverlapId);
+    spStmt.BindId(5, spHairlineSheetMeshId);
+    ASSERT_EQ(BE_SQLITE_ROW, spStmt.Step());
+    EXPECT_EQ(1, spStmt.GetValueInt(0));
+    EXPECT_NEAR(420.0, spStmt.GetValueDouble(1), 1e-4); // (10*10 - 4*4) * 5 = 420
+    EXPECT_NEAR(2.0, spStmt.GetValueDouble(2), 1e-6);
+    EXPECT_NEAR(84.0, spStmt.GetValueDouble(3), 1e-6);  // 10*10 - 4*4 = 84
+    EXPECT_NEAR(180.0, spStmt.GetValueDouble(4), 1e-6); // 14*14 - 4*4 = 180
+    EXPECT_NEAR(112.0, spStmt.GetValueDouble(5), 1e-6); // 84 + 8 + 20 = 112
+    EXPECT_NEAR(4.0, spStmt.GetValueDouble(6), 1e-6);   // 2x2 quad; hairline vertical sheet collapses cleanly
+    }
+
+    // 4. Nearest3d with explicit 5th chordTolerance evaluates mixed solids/curves and skips text-only candidates,
+    //    while 4-arg strict mode still errors on solids and 5-arg rejects text-only query & bad tolerance.
+    {
+    ECSqlStatement strictSolid;
+    ASSERT_EQ(ECSqlStatus::Success, strictSolid.Prepare(*m_db,
+        "SELECT n.ElementId FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 2, ?, ?) n"));
+    strictSolid.BindId(1, seedBoxId);
+    strictSolid.BindId(2, seedBoxId);
+    strictSolid.BindId(3, mixedModel->GetModelId());
+    EXPECT_EQ(BE_SQLITE_ERROR, strictSolid.Step());
+
+    ECSqlStatement mixedNearest;
+    ASSERT_EQ(ECSqlStatus::Success, mixedNearest.Prepare(*m_db,
+        "SELECT n.ElementId, n.Distance FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 2, ?, ?, 0.005) n"));
+    mixedNearest.BindId(1, seedBoxId);
+    mixedNearest.BindId(2, seedBoxId);
+    mixedNearest.BindId(3, mixedModel->GetModelId());
+    bvector<std::pair<DgnElementId, double>> hits;
+    while (BE_SQLITE_ROW == mixedNearest.Step())
+        hits.emplace_back(mixedNearest.GetValueId<DgnElementId>(0), mixedNearest.GetValueDouble(1));
+    ASSERT_EQ(2U, hits.size());
+    EXPECT_EQ(nearCylId, hits[0].first);
+    EXPECT_NEAR(2.0, hits[0].second, 1e-2); // Box [x=-1..1] to cylinder center x=4, r=1 -> gap = 2.0
+    EXPECT_EQ(farLineId, hits[1].first);
+    EXPECT_NEAR(6.0, hits[1].second, 1e-6); // Box [x=-1..1] to line x=7 -> gap = 6.0
+
+    // Text-only query fails upfront even when k = 0; negative/zero tolerance fails cleanly.
+    ECSqlStatement textQuery;
+    ASSERT_EQ(ECSqlStatus::Success, textQuery.Prepare(*m_db,
+        "SELECT n.ElementId FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 0, NULL, ?, 0.01) n"));
+    textQuery.BindId(1, textOnlyId);
+    textQuery.BindId(2, mixedModel->GetModelId());
+    EXPECT_EQ(BE_SQLITE_ERROR, textQuery.Step());
+
+    ECSqlStatement badTol;
+    ASSERT_EQ(ECSqlStatus::Success, badTol.Prepare(*m_db,
+        "SELECT n.ElementId FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 1, NULL, ?, 0.0) n"));
+    badTol.BindId(1, seedBoxId);
+    badTol.BindId(2, mixedModel->GetModelId());
+    EXPECT_EQ(BE_SQLITE_ERROR, badTol.Step());
+    }
+
+    // 5. Filter & introspection predicates: iModel_is_ogc, iModel_entry_count, iModel_can_footprint.
+    {
+    ECSqlStatement predStmt;
+    ASSERT_EQ(ECSqlStatus::Success, predStmt.Prepare(*m_db,
+        "SELECT "
+        "  iModel_is_ogc(l.Geometry), iModel_entry_count(l.Geometry), iModel_can_footprint(l.Geometry), "
+        "  iModel_is_ogc(s.Geometry), iModel_entry_count(s.Geometry), iModel_can_footprint(s.Geometry), "
+        "  iModel_is_ogc(m.Geometry), iModel_entry_count(m.Geometry), iModel_can_footprint(m.Geometry), "
+        "  iModel_is_ogc(tx.Geometry), iModel_entry_count(tx.Geometry), iModel_can_footprint(tx.Geometry), "
+        "  iModel_is_ogc(ST_GeomFromText('POINT EMPTY')), iModel_entry_count(ST_GeomFromText('POINT EMPTY')), iModel_can_footprint(ST_GeomFromText('POINT EMPTY')), "
+        "  iModel_is_ogc(NULL), iModel_entry_count(NULL), iModel_can_footprint(NULL) "
+        "FROM GeomVLib.ElementGeometry(?) l, GeomVLib.ElementGeometry(?) s, GeomVLib.ElementGeometry(?) m, GeomVLib.ElementGeometry(?) tx"));
+    predStmt.BindId(1, farLineId);
+    predStmt.BindId(2, seedBoxId);
+    predStmt.BindId(3, multiEntryId);
+    predStmt.BindId(4, textOnlyId);
+    ASSERT_EQ(BE_SQLITE_ROW, predStmt.Step());
+    // LineString: is_ogc=1, entry_count=1, can_footprint=0
+    EXPECT_EQ(1, predStmt.GetValueInt(0));
+    EXPECT_EQ(1, predStmt.GetValueInt(1));
+    EXPECT_EQ(0, predStmt.GetValueInt(2));
+    // SolidBox: is_ogc=0, entry_count=1, can_footprint=1
+    EXPECT_EQ(0, predStmt.GetValueInt(3));
+    EXPECT_EQ(1, predStmt.GetValueInt(4));
+    EXPECT_EQ(1, predStmt.GetValueInt(5));
+    // Multi-entry (2 boxes): is_ogc=0, entry_count=2, can_footprint=1
+    EXPECT_EQ(0, predStmt.GetValueInt(6));
+    EXPECT_EQ(2, predStmt.GetValueInt(7));
+    EXPECT_EQ(1, predStmt.GetValueInt(8));
+    // Text-only: is_ogc=0, entry_count=1, can_footprint=0
+    EXPECT_EQ(0, predStmt.GetValueInt(9));
+    EXPECT_EQ(1, predStmt.GetValueInt(10));
+    EXPECT_EQ(0, predStmt.GetValueInt(11));
+    // EMPTY: is_ogc=1, entry_count=0, can_footprint=1
+    EXPECT_EQ(1, predStmt.GetValueInt(12));
+    EXPECT_EQ(0, predStmt.GetValueInt(13));
+    EXPECT_EQ(1, predStmt.GetValueInt(14));
+    // NULL propagation
+    EXPECT_TRUE(predStmt.IsValueNull(15));
+    EXPECT_TRUE(predStmt.IsValueNull(16));
+    EXPECT_TRUE(predStmt.IsValueNull(17));
+    }
+
+    // 6. Nearest3d general-3D spatial part-BBox pruning: wide-spanning multi-part elements whose
+    //    overall placement BBox overlaps the query (lowerBound == 0) must prune far parts accurately
+    //    while still finding any close part instance.
+    {
+    PhysicalModelPtr partPruneModel = DgnDbTestUtils::InsertPhysicalModel(*m_db, "PartPruneModel");
+    ASSERT_TRUE(partPruneModel.IsValid());
+
+    DgnElementId queryBoxId = InsertSolidBox(*partPruneModel, GetDefaultCategoryId(), DPoint3d::From(0, 0, 0), DPoint3d::From(2, 2, 2), true);
+    DgnElementId midNeighborId = InsertSolidBox(*partPruneModel, GetDefaultCategoryId(), DPoint3d::From(4, 0, 0), DPoint3d::From(2, 2, 2), true); // gap = 2.0
+
+    auto createUnitBoxPart = [&](Utf8CP name) -> DgnGeometryPartId
+        {
+        GeometryBuilderPtr pb = GeometryBuilder::CreateGeometryPart(*m_db, true);
+        ISolidPrimitivePtr box = ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(DPoint3d::FromZero(), DPoint3d::From(1, 1, 1), true));
+        EXPECT_TRUE(box.IsValid() && pb->Append(*box));
+        DgnGeometryPartPtr part = DgnGeometryPart::Create(m_db->GetDictionaryModel(), name);
+        EXPECT_EQ(SUCCESS, pb->Finish(*part));
+        EXPECT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*part).IsValid());
+        return part->GetId();
+        };
+
+    DgnGeometryPartId farPartLeft = createUnitBoxPart("PruneFarLeft");
+    DgnGeometryPartId farPartRight = createUnitBoxPart("PruneFarRight");
+    DgnGeometryPartId closePart = createUnitBoxPart("PruneClose");
+
+    // Wide element spanning [-100..+100] with only far parts -> BBox overlaps query, true dist = 98.5.
+    DgnElementId farOnlyHostId;
+    {
+    auto elem = GenericPhysicalObject::Create(*partPruneModel, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*partPruneModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(farPartLeft, DPoint3d::From(-100, 0, 0)));
+    ASSERT_TRUE(gb->Append(farPartRight, DPoint3d::From(100, 0, 0)));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    farOnlyHostId = inserted->GetElementId();
+    }
+
+    // Wide element spanning [-200..+200] with one close part at x=2.0 ([1.5..2.5]) -> true dist = 0.5.
+    DgnElementId mixedPartsHostId;
+    {
+    auto elem = GenericPhysicalObject::Create(*partPruneModel, GetDefaultCategoryId());
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*partPruneModel, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(farPartLeft, DPoint3d::From(-200, 0, 0)));
+    ASSERT_TRUE(gb->Append(closePart, DPoint3d::From(2.0, 0, 0)));
+    ASSERT_TRUE(gb->Append(farPartRight, DPoint3d::From(200, 0, 0)));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    mixedPartsHostId = inserted->GetElementId();
+    }
+    m_db->SaveChanges();
+
+    ECSqlStatement pruneStmt;
+    ASSERT_EQ(ECSqlStatus::Success, pruneStmt.Prepare(*m_db,
+        "SELECT n.ElementId, n.Distance FROM GeomVLib.ElementGeometry(?) t, GeomVLib.Nearest3d(t.Geometry, 2, ?, ?, 0.01) n"));
+    pruneStmt.BindId(1, queryBoxId);
+    pruneStmt.BindId(2, queryBoxId);
+    pruneStmt.BindId(3, partPruneModel->GetModelId());
+    bvector<std::pair<DgnElementId, double>> hits;
+    while (BE_SQLITE_ROW == pruneStmt.Step())
+        hits.emplace_back(pruneStmt.GetValueId<DgnElementId>(0), pruneStmt.GetValueDouble(1));
+    ASSERT_EQ(2U, hits.size());
+    EXPECT_EQ(mixedPartsHostId, hits[0].first);
+    EXPECT_NEAR(0.5, hits[0].second, 1e-6);
+    EXPECT_EQ(midNeighborId, hits[1].first);
+    EXPECT_NEAR(2.0, hits[1].second, 1e-6);
+    EXPECT_NE(farOnlyHostId, hits[0].first);
+    EXPECT_NE(farOnlyHostId, hits[1].first);
+    }
+    }
+

@@ -157,6 +157,7 @@ InterruptCheck MakeDbInterruptCheck(DgnDbR db)
 struct GeometryQueryModuleBase : BeSQLite::EC::ECDbModule
 {
     bool* m_destroyedFlag = nullptr;
+    std::shared_ptr<SharedNonIndexedSpatialCache> m_sharedNonIndexedCache;
 
     GeometryQueryModuleBase(ECDbR db, Utf8CP name, Utf8CP tableDecl, Utf8CP ecSchema)
         : ECDbModule(db, name, tableDecl, ecSchema)
@@ -170,11 +171,12 @@ struct GeometryQueryModuleBase : BeSQLite::EC::ECDbModule
 };
 
 template <typename TModule>
-DbResult RegisterModule(DgnDbR db)
+DbResult RegisterModule(DgnDbR db, std::shared_ptr<SharedNonIndexedSpatialCache> const& sharedNonIndexedCache = nullptr)
     {
     bool destroyed = false;
     TModule* mod = new TModule(db);
     mod->m_destroyedFlag = &destroyed;
+    mod->m_sharedNonIndexedCache = sharedNonIndexedCache;
     DbResult const rc = mod->Register();
     if (rc == BE_SQLITE_OK)
         {
@@ -909,7 +911,9 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
 
         Cursor(CandidatesTableBase& vt, bool is2d)
             : ECDbCursor(vt), m_is2d(is2d),
-              m_reader(static_cast<DgnDbR>(static_cast<BeSQLite::EC::ECDbModule&>(vt.GetModule()).GetECDb()))
+              m_reader(
+                  static_cast<DgnDbR>(static_cast<GeometryQueryModuleBase&>(vt.GetModule()).GetECDb()),
+                  static_cast<GeometryQueryModuleBase&>(vt.GetModule()).m_sharedNonIndexedCache)
             {}
 
         bool Eof() final {return m_phase == Phase::Done;}
@@ -956,7 +960,7 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                 " g.Origin_X, g.Origin_Y, g.Origin_Z, g.Yaw, g.Pitch, g.Roll,"
                 " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z"
                 " FROM bis_Element e JOIN bis_GeometricElement3d g ON g.ElementId = e.Id"
-                " WHERE e.ModelId = ?");
+                " WHERE e.ModelId = ? AND g.GeometryStream IS NOT NULL");
             if (rc != BE_SQLITE_OK)
                 GetTable().SetError("Failed to prepare model-local 3D candidate query.");
             return rc;
@@ -971,7 +975,7 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                 " g.Origin_X, g.Origin_Y, g.Rotation,"
                 " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxHigh_X, g.BBoxHigh_Y"
                 " FROM bis_Element e JOIN bis_GeometricElement2d g ON g.ElementId = e.Id"
-                " WHERE e.ModelId = ?");
+                " WHERE e.ModelId = ? AND g.GeometryStream IS NOT NULL");
             if (rc != BE_SQLITE_OK)
                 GetTable().SetError("Failed to prepare model-local 2D candidate query.");
             return rc;
@@ -1028,7 +1032,10 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                         // Transition to once-per-cursor cached nonindexed spatial 3D elements.
                         Utf8String err;
                         auto isInt = MakeDbInterruptCheck(db);
-                        if (!m_reader.GetNonIndexedSpatialElements(m_nonIndexedList, isInt, err))
+                        bool const gotNonIndexed = m_hasModelFilter
+                            ? m_reader.GetNonIndexedSpatialElementsForModel(DgnModelId(m_modelFilter), m_nonIndexedList, isInt, err)
+                            : m_reader.GetNonIndexedSpatialElements(m_nonIndexedList, isInt, err);
+                        if (!gotNonIndexed)
                             {
                             m_phase = Phase::Done;
                             bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
@@ -1518,6 +1525,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                 InputK                = 4, // HIDDEN
                 InputExcludeElementId = 5, // HIDDEN
                 InputModelId          = 6, // HIDDEN
+                InputChordTolerance   = 7, // HIDDEN
             };
 
             GeometryStreamCursorReader m_reader;
@@ -1530,10 +1538,13 @@ struct Nearest3dModule final : GeometryQueryModuleBase
             EchoedArg                  m_inputK;
             EchoedArg                  m_inputExcludeId;
             EchoedArg                  m_inputModelId;
+            EchoedArg                  m_inputChordTolerance;
 
             explicit Cursor(Table& vt)
                 : ECDbCursor(vt),
-                  m_reader(static_cast<DgnDbR>(static_cast<Nearest3dModule&>(vt.GetModule()).GetECDb()))
+                  m_reader(
+                      static_cast<DgnDbR>(static_cast<Nearest3dModule&>(vt.GetModule()).GetECDb()),
+                      static_cast<Nearest3dModule&>(vt.GetModule()).m_sharedNonIndexedCache)
                 {}
 
             bool Eof() final {return m_index >= m_results.size();}
@@ -1570,31 +1581,98 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                     results.pop_back();
                 }
 
+            struct DeferredCandidate
+                {
+                uint64_t   m_elementId = 0;
+                uint64_t   m_modelId = 0;
+                double     m_lowerBound = 0.0;
+                bool       m_hadFailedCutoff = false;
+                double     m_failedCutoff = 0.0;
+                Utf8String m_budgetError;
+                };
+
+            static SpatialRangeFilter MakeSpatialRangeFilter(DRange3dCR queryBox, double currentCutoff)
+                {
+                double const maxCoord = std::max(
+                    std::max(std::fabs(queryBox.low.x), std::fabs(queryBox.high.x)),
+                    std::max(
+                        std::max(std::fabs(queryBox.low.y), std::fabs(queryBox.high.y)),
+                        std::max(std::fabs(queryBox.low.z), std::fabs(queryBox.high.z))));
+                double const slack = std::max(1e-6, 1e-9 * (maxCoord + std::max(0.0, currentCutoff)));
+                return SpatialRangeFilter{queryBox, currentCutoff + slack};
+                }
+
             bool EvaluateCandidate(
                 PreparedGeometry const& queryPrepared,
+                General3dGeometrySet const* queryGeneralSet,
+                double chordTolerance,
                 DgnElementId candElemId,
                 uint64_t candModelId,
                 size_t k,
+                bool allowDefer,
+                bool& outDeferred,
+                bool& outHadCutoff,
+                double& outUsedCutoff,
                 InterruptCheck const& isInt,
                 Utf8StringR err)
                 {
+                outDeferred = false;
+                outHadCutoff = false;
+                outUsedCutoff = -1.0;
+
                 ElementGeometryMeta meta;
                 if (!m_reader.ReadElementMetadata(candElemId, meta, err))
                     return err.empty(); // Skip non-geometric row if no error
                 if (!meta.m_hasGeometryStream)
                     return true;
 
+                static constexpr double kCutoffEps = 1e-12;
+                SpatialRangeFilter rangeFilter;
+                SpatialRangeFilter const* rangeFilterPtr = nullptr;
+                bool* deferFlagPtr = nullptr;
+                if (queryGeneralSet != nullptr)
+                    {
+                    if (m_results.size() == k)
+                        {
+                        outHadCutoff = true;
+                        outUsedCutoff = m_results.back().m_distance + kCutoffEps;
+                        rangeFilter = MakeSpatialRangeFilter(queryPrepared.m_value.m_bbox, outUsedCutoff);
+                        rangeFilterPtr = &rangeFilter;
+                        }
+                    if (allowDefer)
+                        deferFlagPtr = &outDeferred;
+                    }
+
                 GeometryQueryValue candVal;
-                if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err))
+                if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, rangeFilterPtr, deferFlagPtr))
+                    {
+                    if (outDeferred)
+                        return true;
                     return false;
+                    }
 
                 if (candVal.m_isEmpty)
                     return true;
 
                 auto candPrepared = PreparedGeometry::CreateFromValue(std::move(candVal));
                 std::optional<double> dist;
-                if (!Ogc3DDistance(queryPrepared, *candPrepared, dist, isInt, err))
-                    return false;
+                if (queryGeneralSet != nullptr)
+                    {
+                    General3dGeometrySetPtr candGeneralSet;
+                    bool candHasMath = false;
+                    if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, true, candGeneralSet, candHasMath, isInt, err))
+                        return false;
+                    if (!candHasMath || candGeneralSet == nullptr)
+                        return true;
+                    double const currentCutoff = (m_results.size() == k) ? (m_results.back().m_distance + kCutoffEps) : -1.0;
+                    if (!ComputeGeneral3dDistance(*queryGeneralSet, *candGeneralSet, currentCutoff, dist, isInt, err))
+                        return false;
+                    }
+                else
+                    {
+                    if (!Ogc3DDistance(queryPrepared, *candPrepared, dist, isInt, err))
+                        return false;
+                    }
 
                 if (dist.has_value())
                     InsertTopK(m_results, k, NearestResult{*dist, candElemId.GetValue(), candModelId});
@@ -1609,6 +1687,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                 m_inputK.Clear();
                 m_inputExcludeId.Clear();
                 m_inputModelId.Clear();
+                m_inputChordTolerance.Clear();
 
                 DgnDbR db = m_reader.GetDb();
                 if (db.IsInterrupted())
@@ -1619,7 +1698,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
 
                 if ((idxNum & 3) != 3 || argc < 2)
                     {
-                    GetTable().SetError("GeomVLib.Nearest3d() requires (queryGeometry, k [, excludeElementId [, modelId]]).");
+                    GetTable().SetError("GeomVLib.Nearest3d() requires (queryGeometry, k [, excludeElementId [, modelId [, chordTolerance]]]).");
                     return BE_SQLITE_ERROR;
                     }
 
@@ -1661,6 +1740,24 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                             }
                         hasModel = true;
                         modelFilter = static_cast<uint64_t>(argv[argIdx].GetValueInt64());
+                        }
+                    ++argIdx;
+                    }
+
+                bool hasChordTolerance = false;
+                double chordTolerance = 0.0;
+                if ((idxNum & 16) != 0 && argIdx < argc)
+                    {
+                    m_inputChordTolerance.Assign(argv[argIdx]);
+                    if (!argv[argIdx].IsNull())
+                        {
+                        Utf8String tolErr;
+                        if (!TryReadNumericDouble(argv[argIdx], chordTolerance, "chordTolerance", tolErr) || chordTolerance <= 0.0)
+                            {
+                            GetTable().SetError("GeomVLib.Nearest3d(): chordTolerance must be a finite positive number or NULL.");
+                            return BE_SQLITE_ERROR;
+                            }
+                        hasChordTolerance = true;
                         }
                     ++argIdx;
                     }
@@ -1708,18 +1805,45 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                     }
 
                 auto isInt = MakeDbInterruptCheck(db);
-                // Upfront validation so non-OGC or 2D query geometries error deterministically even on empty models or k=0.
-                if (!ValidateOgc3dQueryGeometry(*queryPrepared, "GeomVLib.Nearest3d", isInt, err))
+                General3dGeometrySetPtr queryGeneralSet;
+                if (hasChordTolerance)
                     {
-                    bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
-                    GetTable().SetError(err.c_str());
-                    return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                    if (!qv.m_isEmpty)
+                        {
+                        if (qv.m_coordDim == 2)
+                            {
+                            GetTable().SetError("GeomVLib.Nearest3d() requires 3D queryGeometry (2D OGC geometry has no Z coordinate).");
+                            return BE_SQLITE_ERROR;
+                            }
+                        bool queryHasMath = false;
+                        if (!PrepareGeneral3dGeometry(*queryPrepared, chordTolerance, true, queryGeneralSet, queryHasMath, isInt, err))
+                            {
+                            bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
+                            GetTable().SetError(err.c_str());
+                            return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                            }
+                        if (!queryHasMath || queryGeneralSet == nullptr)
+                            {
+                            GetTable().SetError("GeomVLib.Nearest3d() queryGeometry contains no mathematical 3D geometry.");
+                            return BE_SQLITE_ERROR;
+                            }
+                        }
+                    }
+                else
+                    {
+                    // Upfront validation so non-OGC or 2D query geometries error deterministically even on empty models or k=0.
+                    if (!ValidateOgc3dQueryGeometry(*queryPrepared, "GeomVLib.Nearest3d", isInt, err))
+                        {
+                        bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
+                        GetTable().SetError(err.c_str());
+                        return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                        }
                     }
 
                 if (k == 0 || qv.m_isEmpty || !qv.m_hasBBox || qv.m_bbox.IsNull())
                     return BE_SQLITE_OK;
 
-                if (!queryPrepared->EnsureAllDecoded(isInt, err))
+                if (!hasChordTolerance && !queryPrepared->EnsureAllDecoded(isInt, err))
                     {
                     bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
                     GetTable().SetError(err.c_str());
@@ -1729,12 +1853,31 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                 DRange3d const queryBox = qv.m_bbox;
                 static constexpr double kTieEps = 1e-12;
                 size_t inspected = 0;
+                bvector<DeferredCandidate> deferredCandidates;
+
+                auto evalAndMaybeDefer = [&](DgnElementId candId, uint64_t candModelId, double lowerBound) -> bool
+                    {
+                    bool deferred = false;
+                    bool hadCutoff = false;
+                    double usedCutoff = -1.0;
+                    if (!EvaluateCandidate(*queryPrepared, queryGeneralSet.get(), chordTolerance, candId, candModelId, k, queryGeneralSet != nullptr, deferred, hadCutoff, usedCutoff, isInt, err))
+                        return false;
+                    if (deferred)
+                        {
+                        deferredCandidates.push_back(DeferredCandidate{candId.GetValue(), candModelId, lowerBound, hadCutoff, usedCutoff, err});
+                        err.clear();
+                        }
+                    return true;
+                    };
 
                 if (qv.m_frame.m_kind == FrameKind::Spatial3d)
                     {
                     // Step 1: Fold once-per-cursor cached nonindexed spatial elements into the top-k bound first.
                     bvector<NonIndexedSpatialElement> const* nonIndexed = nullptr;
-                    if (!m_reader.GetNonIndexedSpatialElements(nonIndexed, isInt, err))
+                    bool const gotNonIndexed = hasModel
+                        ? m_reader.GetNonIndexedSpatialElementsForModel(DgnModelId(modelFilter), nonIndexed, isInt, err)
+                        : m_reader.GetNonIndexedSpatialElements(nonIndexed, isInt, err);
+                    if (!gotNonIndexed)
                         {
                         bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
                         GetTable().SetError(err.c_str());
@@ -1758,13 +1901,14 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                                 continue;
                             if (hasModel && elem.m_modelId.GetValue() != modelFilter)
                                 continue;
-                            if (m_results.size() == k && elem.m_hasRange && !elem.m_range.IsNull())
+                            double lb = 0.0;
+                            if (elem.m_hasRange && !elem.m_range.IsNull())
                                 {
-                                double const lb = BoxDistance3d(queryBox, elem.m_range);
-                                if (lb > m_results.back().m_distance + kTieEps)
+                                lb = BoxDistance3d(queryBox, elem.m_range);
+                                if (m_results.size() == k && lb > m_results.back().m_distance + kTieEps)
                                     continue;
                                 }
-                            if (!EvaluateCandidate(*queryPrepared, elem.m_elementId, elem.m_modelId.GetValue(), k, isInt, err))
+                            if (!evalAndMaybeDefer(elem.m_elementId, elem.m_modelId.GetValue(), lb))
                                 {
                                 bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
                                 GetTable().SetError(err.c_str());
@@ -1831,7 +1975,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                         if (hasModel && candModelId != modelFilter)
                             continue;
 
-                        if (!EvaluateCandidate(*queryPrepared, DgnElementId(candId), candModelId, k, isInt, err))
+                        if (!evalAndMaybeDefer(DgnElementId(candId), candModelId, lowerBound))
                             {
                             m_rtreeDistStmt.Reset();
                             m_rtreeDistStmt.ClearBindings();
@@ -1862,7 +2006,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                             " g.Origin_X, g.Origin_Y, g.Origin_Z, g.Yaw, g.Pitch, g.Roll,"
                             " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z"
                             " FROM bis_Element e JOIN bis_GeometricElement3d g ON g.ElementId = e.Id"
-                            " WHERE e.ModelId = ?");
+                            " WHERE e.ModelId = ? AND g.GeometryStream IS NOT NULL");
                         if (rc != BE_SQLITE_OK)
                             {
                             GetTable().SetError("Failed to prepare model-local 3D nearest query.");
@@ -1896,7 +2040,8 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                         if (hasExclude && candId == excludeId)
                             continue;
 
-                        if (m_results.size() == k && !m_modelLocal3dStmt.IsColumnNull(2) && !m_modelLocal3dStmt.IsColumnNull(8))
+                        double lb = 0.0;
+                        if (!m_modelLocal3dStmt.IsColumnNull(2) && !m_modelLocal3dStmt.IsColumnNull(8))
                             {
                             DPoint3d origin = DPoint3d::From(
                                 m_modelLocal3dStmt.GetValueDouble(2),
@@ -1915,11 +2060,15 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                                 m_modelLocal3dStmt.GetValueDouble(13));
                             Placement3d placement(origin, angles, localBox);
                             AxisAlignedBox3d elemRange = placement.CalculateRange();
-                            if (!elemRange.IsNull() && BoxDistance3d(queryBox, elemRange) > m_results.back().m_distance + kTieEps)
-                                continue;
+                            if (!elemRange.IsNull())
+                                {
+                                lb = BoxDistance3d(queryBox, elemRange);
+                                if (m_results.size() == k && lb > m_results.back().m_distance + kTieEps)
+                                    continue;
+                                }
                             }
 
-                        if (!EvaluateCandidate(*queryPrepared, DgnElementId(candId), candModelId, k, isInt, err))
+                        if (!evalAndMaybeDefer(DgnElementId(candId), candModelId, lb))
                             {
                             m_modelLocal3dStmt.Reset();
                             m_modelLocal3dStmt.ClearBindings();
@@ -1936,6 +2085,48 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                         bool const interrupted = (step == BE_SQLITE_INTERRUPT) || db.IsInterrupted();
                         GetTable().SetError(interrupted ? "Geometry query interrupted." : "Error scanning model-local 3D nearest candidates.");
                         return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                        }
+                    }
+
+                // Step 3: Evaluate deferred high-entry/high-part candidates using the tightest top-k cutoff
+                // established by all other elements, pruning far parts/primitives by BBox before decode.
+                if (!deferredCandidates.empty())
+                    {
+                    std::sort(deferredCandidates.begin(), deferredCandidates.end(),
+                        [](DeferredCandidate const& a, DeferredCandidate const& b)
+                            {
+                            if (a.m_lowerBound != b.m_lowerBound)
+                                return a.m_lowerBound < b.m_lowerBound;
+                            return a.m_elementId < b.m_elementId;
+                            });
+
+                    for (DeferredCandidate const& def : deferredCandidates)
+                        {
+                        if (isInt())
+                            {
+                            GetTable().SetError("Geometry query interrupted.");
+                            return BE_SQLITE_INTERRUPT;
+                            }
+                        bool const hasNowCutoff = (m_results.size() == k);
+                        double const nowCutoff = hasNowCutoff ? (m_results.back().m_distance + kTieEps) : -1.0;
+                        if (hasNowCutoff && def.m_lowerBound > nowCutoff)
+                            continue;
+                        if (!hasNowCutoff || (def.m_hadFailedCutoff && nowCutoff >= def.m_failedCutoff))
+                            {
+                            GetTable().SetError(def.m_budgetError.c_str());
+                            return BE_SQLITE_ERROR;
+                            }
+
+                        bool unusedDeferred = false;
+                        bool unusedHadCutoff = false;
+                        double unusedUsedCutoff = -1.0;
+                        err.clear();
+                        if (!EvaluateCandidate(*queryPrepared, queryGeneralSet.get(), chordTolerance, DgnElementId(def.m_elementId), def.m_modelId, k, false, unusedDeferred, unusedHadCutoff, unusedUsedCutoff, isInt, err))
+                            {
+                            bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
+                            GetTable().SetError(err.c_str());
+                            return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                            }
                         }
                     }
 
@@ -1969,6 +2160,9 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                     case Columns::InputModelId:
                         m_inputModelId.Emit(ctx);
                         return BE_SQLITE_OK;
+                    case Columns::InputChordTolerance:
+                        m_inputChordTolerance.Emit(ctx);
+                        return BE_SQLITE_OK;
                     }
                 ctx.SetResultNull();
                 return BE_SQLITE_OK;
@@ -1989,6 +2183,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
             int kIdx = -1;
             int excludeIdx = -1;
             int modelIdx = -1;
+            int chordTolIdx = -1;
 
             for (int i = 0; i < indexInfo.GetConstraintCount(); ++i)
                 {
@@ -1999,7 +2194,8 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                 bool const isHiddenArg = col == static_cast<int>(Cursor::Columns::InputQuery)
                     || col == static_cast<int>(Cursor::Columns::InputK)
                     || col == static_cast<int>(Cursor::Columns::InputExcludeElementId)
-                    || col == static_cast<int>(Cursor::Columns::InputModelId);
+                    || col == static_cast<int>(Cursor::Columns::InputModelId)
+                    || col == static_cast<int>(Cursor::Columns::InputChordTolerance);
                 if (!pConstraint->IsUsable())
                     {
                     // Never drop an unusable EQ on a hidden TVF argument; force SQLite to pick
@@ -2016,6 +2212,8 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                     excludeIdx = i;
                 else if (col == static_cast<int>(Cursor::Columns::InputModelId) && modelIdx < 0)
                     modelIdx = i;
+                else if (col == static_cast<int>(Cursor::Columns::InputChordTolerance) && chordTolIdx < 0)
+                    chordTolIdx = i;
                 }
 
             if (queryIdx < 0 || kIdx < 0)
@@ -2039,6 +2237,12 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                 idxNum |= 8;
                 indexInfo.GetConstraintUsage(modelIdx)->SetArgvIndex(++nArg);
                 indexInfo.GetConstraintUsage(modelIdx)->SetOmit(true);
+                }
+            if (chordTolIdx >= 0)
+                {
+                idxNum |= 16;
+                indexInfo.GetConstraintUsage(chordTolIdx)->SetArgvIndex(++nArg);
+                indexInfo.GetConstraintUsage(chordTolIdx)->SetOmit(true);
                 }
 
             // Results are always emitted in (Distance ASC, ElementId ASC) order.
@@ -2069,7 +2273,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
         : GeometryQueryModuleBase(
             db,
             NAME,
-            "CREATE TABLE x(ElementId, ModelId, Distance, InputQuery HIDDEN, InputK HIDDEN, InputExcludeElementId HIDDEN, InputModelId HIDDEN)",
+            "CREATE TABLE x(ElementId, ModelId, Distance, InputQuery HIDDEN, InputK HIDDEN, InputExcludeElementId HIDDEN, InputModelId HIDDEN, InputChordTolerance HIDDEN)",
             R"xml(<?xml version="1.0" encoding="utf-8" ?>
             <ECSchema schemaName="GeomVLib" alias="GeomVLib" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
                 <ECSchemaReference name="ECDbVirtual" version="01.00.00" alias="ecdbvir" />
@@ -2290,12 +2494,13 @@ DbResult RegisterGeometryQueryVTabs(DgnDbR db)
             firstErr = rc;
         };
 
-    recordErr(RegisterModule<ElementGeometryModule>(db));
-    recordErr(RegisterModule<GeometryEntriesModule>(db));
-    recordErr(RegisterModule<Candidates3dModule>(db));
-    recordErr(RegisterModule<Candidates2dModule>(db));
-    recordErr(RegisterModule<Nearest3dModule>(db));
-    recordErr(RegisterModule<CapabilitiesModule>(db));
+    auto sharedNonIndexedCache = std::make_shared<SharedNonIndexedSpatialCache>();
+    recordErr(RegisterModule<ElementGeometryModule>(db, sharedNonIndexedCache));
+    recordErr(RegisterModule<GeometryEntriesModule>(db, sharedNonIndexedCache));
+    recordErr(RegisterModule<Candidates3dModule>(db, sharedNonIndexedCache));
+    recordErr(RegisterModule<Candidates2dModule>(db, sharedNonIndexedCache));
+    recordErr(RegisterModule<Nearest3dModule>(db, sharedNonIndexedCache));
+    recordErr(RegisterModule<CapabilitiesModule>(db, sharedNonIndexedCache));
     return firstErr;
     }
 
