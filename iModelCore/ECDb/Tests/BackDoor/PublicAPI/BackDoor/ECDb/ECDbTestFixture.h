@@ -210,8 +210,8 @@ public:
     static DbResult CloneECDb(ECDbR clone, BeFileNameCR cloneFilePath, BeFileNameCR seedFilePath, ECDb::OpenParams const& openParams = ECDb::OpenParams(ECDb::OpenMode::ReadWrite));
     };
 
-SchemaItem operator"" _schema(const char* s, size_t n);
-BeJsDocument operator"" _json(const char* s, size_t n);
+SchemaItem operator""_schema(const char* s, size_t n);
+BeJsDocument operator""_json(const char* s, size_t n);
 BeJsDocument GetPropertyMap(ECDbCR ecdb, Utf8CP className);
 ECInstanceKey InsertInstance(ECDbCR ecdb, BeJsConst v);
 BeJsDocument ReadInstance(ECDbCR ecdb, ECInstanceKey ik, Utf8CP prop);

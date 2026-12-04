@@ -171,3 +171,21 @@ TEST_F(Base64UtilitiesTests, AlphabetsMatching)
     Utf8String baseString = Base64Utilities::Alphabet();
     ASSERT_TRUE(1 == Base64Utilities::MatchesAlphabet(baseString.c_str()));
     }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(Base64UtilitiesTests, IsValid)
+    {
+    for (Utf8CP valid : {"", "AQ", "AQ==", "AQI", "AQI=", "AQID", "AQIDBA==", "+/09azAZ"})
+        EXPECT_TRUE(Base64Utilities::IsValid(valid)) << valid;
+    EXPECT_TRUE(Base64Utilities::IsValid(Base64Utilities::Alphabet()));
+
+    for (Utf8CP invalid : {"A", "AQIDB", "=", "==", "A===", "AQ===", "AQI==", "AQ=", "AQ=D", "AQ==AQID", "AQ!D", "AQ D", "AQID\n", "AQ-_"})
+        EXPECT_FALSE(Base64Utilities::IsValid(invalid)) << invalid;
+
+    // The length is used, not a NUL terminator.
+    Utf8String withNul("AQID\0AQI", 8);
+    EXPECT_FALSE(Base64Utilities::IsValid(withNul));
+    EXPECT_TRUE(Base64Utilities::IsValid(withNul.c_str(), 4));
+    }
