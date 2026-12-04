@@ -51,10 +51,10 @@ describe("ECSqlStatement", () => {
     return ecdb;
   }
 
-  function formatCurrentRow(resp: any, meta: any, useJsName: boolean): any {
+  function formatCurrentRow(resp: any, meta: any, useJsNames: boolean): any {
     const formattedRow = {};
     for (const prop of meta) {
-      const propName = useJsName ? prop.jsonName : prop.name;
+      const propName = useJsNames ? prop.jsonName : prop.name;
       const val = resp[prop.index];
       if (typeof val !== "undefined" && val !== null) {
         Object.defineProperty(formattedRow, propName, {
@@ -287,6 +287,90 @@ describe("ECSqlStatement", () => {
     }
   });
 
+  it("includes nulls in rows and instances only when requested", () => {
+    db = createECDb(outDir, "include-nulls.ecdb", `
+      <ECSchema schemaName="NullTest" alias="nt" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECStructClass typeName="Info">
+          <ECProperty propertyName="Present" typeName="string"/>
+          <ECProperty propertyName="Missing" typeName="int"/>
+        </ECStructClass>
+        <ECEntityClass typeName="Thing">
+          <ECProperty propertyName="FirstValue" typeName="string"/>
+          <ECStructProperty propertyName="Details" typeName="Info"/>
+          <ECArrayProperty propertyName="Numbers" typeName="int"/>
+          <ECStructArrayProperty propertyName="Infos" typeName="Info"/>
+          <ECProperty propertyName="LastValue" typeName="string"/>
+        </ECEntityClass>
+      </ECSchema>`);
+
+    assert.equal(stmt.prepare(db, "INSERT INTO nt.Thing(Details, Numbers, Infos) VALUES(?, ?, ?)").status, DbResult.BE_SQLITE_OK);
+    assert.equal(stmt.getBinder(1).bindMember("Present").bindString("value"), DbResult.BE_SQLITE_OK);
+    const numbers = stmt.getBinder(2);
+    assert.equal(numbers.addArrayElement().bindInteger(7), DbResult.BE_SQLITE_OK);
+    assert.equal(numbers.addArrayElement().bindNull(), DbResult.BE_SQLITE_OK);
+    assert.equal(numbers.addArrayElement().bindInteger(9), DbResult.BE_SQLITE_OK);
+    const infos = stmt.getBinder(3);
+    assert.equal(infos.addArrayElement().bindMember("Present").bindString("entry"), DbResult.BE_SQLITE_OK);
+    assert.equal(infos.addArrayElement().bindNull(), DbResult.BE_SQLITE_OK);
+    const inserted = stmt.stepForInsert();
+    assert.equal(inserted.status, DbResult.BE_SQLITE_DONE);
+    stmt.dispose();
+
+    assert.equal(stmt.prepare(db, "SELECT FirstValue, Details, Numbers, Infos, LastValue FROM nt.Thing").status, DbResult.BE_SQLITE_OK);
+    assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const withoutNulls = [undefined, { Present: "value" }, [7, 9], [{ Present: "entry" }, {}]];
+    // BeJsNapiObject represents rendered JSON nulls as JavaScript undefined.
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const withNulls = [undefined, { Present: "value", Missing: undefined }, [7, undefined, 9], [{ Present: "entry", Missing: undefined }, undefined], undefined];
+    assert.deepEqual(stmt.toRow({}).data, withoutNulls);
+    assert.deepEqual(stmt.toRow({ includeNulls: false }).data, withoutNulls);
+    assert.deepEqual(stmt.toRow({ includeNulls: true }).data, withNulls);
+    assert.deepEqual(stmt.toRow({ includeNulls: true, useJsNames: true }).data,
+      [undefined, { present: "value", missing: undefined }, [7, undefined, 9], [{ present: "entry", missing: undefined }, undefined], undefined]);
+
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const key = { ECClassId: "NullTest.Thing", ECInstanceId: inserted.id };
+    const options = { convertClassIdsToClassNames: true };
+    const omitted = db.readInstance(key, options);
+    const included = db.readInstance(key, { ...options, includeNulls: true });
+    assert.deepEqual(db.readInstance(key, { ...options, includeNulls: false }), omitted);
+    assert.notProperty(omitted, "FirstValue");
+    assert.notProperty(omitted, "LastValue");
+    assert.deepEqual(omitted.Details, withoutNulls[1]);
+    assert.deepEqual(omitted.Numbers, withoutNulls[2]);
+    assert.deepEqual(omitted.Infos, withoutNulls[3]);
+    assert.property(included, "FirstValue");
+    assert.property(included, "LastValue");
+    assert.isUndefined(included.FirstValue);
+    assert.isUndefined(included.LastValue);
+    assert.deepEqual(included.Details, withNulls[1]);
+    assert.deepEqual(included.Numbers, withNulls[2]);
+    assert.deepEqual(included.Infos, withNulls[3]);
+
+    stmt.dispose();
+    assert.equal(stmt.prepare(db, "SELECT FirstValue, LastValue FROM nt.Thing").status, DbResult.BE_SQLITE_OK);
+    assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
+    assert.deepEqual(stmt.toRow({}).data, []);
+    assert.deepEqual(stmt.toRow({ includeNulls: true }).data, [undefined, undefined]);
+  });
+
+  it("preserves system, navigation, and alias metadata names", () => {
+    db = createECDb(outDir, "system-property-names.ecdb");
+    assert.equal(stmt.prepare(db, `SELECT ECInstanceId, ECClassId, SourceECInstanceId, SourceECClassId,
+      TargetECInstanceId, TargetECClassId FROM meta.ClassOwnsLocalProperties LIMIT 1`).status, DbResult.BE_SQLITE_OK);
+    assert.deepEqual(stmt.getMetadata().meta.map((column: { jsonName: string }) => column.jsonName),
+      ["id", "className", "sourceId", "sourceClassName", "targetId", "targetClassName"]);
+    const fullNameOptions = { useJsNames: true, useClassFullNameInsteadofClassName: true };
+    assert.deepEqual(stmt.getMetadata(fullNameOptions).meta.map((column: { jsonName: string }) => column.jsonName),
+      ["id", "classFullName", "sourceId", "sourceClassName", "targetId", "targetClassName"]);
+    stmt.dispose();
+
+    assert.equal(stmt.prepare(db, "SELECT Schema.Id, Schema.RelECClassId, ECClassId AS CustomClass FROM meta.ECClassDef LIMIT 1").status, DbResult.BE_SQLITE_OK);
+    assert.deepEqual(stmt.getMetadata().meta.map((column: { jsonName: string }) => column.jsonName),
+      ["schema.id", "schema.relClassName", "customClass"]);
+  });
+
   it("should return correct row when toRow is called after statement is prepared and executed", async () => {
     db = createECDb(outDir, "bindnumbers.ecdb",
       `<ECSchema schemaName="Test" alias="test" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.1">
@@ -314,10 +398,10 @@ describe("ECSqlStatement", () => {
     stmt.prepare(db, "SELECT D,I,L,S FROM Test.Foo WHERE ECInstanceId=?");
     stmt.getBinder(1).bindId(id);
     assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
-    const args = { classIdsToClassNames: true, useJsName: true };
+    const args = { classIdsToClassNames: true, useJsNames: true };
     const resp = stmt.toRow(args);
     const meta = stmt.getMetadata();
-    const row = formatCurrentRow(resp.data, meta.meta, args.useJsName);
+    const row = formatCurrentRow(resp.data, meta.meta, args.useJsNames);
     assert.equal(row.d, doubleVal);
     assert.equal(row.i, 3);
     assert.equal(row.l, 3);
@@ -347,40 +431,40 @@ describe("ECSqlStatement", () => {
     assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
 
     {
-      const args = { classIdsToClassNames: false, useJsName: false };
+      const args = { classIdsToClassNames: false, useJsNames: false };
       const resp = stmt.toRow(args);
       const meta = stmt.getMetadata();
-      const row = formatCurrentRow(resp.data, meta.meta, args.useJsName);
+      const row = formatCurrentRow(resp.data, meta.meta, args.useJsNames);
       assert.equal(row.ECInstanceId, id);
       assert.equal(row.ECClassId, "0x58");
       assert.equal(row.B0, boolVal);
     }
 
     {
-      const args = { classIdsToClassNames: false, useJsName: true };
+      const args = { classIdsToClassNames: false, useJsNames: true };
       const resp = stmt.toRow(args);
       const meta = stmt.getMetadata();
-      const row = formatCurrentRow(resp.data, meta.meta, args.useJsName);
+      const row = formatCurrentRow(resp.data, meta.meta, args.useJsNames);
       assert.equal(row.id, id);
       assert.equal(row.className, "Test.Foo");
       assert.equal(row.b0, boolVal);
     }
 
     {
-      const args = { classIdsToClassNames: true, useJsName: false };
+      const args = { classIdsToClassNames: true, useJsNames: false };
       const resp = stmt.toRow(args);
       const meta = stmt.getMetadata();
-      const row = formatCurrentRow(resp.data, meta.meta, args.useJsName);
+      const row = formatCurrentRow(resp.data, meta.meta, args.useJsNames);
       assert.equal(row.ECInstanceId, id);
       assert.equal(row.ECClassId, "Test.Foo");
       assert.equal(row.B0, boolVal);
     }
 
     {
-      const args = { classIdsToClassNames: true, useJsName: true };
+      const args = { classIdsToClassNames: true, useJsNames: true };
       const resp = stmt.toRow(args);
       const meta = stmt.getMetadata();
-      const row = formatCurrentRow(resp.data, meta.meta, args.useJsName);
+      const row = formatCurrentRow(resp.data, meta.meta, args.useJsNames);
       assert.equal(row.id, id);
       assert.equal(row.className, "Test.Foo");
       assert.equal(row.b0, boolVal);
@@ -409,20 +493,20 @@ describe("ECSqlStatement", () => {
     stmt.getBinder(1).bindId(id);
     assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
     {
-      const args = { classIdsToClassNames: true, useJsName: true };
+      const args = { classIdsToClassNames: true, useJsNames: true };
       const resp = stmt.toRow(args);
       const meta = stmt.getMetadata();
-      const row = formatCurrentRow(resp.data, meta.meta, args.useJsName);
+      const row = formatCurrentRow(resp.data, meta.meta, args.useJsNames);
       assert.equal(row.id, id);
       assert.equal(row.className, "Test.Foo");
       assert.equal(row.b0, boolVal);
     }
 
     {
-      const args = { classIdsToClassNames: true, useJsName: false };
+      const args = { classIdsToClassNames: true, useJsNames: false };
       const resp = stmt.toRow(args);
       const meta = stmt.getMetadata();
-      const row = formatCurrentRow(resp.data, meta.meta, args.useJsName);
+      const row = formatCurrentRow(resp.data, meta.meta, args.useJsNames);
       assert.equal(row.ECInstanceId, id);
       assert.equal(row.ECClassId, "Test.Foo");
       assert.equal(row.B0, boolVal);

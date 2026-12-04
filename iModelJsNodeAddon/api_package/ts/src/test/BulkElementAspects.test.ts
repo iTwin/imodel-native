@@ -55,6 +55,8 @@ interface TestAspectProps extends ElementAspectProps {
   structArr?: Array<{ label: string } | null>;
   structProp?: { label?: string, num?: number | string };
   longArr?: Array<number | string>;
+  binProp?: Uint8Array | string;
+  guidProp?: Uint8Array | string;
 }
 
 interface HookCall {
@@ -272,6 +274,20 @@ describe("bulk element aspects", () => {
         expect(Array.from(stmt.getValue(1).getBlob())).to.deep.equal(Array.from(guid));
       }
       stmt.dispose();
+    });
+
+    it("rejects a long string with an embedded NUL and a malformed base64 binary string", () => {
+      const e1 = insertOwner();
+      db.saveChanges();
+      const expectThrows = (props: Partial<TestAspectProps>, message: RegExp) => {
+        expect(() => db.insertElementAspects([{ ...multiProps(e1, "m"), ...props }])).to.throw(message);
+        db.abandonChanges();
+      };
+      for (const longProp of ["12\0abc", "12\0", "0x1f\0zz"])
+        expectThrows({ longProp }, /Expected long for property/);
+      for (const binProp of ["encoding=base64;AQ!D", "encoding=base64;AQ==AQID", "encoding=base64;AQIDB", "encoding=base64;AQID\0AQ"])
+        expectThrows({ binProp }, /Invalid base64 string for property/);
+      expectThrows({ guidProp: "encoding=base64;AAECAwQFBgcICQoLDA0ODw=\0" }, /Invalid base64 string for property/);
     });
 
     it("keeps a null struct array entry as a null element", () => {

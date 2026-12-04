@@ -824,9 +824,9 @@ struct JsReadOptions final {
         bool AbbreviateBlobs() const { return m_abbreviateBlobs; }
         bool ConvertClassIdsToClassNames() const { return m_classIdToClassNames; }
         bool UseJsNames() const { return m_useJsNames; }
-        bool DoNotConvertClassIdsToClassNamesWhenAliased() const { return m_doNotConvertClassIdsToClassNamesWhenAliased; }
+        bool DoNotConvertClassIdsToClassNamesWhenAliased() const { return m_useJsNames && m_doNotConvertClassIdsToClassNamesWhenAliased; }
         bool SkipReadOnlyProperties() const { return m_skipReadOnlyProperties; }
-        bool UseClassFullNameInsteadofClassName() const { return m_useClassFullNameInsteadofClassName; }
+        bool UseClassFullNameInsteadofClassName() const { return m_useJsNames && m_useClassFullNameInsteadofClassName; }
         bool IncludeNulls() const { return m_includeNulls; }
 
     JsReadOptions& SetAbbreviateBlobs(bool v) { m_abbreviateBlobs = v; return *this; }

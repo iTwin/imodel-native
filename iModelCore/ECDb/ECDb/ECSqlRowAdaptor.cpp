@@ -326,8 +326,11 @@ BentleyStatus ECSqlRowAdaptor::RenderPrimitiveArrayProperty(BeJsValue out, IECSq
     out.SetEmptyArray();
     auto elementType  = in.GetColumnInfo().GetProperty()->GetAsPrimitiveArrayProperty()->GetPrimitiveElementType();
     for (IECSqlValue const& arrayElementValue : in.GetArrayIterable()) {
-        if (arrayElementValue.IsNull() && m_options.IncludeNulls() == false)
+        if (arrayElementValue.IsNull()) {
+            if (m_options.IncludeNulls())
+                out.appendValue().SetNull();
             continue;
+        }
 
         if (SUCCESS != RenderPrimitiveProperty(out.appendValue(), arrayElementValue, &elementType))
             return ERROR;
@@ -340,8 +343,11 @@ BentleyStatus ECSqlRowAdaptor::RenderPrimitiveArrayProperty(BeJsValue out, IECSq
 BentleyStatus ECSqlRowAdaptor::RenderStructArrayProperty(BeJsValue out, IECSqlValue const& in) const {
     out.SetEmptyArray();
     for (IECSqlValue const& arrayElementValue : in.GetArrayIterable()) {
-        if (arrayElementValue.IsNull() && m_options.IncludeNulls() == false){
-            out.appendValue().SetEmptyObject();
+        if (arrayElementValue.IsNull()) {
+            if (m_options.IncludeNulls())
+                out.appendValue().SetNull();
+            else
+                out.appendValue().SetEmptyObject();
             continue;
         }
 
