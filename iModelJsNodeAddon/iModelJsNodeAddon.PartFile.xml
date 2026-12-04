@@ -79,19 +79,19 @@
     <Directories DirectoryListName="iModelJsNodeAddonDeliveryList" />
   </Product>
 
-  <Part Name="iModelJsNodeAddonWindowsPrivate" OnlyPlatforms="x64"
-        BentleyBuildMakeFile="makePackages.mke" BentleyBuildMakeOptions="-dIMODELJS_WINDOWS_PRIVATE_LIBS=1">
-    <SubProduct ProductName="iModelJsNative-WindowsPrivate"/>
+  <Part Name="iModelJsNodeAddonWindowsStatic" OnlyPlatforms="x64"
+        BentleyBuildMakeFile="makePackages.mke" BentleyBuildMakeOptions="-dIMODELJS_WINDOWS_STATIC_LIBS=1">
+    <SubProduct ProductName="iModelJsNative-WindowsStatic"/>
     <SubPart PartName="iModelJsApiDeclarations"/>
   </Part>
 
-  <Product Name="iModelJsNative-WindowsPrivate">
-    <SubPart PartName="iModelJsNative-WindowsPrivateModule" LibType="Dynamic"/>
-    <SubPart PartName="napi-dll-win-private-addon" PartFile="node-addon-api/node-addon-api" LibType="Dynamic"/>
-    <Directories DirectoryListName="iModelJsNodeAddonWindowsPrivateDeliveryList"/>
+  <Product Name="iModelJsNative-WindowsStatic">
+    <SubPart PartName="iModelJsNative-WindowsStaticModule" LibType="Dynamic"/>
+    <SubPart PartName="napi-dll-win-static-addon" PartFile="node-addon-api/node-addon-api" LibType="Dynamic"/>
+    <Directories DirectoryListName="iModelJsNodeAddonWindowsStaticDeliveryList"/>
   </Product>
 
-  <ProductDirectoryList ListName="iModelJsNodeAddonWindowsPrivateDeliveryList">
+  <ProductDirectoryList ListName="iModelJsNodeAddonWindowsStaticDeliveryList">
     <!-- The dynamic N-API build also depends on BentleyDll. Deliver only the explicit runtime files. -->
     <ProductDirectory Name="Assemblies" Deliver="false"/>
     <ProductDirectory Name="Assemblies" LibType="Static" Deliver="false"/>
@@ -160,8 +160,8 @@
     </Bindings>
   </Part>
 
-  <Part Name="iModelJsNative-WindowsPrivateModule" OnlyPlatforms="x64" ExcludeLibType="Static"
-        BentleyBuildMakeFile="IModelJsNative.mke" BentleyBuildMakeOptions="-dIMODELJS_WINDOWS_PRIVATE_LIBS=1">
+  <Part Name="iModelJsNative-WindowsStaticModule" OnlyPlatforms="x64" ExcludeLibType="Static"
+        BentleyBuildMakeFile="IModelJsNative.mke" BentleyBuildMakeOptions="-dIMODELJS_WINDOWS_STATIC_LIBS=1">
     <SubPart PartName="napi-lib" PartFile="node-addon-api/node-addon-api" LibType="Dynamic"/>
     <SubPart PartName="iModelJsNativeLibCommon" LibType="Static"/>
     <SubPart PartName="CrashpadShim"/>

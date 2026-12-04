@@ -63,24 +63,41 @@ Update .ts files in imodeljs-core/core/backend as necessary to react to changes 
 
 Run TypeScript tests and sample apps.
 
-## Checking a privately linked Windows x64 package
+## Checking the WindowsStatic x64 package
 
 In an initialized Windows x64 BentleyBuild shell, select the opt-in strategy:
 
 ```powershell
-bb -s imodel-native-internal:build/strategies/iModelJsNodeAddon.WindowsPrivate build
+bb -s iModelJsNodeAddon.WindowsStatic build
 ```
 
-This stages the candidate under `Winx64\imodeljsnodeaddon_windows_private_pkgs\imodeljs-win32-x64`
+If your shared build strategies checkout does not yet include the alias, use the
+fully qualified name:
+
+```powershell
+bb -s imodel-native-internal:build/strategies/iModelJsNodeAddon.WindowsStatic build
+```
+
+This stages the candidate under `Winx64\imodeljsnodeaddon_windows_static_pkgs\imodeljs-win32-x64`
 in your output root without changing the existing release strategy or its packages.
-The strategy uses VS2022 to link with the
-[explicit export list](./IModelJsNative-WindowsPrivate.def). The candidate retains
+The strategy defaults to MSVC (VS2022). To opt into Clang, set `WINDOWS_CLANG=1`
+before building:
+
+```powershell
+$env:WINDOWS_CLANG = '1'
+bb -s iModelJsNodeAddon.WindowsStatic build
+```
+
+The Clang link step filters embedded
+export directives from temporary copies of the link inputs so that only the
+[explicit export list](./IModelJsNative-WindowsStatic.def) controls the addon exports.
+Other linker directives and the original libraries are left intact. The candidate retains
 the external Node-API shim. From the repository root, with `llvm-readobj` on `PATH`,
 check that the shim is the only iTwin DLL imported or delivered and the addon
 exports only its registration entry point:
 
 ```powershell
-python .\TestingScripts\ValidateWindowsAddonPackage.py 'D:\path\to\Winx64\imodeljsnodeaddon_windows_private_pkgs\imodeljs-win32-x64' --external-napi --export _register_iModelJsNative_
+python .\TestingScripts\ValidateWindowsAddonPackage.py 'D:\path\to\Winx64\imodeljsnodeaddon_windows_static_pkgs\imodeljs-win32-x64' --external-napi --export _register_iModelJsNative_
 ```
 
 Use `--export` once per intended PE export. The validator does not replace a Node

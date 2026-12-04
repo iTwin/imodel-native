@@ -8,9 +8,9 @@ ProductDir = $(OutputRootDir)Product/
 o = $(OutputRootDir)imodeljsnodeaddon_pkgs/
 baseDir = $(_MakeFilePath)
 
-%if defined (IMODELJS_WINDOWS_PRIVATE_LIBS)
-    o = $(OutputRootDir)imodeljsnodeaddon_windows_private_pkgs/
-    PackageProduct = iModelJsNative-WindowsPrivate
+%if defined (IMODELJS_WINDOWS_STATIC_LIBS)
+    o = $(OutputRootDir)imodeljsnodeaddon_windows_static_pkgs/
+    PackageProduct = iModelJsNative-WindowsStatic
 %endif
 
 %if $(TARGET_PROCESSOR_ARCHITECTURE) != "x64" && $(TARGET_PROCESSOR_ARCHITECTURE) != "LinuxX64" && $(TARGET_PROCESSOR_ARCHITECTURE) != "LinuxARM64" && $(TARGET_PROCESSOR_ARCHITECTURE) != "MacOSX64" && $(TARGET_PROCESSOR_ARCHITECTURE) != "MacOSARM64"
@@ -32,8 +32,8 @@ always:
 
 %if defined (IS_VERACODE_BUILD)
     veracodeDir = ${OutputRootDir}/Veracode/bin/
-    %if defined (IMODELJS_WINDOWS_PRIVATE_LIBS)
-        veracodeDir = ${OutputRootDir}/Veracode-WindowsPrivate/bin/
+    %if defined (IMODELJS_WINDOWS_STATIC_LIBS)
+        veracodeDir = ${OutputRootDir}/Veracode-WindowsStatic/bin/
     %endif
     dllDir = $(o)imodeljs-win32-x64/
 

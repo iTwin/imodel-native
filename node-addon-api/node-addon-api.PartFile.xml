@@ -34,7 +34,7 @@
         </Bindings>
     </Part>
 
-    <Part Name="napi-dll-win-private-addon" OnlyPlatforms="x64" ExcludeLibType="Static">
+    <Part Name="napi-dll-win-static-addon" OnlyPlatforms="x64" ExcludeLibType="Static">
         <SubPart PartName="napi-lib"/>
         <Bindings>
             <Files ProductDirectoryName="AddonRuntime">Delivery/Node/iTwinNapi.dll</Files>

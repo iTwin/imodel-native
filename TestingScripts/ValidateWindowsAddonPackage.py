@@ -1,7 +1,7 @@
 # Copyright (c) Bentley Systems, Incorporated. All rights reserved.
 # See LICENSE.md in the repository root for full copyright notice.
 
-"""Check the PE tables and packaged DLLs of a privately linked Windows addon."""
+"""Check the PE tables and packaged DLLs of the WindowsStatic addon."""
 
 import argparse
 from pathlib import Path

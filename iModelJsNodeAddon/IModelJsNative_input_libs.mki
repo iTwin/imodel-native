@@ -48,7 +48,7 @@ THIN_ARCHIVE_INPUTS + $(ContextSubpartsLibs)libiTwinVisualization.a
     THIN_ARCHIVE_INPUTS + $(ContextSubPartsLibs)libCrashpadClient.a
 %endif
 
-%elif defined (IMODELJS_WINDOWS_PRIVATE_LIBS)
+%elif defined (IMODELJS_WINDOWS_STATIC_LIBS)
 
 # In a dynamic context, Windows import libraries and static archives both end in .lib.
 # Select the static SubParts directory explicitly; iTwinNapi.lib is linked separately.
