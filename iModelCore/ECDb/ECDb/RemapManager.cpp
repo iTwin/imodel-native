@@ -164,7 +164,7 @@ WHERE [ec_PropertyPath].[RootPropertyId] = ? AND NOT EXISTS (SELECT 1 FROM [ec_P
             if (table == nullptr)
                 continue;
             const auto column = table->FindColumn(cleaned.m_columnName.c_str());
-            if (column == nullptr)
+            if (column == nullptr || column->IsVirtual())
                 continue;
             freedColumnsByTable[table].push_back(column);
             }
@@ -461,7 +461,7 @@ SELECT [pm].[Id]
     JOIN [ec_PropertyPath] [pp] on [pp].[Id] = [pm].[PropertyPathId]
     JOIN [ec_Column] [col] on [col].[Id] = [pm].[ColumnId]
     JOIN [ec_Table] [tab] on [col].[TableId] = [tab].[Id]
-WHERE [ecp].[Id] = ?1 AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2) AND [col].[ColumnKind] = 4)
+WHERE [ecp].[Id] = ?1 AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2) AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1)))
     )sqlstatement";
 
     //Parameters: 1 BaseClassId, 2 ClassId
@@ -522,7 +522,7 @@ SELECT distinct [mc].[RootPropertyId], [prop].[Name], [cl].[Name] FROM [migratin
                 JOIN [ec_Class] [rootClass] on [rootClass].[Id] = [ecp].[ClassId]
                 JOIN [ec_Schema] [s] on [s].[Id] = [c].[SchemaId]
                 JOIN [ec_Schema] [rootSchema] on [rootSchema].[Id] = [rootClass].[SchemaId]
-            WHERE [ecp].[Id] = ?1 AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2) AND [col].[ColumnKind] = 4
+            WHERE [ecp].[Id] = ?1 AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2) AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1))
                 )sqlstatement";
         CachedStatementPtr collectInfoStmt = m_ecdb.GetCachedStatement(collectInfoSql);
         if (collectInfoStmt == nullptr)
@@ -736,6 +736,9 @@ BentleyStatus RemapManager::RestoreAndProcessCleanedPropertyMaps(SchemaImportCon
                 return ERROR;
                 }
             auto& singleColumnMap = map->GetAs<SingleColumnDataPropertyMap>();
+            if (singleColumnMap.GetColumn().IsVirtual())
+                continue;//virtual columns hold no physical data to move
+
             Utf8String tableName = singleColumnMap.GetTable().GetName();
             Utf8String columnName = singleColumnMap.GetColumn().GetName();
             bool isSameTableName = tableName.EqualsI(cleaned.m_tableName);

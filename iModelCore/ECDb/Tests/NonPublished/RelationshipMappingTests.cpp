@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 #include "ECDbPublishedTests.h"
 #include <set>
+#include <ECDb/InstanceGraph.h>
 #include <ECObjects/SchemaComparer.h>
 #include <Bentley/BeDirectoryIterator.h>
 
@@ -1360,6 +1361,1420 @@ TEST_F(RelationshipMappingTestFixture, MoveNavUpInHierarchyAndRemapSharedColumns
     {
     auto result = GetHelper().ExecuteSelectECSql("SELECT a.PropA1, mp.PropMaterialProfile1 FROM ts.MaterialProfile1 mp JOIN ts.A a ON mp.MovingNavProperty.Id = a.ECInstanceId");
     ASSERT_EQ(JsonValue(R"json([{"PropA1":"PropertyA", "PropMaterialProfile1":"MyMaterialProfile"}])json"), result) << "Verify instances";
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Verifies https://github.com/iTwin/itwinjs-backlog/issues/2748 using mock schemas in
+// pure ECDb. Upgrading a schema in one step that both adds a navigation property to an
+// existing mixin (implemented by an existing class whose shared column js1 is already
+// taken) and adds a new class implementing that mixin must map the mixin navigation
+// property to a single consistent shared column per table, while still allowing separate
+// joined tables (2d vs 3d) to have independent FK partitions.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(RelationshipMappingTestFixture, MixinNavPropUpgradeWithNewImplementingClass)
+    {
+    auto makeSchema = [](Utf8CP version, bool hasMixin, bool hasTextAnnotationData, bool hasDefaultTextStyle, bool hasTableAnnotation, bool has3dAnnotation = false)
+        {
+        Utf8String body;
+        if (hasMixin)
+            {
+            body.append(Utf8PrintfString(R"xml(
+                <ECEntityClass typeName="ITextAnnotation" modifier="Abstract">
+                    <ECCustomAttributes>
+                        <IsMixin xmlns="CoreCustomAttributes.01.00.03">
+                            <AppliesToEntityClass>GeometricElement</AppliesToEntityClass>
+                        </IsMixin>
+                    </ECCustomAttributes>
+                    %s
+                </ECEntityClass>)xml",
+                hasDefaultTextStyle
+                    ? R"xml(<ECNavigationProperty propertyName="DefaultTextStyle" relationshipName="TextAnnotationUsesTextStyleByDefault" direction="Forward"/>)xml"
+                    : ""));
+            }
+
+        if (hasDefaultTextStyle)
+            {
+            body.append(R"xml(
+                <ECRelationshipClass typeName="TextAnnotationUsesTextStyleByDefault" strength="referencing" modifier="Sealed">
+                    <Source multiplicity="(0..*)" roleLabel="is styled by" polymorphic="true">
+                        <Class class="ITextAnnotation"/>
+                    </Source>
+                    <Target multiplicity="(0..1)" roleLabel="styles" polymorphic="false">
+                        <Class class="AnnotationTextStyle"/>
+                    </Target>
+                </ECRelationshipClass>)xml");
+            }
+
+        body.append(Utf8PrintfString(R"xml(
+            <ECEntityClass typeName="TextAnnotation2d">
+                <BaseClass>AnnotationElement2d</BaseClass>
+                %s
+                %s
+            </ECEntityClass>)xml",
+            hasMixin ? "<BaseClass>ITextAnnotation</BaseClass>" : "",
+            hasTextAnnotationData ? R"xml(<ECProperty propertyName="TextAnnotationData" typeName="string" extendedTypeName="Json"/>)xml" : ""));
+
+        if (hasTableAnnotation)
+            {
+            body.append(R"xml(
+                <ECEntityClass typeName="TableAnnotation2d">
+                    <BaseClass>AnnotationElement2d</BaseClass>
+                    <BaseClass>ITextAnnotation</BaseClass>
+                    <ECProperty propertyName="TableData" typeName="string" extendedTypeName="Json"/>
+                </ECEntityClass>)xml");
+            }
+
+        if (has3dAnnotation)
+            {
+            body.append(R"xml(
+                <ECEntityClass typeName="TextAnnotation3d">
+                    <BaseClass>GeometricElement3d</BaseClass>
+                    <BaseClass>ITextAnnotation</BaseClass>
+                    <ECProperty propertyName="TextAnnotationData3d" typeName="string" extendedTypeName="Json"/>
+                </ECEntityClass>)xml");
+            }
+
+        return Utf8PrintfString(R"xml(<?xml version="1.0" encoding="utf-8"?>
+            <ECSchema schemaName="MockBis" alias="mbis" version="%s" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+                <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+                <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+                <ECEntityClass typeName="Element" modifier="Abstract">
+                    <ECCustomAttributes>
+                        <ClassMap xmlns="ECDbMap.02.00.00">
+                            <MapStrategy>TablePerHierarchy</MapStrategy>
+                        </ClassMap>
+                    </ECCustomAttributes>
+                    <ECProperty propertyName="CodeValue" typeName="string"/>
+                </ECEntityClass>
+                <ECEntityClass typeName="GeometricElement" modifier="Abstract">
+                    <BaseClass>Element</BaseClass>
+                    <ECCustomAttributes>
+                        <JoinedTablePerDirectSubclass xmlns="ECDbMap.02.00.00"/>
+                    </ECCustomAttributes>
+                </ECEntityClass>
+                <ECEntityClass typeName="GeometricElement2d" modifier="Abstract">
+                    <BaseClass>GeometricElement</BaseClass>
+                    <ECCustomAttributes>
+                        <ShareColumns xmlns="ECDbMap.02.00.00">
+                            <MaxSharedColumnsBeforeOverflow>32</MaxSharedColumnsBeforeOverflow>
+                            <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        </ShareColumns>
+                    </ECCustomAttributes>
+                </ECEntityClass>
+                <ECEntityClass typeName="GeometricElement3d" modifier="Abstract">
+                    <BaseClass>GeometricElement</BaseClass>
+                    <ECCustomAttributes>
+                        <ShareColumns xmlns="ECDbMap.02.00.00">
+                            <MaxSharedColumnsBeforeOverflow>32</MaxSharedColumnsBeforeOverflow>
+                            <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        </ShareColumns>
+                    </ECCustomAttributes>
+                </ECEntityClass>
+                <ECEntityClass typeName="AnnotationElement2d">
+                    <BaseClass>GeometricElement2d</BaseClass>
+                </ECEntityClass>
+                <ECEntityClass typeName="AnnotationTextStyle" modifier="Sealed">
+                    <BaseClass>Element</BaseClass>
+                </ECEntityClass>
+                %s
+            </ECSchema>)xml", version, body.c_str());
+        };
+
+    // Mirrors BisCore versions:
+    //   v16 (01.00.16): TextAnnotation2d without TextAnnotationData or ITextAnnotation
+    //   v22 (01.00.22): ITextAnnotation (no nav prop) + TextAnnotation2d.TextAnnotationData -> js1
+    //   v23 (01.00.23): adds ITextAnnotation.DefaultTextStyle + TextAnnotationUsesTextStyleByDefault
+    //   v24 (01.00.24): adds TableAnnotation2d (AnnotationElement2d + ITextAnnotation) + TableData
+    SchemaItem const v16(makeSchema("01.00.16", false, false, false, false));
+    SchemaItem const v22(makeSchema("01.00.22", true,  true,  false, false));
+    SchemaItem const v23(makeSchema("01.00.23", true,  true,  true,  false));
+    SchemaItem const v24(makeSchema("01.00.24", true,  true,  true,  true));
+    SchemaItem const v24With3d(makeSchema("01.00.24", true, true, true, true, true));
+
+    auto getColumnName = [&](Utf8CP className, Utf8CP accessString) -> Utf8String
+        {
+        Statement stmt;
+        EXPECT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb,
+            "SELECT col.Name FROM ec_PropertyMap m "
+            "JOIN ec_Class c ON c.Id = m.ClassId "
+            "JOIN ec_PropertyPath pp ON pp.Id = m.PropertyPathId "
+            "JOIN ec_Column col ON col.Id = m.ColumnId "
+            "WHERE c.Name = ? AND pp.AccessString = ?"));
+        stmt.BindText(1, className, Statement::MakeCopy::No);
+        stmt.BindText(2, accessString, Statement::MakeCopy::No);
+        if (stmt.Step() != BE_SQLITE_ROW)
+            return "<missing>";
+        return stmt.GetValueText(0);
+        };
+
+    auto countValidationIssues = [&]() -> int
+        {
+        m_ecdb.ClearECDbCache();
+        ECSqlStatement pragmaStmt;
+        EXPECT_EQ(ECSqlStatus::Success, pragmaStmt.Prepare(m_ecdb, "PRAGMA validate_persisted_mappings OPTIONS enable_experimental_features"));
+        int count = 0;
+        while (pragmaStmt.Step() == BE_SQLITE_ROW)
+            {
+            ADD_FAILURE() << "validate_persisted_mappings: [" << pragmaStmt.GetValueText(0) << "] "
+                << pragmaStmt.GetValueText(3) << ": " << pragmaStmt.GetValueText(4);
+            ++count;
+            }
+        return count;
+        };
+
+    auto verifyDataAndRelationshipQuery = [&](Utf8CP label, bool include3d = false)
+        {
+        ECSqlStatement insertStyle;
+        ASSERT_EQ(ECSqlStatus::Success, insertStyle.Prepare(m_ecdb, "INSERT INTO mbis.AnnotationTextStyle(CodeValue) VALUES('style1')"));
+        ECInstanceKey styleKey;
+        ASSERT_EQ(BE_SQLITE_DONE, insertStyle.Step(styleKey));
+
+        ECSqlStatement insertText;
+        ASSERT_EQ(ECSqlStatus::Success, insertText.Prepare(m_ecdb,
+            "INSERT INTO mbis.TextAnnotation2d(TextAnnotationData, DefaultTextStyle.Id) VALUES('{\"t\":1}', ?)"));
+        insertText.BindId(1, styleKey.GetInstanceId());
+        ECInstanceKey textKey;
+        ASSERT_EQ(BE_SQLITE_DONE, insertText.Step(textKey));
+
+        ECSqlStatement insertTable;
+        ASSERT_EQ(ECSqlStatus::Success, insertTable.Prepare(m_ecdb,
+            "INSERT INTO mbis.TableAnnotation2d(TableData, DefaultTextStyle.Id) VALUES('{\"tbl\":1}', ?)"));
+        insertTable.BindId(1, styleKey.GetInstanceId());
+        ECInstanceKey tableKey;
+        ASSERT_EQ(BE_SQLITE_DONE, insertTable.Step(tableKey));
+
+        int expectedCount = 2;
+        if (include3d)
+            {
+            ECSqlStatement insert3d;
+            ASSERT_EQ(ECSqlStatus::Success, insert3d.Prepare(m_ecdb,
+                "INSERT INTO mbis.TextAnnotation3d(TextAnnotationData3d, DefaultTextStyle.Id) VALUES('{\"t3d\":1}', ?)"));
+            insert3d.BindId(1, styleKey.GetInstanceId());
+            ECInstanceKey key3d;
+            ASSERT_EQ(BE_SQLITE_DONE, insert3d.Step(key3d));
+            expectedCount = 3;
+            }
+
+        ECSqlStatement mixinStmt;
+        ASSERT_EQ(ECSqlStatus::Success, mixinStmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM mbis.ITextAnnotation WHERE DefaultTextStyle.Id = ?"));
+        mixinStmt.BindId(1, styleKey.GetInstanceId());
+        ASSERT_EQ(BE_SQLITE_ROW, mixinStmt.Step());
+        EXPECT_EQ(expectedCount, mixinStmt.GetValueInt(0)) << label;
+
+        ECSqlStatement relStmt;
+        ASSERT_EQ(ECSqlStatus::Success, relStmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM mbis.TextAnnotationUsesTextStyleByDefault"))
+            << label << ": query on FK relationship must prepare cleanly";
+        ASSERT_EQ(BE_SQLITE_ROW, relStmt.Step()) << label;
+        EXPECT_EQ(expectedCount, relStmt.GetValueInt(0)) << label;
+        };
+
+    // Control path 1: stepwise v22 -> v23 -> v24
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("mixin_nav_stepwise.ecdb", v22));
+    ASSERT_EQ(SUCCESS, ImportSchema(v23));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(SUCCESS, ImportSchema(v24));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    EXPECT_STREQ("js2", getColumnName("TextAnnotation2d", "DefaultTextStyle.Id").c_str());
+    EXPECT_STREQ("js2", getColumnName("TableAnnotation2d", "DefaultTextStyle.Id").c_str());
+    verifyDataAndRelationshipQuery("stepwise v22->v23->v24");
+    EXPECT_EQ(0, countValidationIssues());
+    }
+
+    // Control path 2: v16 -> v24 directly
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("mixin_nav_from_v16.ecdb", v16));
+    ASSERT_EQ(SUCCESS, ImportSchema(v24));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    EXPECT_STREQ("js1", getColumnName("TextAnnotation2d", "DefaultTextStyle.Id").c_str());
+    EXPECT_STREQ("js1", getColumnName("TableAnnotation2d", "DefaultTextStyle.Id").c_str());
+    verifyDataAndRelationshipQuery("direct v16->v24");
+    EXPECT_EQ(0, countValidationIssues());
+    }
+
+    // Bug path: skipping v23 (v22 -> v24 directly, including separate 3d joined table)
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("mixin_nav_skip_v23.ecdb", v22));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb());
+    ASSERT_EQ(SUCCESS, ImportSchema(v24With3d));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    EXPECT_STREQ("js2", getColumnName("TextAnnotation2d", "DefaultTextStyle.Id").c_str());
+    EXPECT_STREQ("js2", getColumnName("TableAnnotation2d", "DefaultTextStyle.Id").c_str());
+    EXPECT_STREQ("js1", getColumnName("TableAnnotation2d", "TableData").c_str());
+    verifyDataAndRelationshipQuery("skip v23: v22->v24With3d", true);
+    EXPECT_EQ(0, countValidationIssues());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Verifies shared-column alignment for FK navigation properties across edge cases:
+//  1) Overflow allocation when pre-existing implementing classes exhaust MaxSharedColumns
+//  2) Non-sealed FK relationship (both Id and physical RelECClassId align)
+//  3) Newly-mapped intermediate base class + sibling implementing class + derived implementing class
+//  4) New implementing class with >=2 local properties avoiding an existing FK column
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(RelationshipMappingTestFixture, MixinNavPropSharedColumnAlignmentEdgeCases)
+    {
+    auto getTableAndCol = [&](Utf8CP className, Utf8CP accessString) -> Utf8String
+        {
+        Statement stmt;
+        EXPECT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb,
+            "SELECT t.Name || '.' || col.Name FROM ec_PropertyMap m "
+            "JOIN ec_Class c ON c.Id = m.ClassId "
+            "JOIN ec_PropertyPath pp ON pp.Id = m.PropertyPathId "
+            "JOIN ec_Column col ON col.Id = m.ColumnId "
+            "JOIN ec_Table t ON t.Id = col.TableId "
+            "WHERE c.Name = ? AND pp.AccessString = ?"));
+        stmt.BindText(1, className, Statement::MakeCopy::No);
+        stmt.BindText(2, accessString, Statement::MakeCopy::No);
+        if (stmt.Step() != BE_SQLITE_ROW)
+            return "<missing>";
+        return stmt.GetValueText(0);
+        };
+
+    auto assertNoValidationIssues = [&]()
+        {
+        m_ecdb.ClearECDbCache();
+        ECSqlStatement pragmaStmt;
+        ASSERT_EQ(ECSqlStatus::Success, pragmaStmt.Prepare(m_ecdb, "PRAGMA validate_persisted_mappings OPTIONS enable_experimental_features"));
+        while (pragmaStmt.Step() == BE_SQLITE_ROW)
+            {
+            ADD_FAILURE() << "validate_persisted_mappings: [" << pragmaStmt.GetValueText(0) << "] "
+                << pragmaStmt.GetValueText(3) << ": " << pragmaStmt.GetValueText(4);
+            }
+        };
+
+    // Case 1: Two pre-existing implementing classes fill MaxSharedColumnsBeforeOverflow=2 -> both align in overflow
+    {
+    SchemaItem const v1(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="OverflowNav" alias="onav" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <MaxSharedColumnsBeforeOverflow>2</MaxSharedColumnsBeforeOverflow>
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                    </ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Label" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="A1" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="B1" typeName="string"/>
+                <ECProperty propertyName="B2" typeName="string"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    SchemaItem const v2(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="OverflowNav" alias="onav" version="01.00.01" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <MaxSharedColumnsBeforeOverflow>2</MaxSharedColumnsBeforeOverflow>
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                    </ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Label" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="A1" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="B1" typeName="string"/>
+                <ECProperty propertyName="B2" typeName="string"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    ASSERT_EQ(SUCCESS, SetupECDb("mixin_nav_overflow.ecdb", v1));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(SUCCESS, ImportSchema(v2));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    Utf8String const colA = getTableAndCol("ClassA", "Ref.Id");
+    Utf8String const colB = getTableAndCol("ClassB", "Ref.Id");
+    EXPECT_STREQ("onav_Root_Overflow.os1", colA.c_str());
+    EXPECT_STREQ(colA.c_str(), colB.c_str());
+
+    ECSqlStatement s;
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO onav.Target(Label) VALUES('t1')"));
+    ECInstanceKey targetKey;
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step(targetKey));
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO onav.ClassA(A1, Ref.Id) VALUES('a', ?)"));
+    s.BindId(1, targetKey.GetInstanceId());
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step());
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO onav.ClassB(B1, B2, Ref.Id) VALUES('b1', 'b2', ?)"));
+    s.BindId(1, targetKey.GetInstanceId());
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step());
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "SELECT COUNT(*) FROM onav.MixRefersToTarget"));
+    ASSERT_EQ(BE_SQLITE_ROW, s.Step());
+    EXPECT_EQ(2, s.GetValueInt(0));
+    s.Finalize();
+    assertNoValidationIssues();
+    }
+
+    // Case 2: Non-sealed FK relationship (physical RelECClassId) + new class with 2 local props
+    {
+    SchemaItem const v1(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="NonSealedNav" alias="nsn" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Label" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="ExistingClass">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="P1" typeName="string"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    SchemaItem const v2(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="NonSealedNav" alias="nsn" version="01.00.01" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Label" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="None">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ExistingClass">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="P1" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="AddedClass">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="N1" typeName="string"/>
+                <ECProperty propertyName="N2" typeName="string"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    ASSERT_EQ(SUCCESS, SetupECDb("mixin_nav_nonsealed.ecdb", v1));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(SUCCESS, ImportSchema(v2));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    EXPECT_STREQ(getTableAndCol("ExistingClass", "Ref.Id").c_str(), getTableAndCol("AddedClass", "Ref.Id").c_str());
+    EXPECT_STREQ(getTableAndCol("ExistingClass", "Ref.RelECClassId").c_str(), getTableAndCol("AddedClass", "Ref.RelECClassId").c_str());
+
+    ECClassId const relClassId = m_ecdb.Schemas().GetClassId("NonSealedNav", "MixRefersToTarget");
+    ECSqlStatement s;
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO nsn.Target(Label) VALUES('t1')"));
+    ECInstanceKey targetKey;
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step(targetKey));
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO nsn.ExistingClass(P1, Ref) VALUES('p1', ?)"));
+    s.BindNavigationValue(1, targetKey.GetInstanceId(), relClassId);
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step());
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO nsn.AddedClass(N1, N2, Ref) VALUES('n1', 'n2', ?)"));
+    s.BindNavigationValue(1, targetKey.GetInstanceId(), relClassId);
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step());
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "SELECT COUNT(*) FROM nsn.MixRefersToTarget"));
+    ASSERT_EQ(BE_SQLITE_ROW, s.Step());
+    EXPECT_EQ(2, s.GetValueInt(0));
+    s.Finalize();
+    assertNoValidationIssues();
+    }
+
+    // Case 3: Newly-mapped base class + sibling implementing class (mapped before derived implementing class) in one import
+    {
+    SchemaItem const freshSchema(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="InMemOrder" alias="imo" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Label" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="BaseA">
+                <BaseClass>Root</BaseClass>
+                <ECProperty propertyName="A1" typeName="string"/>
+                <ECProperty propertyName="A2" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="SiblingB">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+            </ECEntityClass>
+            <ECEntityClass typeName="DerivedA">
+                <BaseClass>BaseA</BaseClass>
+                <BaseClass>IMix</BaseClass>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    ASSERT_EQ(SUCCESS, SetupECDb("mixin_nav_inmem_order.ecdb", freshSchema));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    EXPECT_STREQ("imo_Root.ps3", getTableAndCol("SiblingB", "Ref.Id").c_str());
+    EXPECT_STREQ("imo_Root.ps3", getTableAndCol("DerivedA", "Ref.Id").c_str());
+
+    ECSqlStatement s;
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO imo.Target(Label) VALUES('t1')"));
+    ECInstanceKey targetKey;
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step(targetKey));
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO imo.SiblingB(Ref.Id) VALUES(?)"));
+    s.BindId(1, targetKey.GetInstanceId());
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step());
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "INSERT INTO imo.DerivedA(A1, A2, Ref.Id) VALUES('a1', 'a2', ?)"));
+    s.BindId(1, targetKey.GetInstanceId());
+    ASSERT_EQ(BE_SQLITE_DONE, s.Step());
+    s.Finalize();
+
+    ASSERT_EQ(ECSqlStatus::Success, s.Prepare(m_ecdb, "SELECT COUNT(*) FROM imo.MixRefersToTarget"));
+    ASSERT_EQ(BE_SQLITE_ROW, s.Step());
+    EXPECT_EQ(2, s.GetValueInt(0));
+    s.Finalize();
+    assertNoValidationIssues();
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Verifies that:
+//  1) An unavoidable cross-session FK column split (e.g., adding a mixin to an existing
+//     class whose shared column is already occupied) succeeds for sealed relationships,
+//     emits a non-fatal ECDb_0755 warning, and queries accurately via both ECSQL and
+//     InstanceGraph with zero cross-class phantom rows even when unrelated properties in
+//     the shared columns hold valid target ECInstanceIds.
+//  2) A pre-existing legacy DB with split FK columns (as in affected BisCore v24 iModels)
+//     loads cleanly, queries accurately with zero phantom rows, and reports ECDb_0755 as
+//     a non-fatal Warning in both PRAGMA validate_persisted_mappings and
+//     AfterSchemaChangeSetApplied.
+//  3) A corrupt FK mapping whose ForeignKeyPartitionView cannot load is reported as an
+//     Error (ECDb_0754) by PRAGMA validate_persisted_mappings and Warning during
+//     AfterSchemaChangeSetApplied.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(RelationshipMappingTestFixture, SplitFkPartitionQueriedAndValidated)
+    {
+    // Part 1: Unavoidable cross-session split on a sealed relationship succeeds, queries accurately
+    // with zero phantom rows, and reports non-fatal ECDb_0755 warning.
+    {
+    SchemaItem const v1(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="FkCollision" alias="fkc" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Name" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="A1" typeName="long"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <ECProperty propertyName="B1" typeName="long"/>
+                <ECProperty propertyName="B2" typeName="long"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    SchemaItem const v2(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="FkCollision" alias="fkc" version="01.00.01" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Name" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="A1" typeName="long"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="B1" typeName="long"/>
+                <ECProperty propertyName="B2" typeName="long"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    ASSERT_EQ(SUCCESS, SetupECDb("fk_collision_split.ecdb", v1));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    TestIssueListener listener;
+    m_ecdb.AddIssueListener(listener);
+    ASSERT_EQ(SUCCESS, ImportSchema(v2));
+    m_ecdb.RemoveIssueListener();
+
+    bool found0755Warning = false;
+    for (ReportedIssue const& issue : listener.m_issues)
+        {
+        EXPECT_NE(ECN::IssueSeverity::Error, issue.severity) << issue.message.c_str();
+        if (Utf8String(issue.id.m_issueId).CompareToIAscii("ECDb_0755") == 0 && issue.severity == ECN::IssueSeverity::Warning)
+            found0755Warning = true;
+        }
+    EXPECT_TRUE(found0755Warning) << "Expected non-fatal ECDb_0755 warning on unavoidable FK column split";
+
+    // Populate adversarial data: ClassB.B2 shares ps2 with ClassA.Ref.Id and holds Target1's ID.
+    ECInstanceKey t1Key, t2Key, t3Key, a1Key, a2Key, b1Key, b2Key;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t1Key, "INSERT INTO fkc.Target(Name) VALUES('t1')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t2Key, "INSERT INTO fkc.Target(Name) VALUES('t2')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t3Key, "INSERT INTO fkc.Target(Name) VALUES('t3')"));
+
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(a1Key, Utf8PrintfString("INSERT INTO fkc.ClassA(A1, Ref.Id) VALUES(%lld, %s)", t3Key.GetInstanceId().GetValue(), t1Key.GetInstanceId().ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(a2Key, Utf8PrintfString("INSERT INTO fkc.ClassA(A1) VALUES(%lld)", t3Key.GetInstanceId().GetValue()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b1Key, Utf8PrintfString("INSERT INTO fkc.ClassB(B1, B2, Ref.Id) VALUES(%lld, %lld, %s)", t3Key.GetInstanceId().GetValue(), t1Key.GetInstanceId().GetValue(), t2Key.GetInstanceId().ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b2Key, Utf8PrintfString("INSERT INTO fkc.ClassB(B1, B2) VALUES(%lld, %lld)", t3Key.GetInstanceId().GetValue(), t1Key.GetInstanceId().GetValue()).c_str()));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Clear cache to force full reload of ForeignKeyPartitionView from persisted ec_PropertyMap.
+    m_ecdb.ClearECDbCache();
+
+    // ECSQL relationship query must return only the 2 true edges (a1->t1, b1->t2), never phantom edges from ClassB.B2!
+    {
+    ECSqlStatement relStmt;
+    ASSERT_EQ(ECSqlStatus::Success, relStmt.Prepare(m_ecdb, "SELECT SourceECInstanceId, TargetECInstanceId FROM fkc.MixRefersToTarget ORDER BY SourceECInstanceId, TargetECInstanceId"));
+    bvector<std::pair<ECInstanceId, ECInstanceId>> edges;
+    while (relStmt.Step() == BE_SQLITE_ROW)
+        edges.emplace_back(relStmt.GetValueId<ECInstanceId>(0), relStmt.GetValueId<ECInstanceId>(1));
+
+    ASSERT_EQ(2U, edges.size());
+    EXPECT_EQ(a1Key.GetInstanceId(), edges[0].first);
+    EXPECT_EQ(t1Key.GetInstanceId(), edges[0].second);
+    EXPECT_EQ(b1Key.GetInstanceId(), edges[1].first);
+    EXPECT_EQ(t2Key.GetInstanceId(), edges[1].second);
+    }
+
+    // InstanceGraph traversal in both directions must also produce zero phantom edges.
+    {
+    InstanceGraph graph(m_ecdb);
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(t1Key, TraversalDirection::Backward));
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(t2Key, TraversalDirection::Backward));
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(b1Key, TraversalDirection::Forward));
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(b2Key, TraversalDirection::Forward));
+
+    auto const* t1Rel = graph.GetRelated(t1Key);
+    ASSERT_NE(nullptr, t1Rel);
+    ASSERT_EQ(1U, t1Rel->size());
+    EXPECT_EQ(a1Key, (*t1Rel)[0].GetKey());
+
+    auto const* t2Rel = graph.GetRelated(t2Key);
+    ASSERT_NE(nullptr, t2Rel);
+    ASSERT_EQ(1U, t2Rel->size());
+    EXPECT_EQ(b1Key, (*t2Rel)[0].GetKey());
+
+    auto const* b1Rel = graph.GetRelated(b1Key);
+    ASSERT_NE(nullptr, b1Rel);
+    ASSERT_EQ(1U, b1Rel->size());
+    EXPECT_EQ(t2Key, (*b1Rel)[0].GetKey());
+
+    auto const* b2Rel = graph.GetRelated(b2Key);
+    EXPECT_TRUE(b2Rel == nullptr || b2Rel->empty());
+    }
+    }
+
+    // Part 2 & 3: Legacy pre-fix DB with persisted split FK columns (like affected BisCore v24 iModels)
+    // queries accurately with zero phantom rows, warns ECDb_0755, and corrupt missing RelECClassId fails ECDb_0754.
+    {
+    SchemaItem const schema(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="SplitDetect" alias="spdt" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Name" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="A1" typeName="long"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="B1" typeName="long"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    ASSERT_EQ(SUCCESS, SetupECDb("fk_split_detect.ecdb", schema));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Simulate a legacy pre-fix DB where ClassB swapped its B1 and Ref.Id shared columns (splitting Ref.Id across ps1 and ps2).
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(R"sql(
+        UPDATE ec_PropertyMap
+        SET ColumnId = CASE
+            WHEN ColumnId = (SELECT c.Id FROM ec_Column c JOIN ec_Table t ON t.Id=c.TableId WHERE t.Name='spdt_Root' AND c.Name='ps1')
+                THEN (SELECT c.Id FROM ec_Column c JOIN ec_Table t ON t.Id=c.TableId WHERE t.Name='spdt_Root' AND c.Name='ps2')
+            ELSE (SELECT c.Id FROM ec_Column c JOIN ec_Table t ON t.Id=c.TableId WHERE t.Name='spdt_Root' AND c.Name='ps1')
+        END
+        WHERE ClassId = (SELECT Id FROM ec_Class WHERE Name='ClassB')
+          AND ColumnId IN (SELECT c.Id FROM ec_Column c JOIN ec_Table t ON t.Id=c.TableId WHERE t.Name='spdt_Root' AND c.Name IN ('ps1', 'ps2'))
+    )sql"));
+    ASSERT_EQ(2, m_ecdb.GetModifiedRowCount());
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    m_ecdb.ClearECDbCache();
+
+    // Populate adversarial rows in the legacy split DB: A1 holds t2.Id in ps1, B1 holds t1.Id in ps2!
+    ECInstanceKey t1Key, t2Key, a1Key, b1Key, b2Key;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t1Key, "INSERT INTO spdt.Target(Name) VALUES('t1')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t2Key, "INSERT INTO spdt.Target(Name) VALUES('t2')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(a1Key, Utf8PrintfString("INSERT INTO spdt.ClassA(A1, Ref.Id) VALUES(%lld, %s)", t2Key.GetInstanceId().GetValue(), t1Key.GetInstanceId().ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b1Key, Utf8PrintfString("INSERT INTO spdt.ClassB(B1, Ref.Id) VALUES(%lld, %s)", t1Key.GetInstanceId().GetValue(), t2Key.GetInstanceId().ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b2Key, Utf8PrintfString("INSERT INTO spdt.ClassB(B1) VALUES(%lld)", t1Key.GetInstanceId().GetValue()).c_str()));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Querying the sealed relationship on the legacy split DB must succeed and return ONLY (a1->t1) and (b1->t2).
+    {
+    ECSqlStatement relStmt;
+    ASSERT_EQ(ECSqlStatus::Success, relStmt.Prepare(m_ecdb, "SELECT SourceECInstanceId, TargetECInstanceId FROM spdt.MixRefersToTarget ORDER BY SourceECInstanceId, TargetECInstanceId"));
+    bvector<std::pair<ECInstanceId, ECInstanceId>> edges;
+    while (relStmt.Step() == BE_SQLITE_ROW)
+        edges.emplace_back(relStmt.GetValueId<ECInstanceId>(0), relStmt.GetValueId<ECInstanceId>(1));
+
+    ASSERT_EQ(2U, edges.size());
+    EXPECT_EQ(a1Key.GetInstanceId(), edges[0].first);
+    EXPECT_EQ(t1Key.GetInstanceId(), edges[0].second);
+    EXPECT_EQ(b1Key.GetInstanceId(), edges[1].first);
+    EXPECT_EQ(t2Key.GetInstanceId(), edges[1].second);
+    }
+
+    // PRAGMA validate_persisted_mappings must report ECDb_0755 as a Warning (no Errors).
+    m_ecdb.ClearECDbCache();
+    {
+    ECSqlStatement pragmaStmt;
+    ASSERT_EQ(ECSqlStatus::Success, pragmaStmt.Prepare(m_ecdb, "PRAGMA validate_persisted_mappings OPTIONS enable_experimental_features"));
+    bool found0755Warning = false;
+    while (pragmaStmt.Step() == BE_SQLITE_ROW)
+        {
+        EXPECT_FALSE(Utf8String(pragmaStmt.GetValueText(0)).EqualsIAscii("Error")) << pragmaStmt.GetValueText(4);
+        if (Utf8String(pragmaStmt.GetValueText(0)).EqualsIAscii("Warning") &&
+            Utf8String(pragmaStmt.GetValueText(3)).EqualsIAscii("ECDb_0755"))
+            {
+            found0755Warning = true;
+            EXPECT_TRUE(Utf8String(pragmaStmt.GetValueText(4)).Contains("spdt_Root.ps1"));
+            EXPECT_TRUE(Utf8String(pragmaStmt.GetValueText(4)).Contains("spdt_Root.ps2"));
+            }
+        }
+    EXPECT_TRUE(found0755Warning) << "Expected ECDb_0755 warning from PRAGMA validate_persisted_mappings";
+    }
+
+    // AfterSchemaChangeSetApplied must warn (ECDb_0755) without failing historical changeset replay.
+    {
+    TestIssueListener listener;
+    m_ecdb.AddIssueListener(listener);
+    EXPECT_EQ(BE_SQLITE_OK, m_ecdb.AfterSchemaChangeSetApplied());
+    m_ecdb.RemoveIssueListener();
+
+    bool found0755Warning = false;
+    for (ReportedIssue const& issue : listener.m_issues)
+        {
+        EXPECT_NE(ECN::IssueSeverity::Error, issue.severity) << issue.message.c_str();
+        if (Utf8String(issue.id.m_issueId).CompareToIAscii("ECDb_0755") == 0 && issue.severity == ECN::IssueSeverity::Warning)
+            found0755Warning = true;
+        }
+    EXPECT_TRUE(found0755Warning) << "Expected non-fatal ECDb_0755 warning from AfterSchemaChangeSetApplied";
+    }
+
+    // Part 3: Corrupt the persisted FK mapping by removing ClassB's Ref.RelECClassId property map.
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(R"sql(
+        DELETE FROM ec_PropertyMap
+        WHERE ClassId = (SELECT Id FROM ec_Class WHERE Name='ClassB')
+          AND PropertyPathId IN (SELECT Id FROM ec_PropertyPath WHERE AccessString = 'Ref.RelECClassId')
+    )sql"));
+    ASSERT_EQ(1, m_ecdb.GetModifiedRowCount());
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    m_ecdb.ClearECDbCache();
+
+    // PRAGMA validate_persisted_mappings must report ECDb_0754 as Error.
+    {
+    ECSqlStatement pragmaStmt;
+    ASSERT_EQ(ECSqlStatus::Success, pragmaStmt.Prepare(m_ecdb, "PRAGMA validate_persisted_mappings OPTIONS enable_experimental_features"));
+    bool found0754Error = false;
+    while (pragmaStmt.Step() == BE_SQLITE_ROW)
+        {
+        if (Utf8String(pragmaStmt.GetValueText(0)).EqualsIAscii("Error") &&
+            Utf8String(pragmaStmt.GetValueText(3)).EqualsIAscii("ECDb_0754"))
+            found0754Error = true;
+        }
+    EXPECT_TRUE(found0754Error) << "Expected ECDb_0754 error for corrupt FK partition view";
+    }
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// Verifies schema remapping when a class with a sealed navigation property (virtual RelECClassId)
+// gains a new base class whose shared column collides with Ref.Id, both within the same table
+// and when remapping pushes Ref.Id into an overflow table. Existing populated data must migrate
+// intact and relationship queries + InstanceGraph must return exact edges with zero phantom rows.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(RelationshipMappingTestFixture, SealedNavPropRemappedOnAddedBaseClass)
+    {
+    auto runRemapCase = [this](Utf8CP dbName, int maxSharedColsBeforeOverflow)
+        {
+        Utf8String const maxColsXml = maxSharedColsBeforeOverflow > 0
+            ? Utf8PrintfString("<MaxSharedColumnsBeforeOverflow>%d</MaxSharedColumnsBeforeOverflow>", maxSharedColsBeforeOverflow)
+            : Utf8String();
+        Utf8CP const extraBasePropXml = maxSharedColsBeforeOverflow > 0
+            ? "<ECProperty propertyName=\"BaseVal2\" typeName=\"long\"/>"
+            : "";
+
+        SchemaItem const v1(Utf8PrintfString(R"xml(<?xml version="1.0" encoding="utf-8"?>
+            <ECSchema schemaName="RemapNav" alias="rmn" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+                <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+                <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+                <ECEntityClass typeName="Root" modifier="Abstract">
+                    <ECCustomAttributes>
+                        <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                        <ShareColumns xmlns="ECDbMap.02.00.00">
+                            %s
+                            <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        </ShareColumns>
+                    </ECCustomAttributes>
+                </ECEntityClass>
+                <ECEntityClass typeName="Target" modifier="Sealed">
+                    <ECProperty propertyName="Name" typeName="string"/>
+                </ECEntityClass>
+                <ECEntityClass typeName="NewBase" modifier="Abstract">
+                    <BaseClass>Root</BaseClass>
+                    <ECProperty propertyName="BaseVal" typeName="long"/>
+                    %s
+                </ECEntityClass>
+                <ECEntityClass typeName="IMix" modifier="Abstract">
+                    <ECCustomAttributes>
+                        <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                    </ECCustomAttributes>
+                    <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+                </ECEntityClass>
+                <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                    <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                    <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+                </ECRelationshipClass>
+                <ECEntityClass typeName="ClassA">
+                    <BaseClass>Root</BaseClass>
+                    <BaseClass>IMix</BaseClass>
+                </ECEntityClass>
+                <ECEntityClass typeName="ClassC">
+                    <BaseClass>Root</BaseClass>
+                    <BaseClass>IMix</BaseClass>
+                </ECEntityClass>
+            </ECSchema>)xml", maxColsXml.c_str(), extraBasePropXml));
+
+        SchemaItem const v2(Utf8PrintfString(R"xml(<?xml version="1.0" encoding="utf-8"?>
+            <ECSchema schemaName="RemapNav" alias="rmn" version="01.00.01" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+                <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+                <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+                <ECEntityClass typeName="Root" modifier="Abstract">
+                    <ECCustomAttributes>
+                        <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                        <ShareColumns xmlns="ECDbMap.02.00.00">
+                            %s
+                            <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        </ShareColumns>
+                    </ECCustomAttributes>
+                </ECEntityClass>
+                <ECEntityClass typeName="Target" modifier="Sealed">
+                    <ECProperty propertyName="Name" typeName="string"/>
+                </ECEntityClass>
+                <ECEntityClass typeName="NewBase" modifier="Abstract">
+                    <BaseClass>Root</BaseClass>
+                    <ECProperty propertyName="BaseVal" typeName="long"/>
+                    %s
+                </ECEntityClass>
+                <ECEntityClass typeName="IMix" modifier="Abstract">
+                    <ECCustomAttributes>
+                        <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                    </ECCustomAttributes>
+                    <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+                </ECEntityClass>
+                <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                    <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                    <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+                </ECRelationshipClass>
+                <ECEntityClass typeName="ClassA">
+                    <BaseClass>NewBase</BaseClass>
+                    <BaseClass>IMix</BaseClass>
+                </ECEntityClass>
+                <ECEntityClass typeName="ClassC">
+                    <BaseClass>Root</BaseClass>
+                    <BaseClass>IMix</BaseClass>
+                </ECEntityClass>
+            </ECSchema>)xml", maxColsXml.c_str(), extraBasePropXml));
+
+        ASSERT_EQ(SUCCESS, SetupECDb(dbName, v1));
+        ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+        ECInstanceKey t1Key, t2Key, a1Key, c1Key;
+        ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t1Key, "INSERT INTO rmn.Target(Name) VALUES('t1')"));
+        ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t2Key, "INSERT INTO rmn.Target(Name) VALUES('t2')"));
+        ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(a1Key, Utf8PrintfString("INSERT INTO rmn.ClassA(Ref.Id) VALUES(%s)", t1Key.GetInstanceId().ToString().c_str()).c_str()));
+        ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(c1Key, Utf8PrintfString("INSERT INTO rmn.ClassC(Ref.Id) VALUES(%s)", t2Key.GetInstanceId().ToString().c_str()).c_str()));
+        ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+        auto getMappedTableAndColumn = [this](Utf8CP className, Utf8CP accessString) -> std::pair<Utf8String, Utf8String>
+            {
+            Statement stmt;
+            EXPECT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb,
+                "SELECT t.Name, col.Name "
+                "FROM ec_PropertyMap pm "
+                "JOIN ec_Class c ON c.Id = pm.ClassId "
+                "JOIN ec_PropertyPath pp ON pp.Id = pm.PropertyPathId "
+                "JOIN ec_Column col ON col.Id = pm.ColumnId "
+                "JOIN ec_Table t ON t.Id = col.TableId "
+                "WHERE c.Name = ? AND pp.AccessString = ?"));
+            EXPECT_EQ(BE_SQLITE_OK, stmt.BindText(1, className, Statement::MakeCopy::No));
+            EXPECT_EQ(BE_SQLITE_OK, stmt.BindText(2, accessString, Statement::MakeCopy::No));
+            if (stmt.Step() != BE_SQLITE_ROW)
+                return {};
+            return {stmt.GetValueText(0), stmt.GetValueText(1)};
+            };
+
+        auto const baseValV1 = getMappedTableAndColumn("NewBase", "BaseVal");
+        auto const classARefIdV1 = getMappedTableAndColumn("ClassA", "Ref.Id");
+        ASSERT_FALSE(baseValV1.first.empty());
+        ASSERT_EQ(baseValV1, classARefIdV1) << "Precondition: NewBase.BaseVal and ClassA.Ref.Id must collide on the same shared column in v1";
+
+        // Upgrading v1 -> v2 forces ClassA.Ref to remap off ps1 because NewBase.BaseVal occupies ps1.
+        ASSERT_EQ(SUCCESS, ImportSchema(v2, SchemaManager::SchemaImportOptions::AllowDataTransformDuringSchemaUpgrade));
+        ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+        auto const classARefIdV2 = getMappedTableAndColumn("ClassA", "Ref.Id");
+        auto const classARefRelIdV2 = getMappedTableAndColumn("ClassA", "Ref.RelECClassId");
+        ASSERT_NE(baseValV1, classARefIdV2) << "ClassA.Ref.Id must remap away from NewBase.BaseVal's column";
+        if (maxSharedColsBeforeOverflow > 0)
+            EXPECT_STRNE(baseValV1.first.c_str(), classARefIdV2.first.c_str()) << "ClassA.Ref.Id must spill into the overflow table";
+        else
+            EXPECT_STREQ(baseValV1.first.c_str(), classARefIdV2.first.c_str()) << "ClassA.Ref.Id must stay on the primary table";
+        EXPECT_STREQ(classARefIdV2.first.c_str(), classARefRelIdV2.first.c_str()) << "Virtual RelECClassId must reside on the same table as remapped Ref.Id";
+
+        // Populate BaseVal (in ps1) with t2's Id to verify zero phantom rows from the old column.
+        ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteECSql(Utf8PrintfString("UPDATE rmn.ClassA SET BaseVal=%lld WHERE ECInstanceId=%s", t2Key.GetInstanceId().GetValue(), a1Key.GetInstanceId().ToString().c_str()).c_str()));
+        ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+        m_ecdb.ClearECDbCache();
+
+        {
+        ECSqlStatement pragmaStmt;
+        ASSERT_EQ(ECSqlStatus::Success, pragmaStmt.Prepare(m_ecdb, "PRAGMA validate_persisted_mappings OPTIONS enable_experimental_features"));
+        while (pragmaStmt.Step() == BE_SQLITE_ROW)
+            EXPECT_FALSE(Utf8String(pragmaStmt.GetValueText(0)).EqualsIAscii("Error")) << pragmaStmt.GetValueText(4);
+        }
+
+        // Relationship query must return only (a1->t1) and (c1->t2).
+        {
+        ECSqlStatement relStmt;
+        ASSERT_EQ(ECSqlStatus::Success, relStmt.Prepare(m_ecdb, "SELECT SourceECInstanceId, TargetECInstanceId FROM rmn.MixRefersToTarget ORDER BY SourceECInstanceId, TargetECInstanceId"));
+        bvector<std::pair<ECInstanceId, ECInstanceId>> edges;
+        while (relStmt.Step() == BE_SQLITE_ROW)
+            edges.emplace_back(relStmt.GetValueId<ECInstanceId>(0), relStmt.GetValueId<ECInstanceId>(1));
+
+        ASSERT_EQ(2U, edges.size());
+        EXPECT_EQ(a1Key.GetInstanceId(), edges[0].first);
+        EXPECT_EQ(t1Key.GetInstanceId(), edges[0].second);
+        EXPECT_EQ(c1Key.GetInstanceId(), edges[1].first);
+        EXPECT_EQ(t2Key.GetInstanceId(), edges[1].second);
+        }
+
+        // InstanceGraph traversal must match.
+        {
+        InstanceGraph graph(m_ecdb);
+        ASSERT_EQ(SUCCESS, graph.ExpandNode(t1Key, TraversalDirection::Backward));
+        ASSERT_EQ(SUCCESS, graph.ExpandNode(t2Key, TraversalDirection::Backward));
+
+        auto const* t1Rel = graph.GetRelated(t1Key);
+        ASSERT_NE(nullptr, t1Rel);
+        ASSERT_EQ(1U, t1Rel->size());
+        EXPECT_EQ(a1Key, (*t1Rel)[0].GetKey());
+
+        auto const* t2Rel = graph.GetRelated(t2Key);
+        ASSERT_NE(nullptr, t2Rel);
+        ASSERT_EQ(1U, t2Rel->size());
+        EXPECT_EQ(c1Key, (*t2Rel)[0].GetKey());
+        }
+        };
+
+    // Case 1: Remap within primary table (ps1 -> ps2)
+    runRemapCase("remap_sealed_nav_same_table.ecdb", 0);
+    // Case 2: Remap from primary table into overflow table (MaxSharedColumnsBeforeOverflow=2, ps1 -> overflow os1)
+    runRemapCase("remap_sealed_nav_to_overflow.ecdb", 2);
+    }
+
+//---------------------------------------------------------------------------------------
+// Verifies unavoidable multi-session FK splits across primary/overflow tables and with
+// non-sealed relationships (physical RelECClassId), covering ECSQL queries, InstanceGraph,
+// and UPDATE/DELETE DML with adversarial values in colliding shared columns.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(RelationshipMappingTestFixture, SplitFkPartitionOverflowAndNonSealed)
+    {
+    auto getMappedTableAndColumn = [this](Utf8CP className, Utf8CP accessString) -> std::pair<Utf8String, Utf8String>
+        {
+        Statement stmt;
+        EXPECT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb,
+            "SELECT t.Name, col.Name "
+            "FROM ec_PropertyMap pm "
+            "JOIN ec_Class c ON c.Id = pm.ClassId "
+            "JOIN ec_PropertyPath pp ON pp.Id = pm.PropertyPathId "
+            "JOIN ec_Column col ON col.Id = pm.ColumnId "
+            "JOIN ec_Table t ON t.Id = col.TableId "
+            "WHERE c.Name = ? AND pp.AccessString = ?"));
+        EXPECT_EQ(BE_SQLITE_OK, stmt.BindText(1, className, Statement::MakeCopy::No));
+        EXPECT_EQ(BE_SQLITE_OK, stmt.BindText(2, accessString, Statement::MakeCopy::No));
+        if (stmt.Step() != BE_SQLITE_ROW)
+            return {};
+        return {stmt.GetValueText(0), stmt.GetValueText(1)};
+        };
+
+    // Case 1: Primary + overflow table split (MaxSharedColumnsBeforeOverflow=2)
+    {
+    SchemaItem const v1(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="SplitOvr" alias="sovr" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <MaxSharedColumnsBeforeOverflow>2</MaxSharedColumnsBeforeOverflow>
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                    </ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Name" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <ECProperty propertyName="B1" typeName="long"/>
+                <ECProperty propertyName="B2" typeName="long"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    SchemaItem const v2(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="SplitOvr" alias="sovr" version="01.00.01" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <MaxSharedColumnsBeforeOverflow>2</MaxSharedColumnsBeforeOverflow>
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                    </ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Name" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="MixRefersToTarget" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="MixRefersToTarget" strength="referencing" modifier="Sealed">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="B1" typeName="long"/>
+                <ECProperty propertyName="B2" typeName="long"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    ASSERT_EQ(SUCCESS, SetupECDb("fk_split_overflow.ecdb", v1));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(SUCCESS, ImportSchema(v2));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Prove ClassA.Ref.Id resides on the primary table (sovr_Root) while ClassB.Ref.Id spills to overflow (sovr_Root_Overflow).
+    auto const classARefMap = getMappedTableAndColumn("ClassA", "Ref.Id");
+    auto const classBRefMap = getMappedTableAndColumn("ClassB", "Ref.Id");
+    auto const classBB1Map = getMappedTableAndColumn("ClassB", "B1");
+    ASSERT_STREQ("sovr_Root", classARefMap.first.c_str());
+    ASSERT_STREQ("sovr_Root_Overflow", classBRefMap.first.c_str());
+    ASSERT_EQ(classARefMap, classBB1Map) << "ClassB.B1 must collide on ClassA.Ref.Id's primary column";
+
+    ECInstanceKey t1Key, t2Key, a1Key, b1Key, b2Key;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t1Key, "INSERT INTO sovr.Target(Name) VALUES('t1')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t2Key, "INSERT INTO sovr.Target(Name) VALUES('t2')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(a1Key, Utf8PrintfString("INSERT INTO sovr.ClassA(Ref.Id) VALUES(%s)", t1Key.GetInstanceId().ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b1Key, Utf8PrintfString("INSERT INTO sovr.ClassB(B1, B2, Ref.Id) VALUES(%lld, %lld, %s)", t1Key.GetInstanceId().GetValue(), t1Key.GetInstanceId().GetValue(), t2Key.GetInstanceId().ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b2Key, Utf8PrintfString("INSERT INTO sovr.ClassB(B1, B2) VALUES(%lld, %lld)", t1Key.GetInstanceId().GetValue(), t1Key.GetInstanceId().GetValue()).c_str()));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    m_ecdb.ClearECDbCache();
+
+    auto assertEdges = [&](bvector<std::pair<ECInstanceId, ECInstanceId>> const& expected)
+        {
+        ECSqlStatement relStmt;
+        ASSERT_EQ(ECSqlStatus::Success, relStmt.Prepare(m_ecdb, "SELECT SourceECInstanceId, TargetECInstanceId FROM sovr.MixRefersToTarget ORDER BY SourceECInstanceId, TargetECInstanceId"));
+        bvector<std::pair<ECInstanceId, ECInstanceId>> actual;
+        while (relStmt.Step() == BE_SQLITE_ROW)
+            actual.emplace_back(relStmt.GetValueId<ECInstanceId>(0), relStmt.GetValueId<ECInstanceId>(1));
+        ASSERT_EQ(expected, actual);
+        };
+
+    assertEdges({{a1Key.GetInstanceId(), t1Key.GetInstanceId()}, {b1Key.GetInstanceId(), t2Key.GetInstanceId()}});
+
+    {
+    InstanceGraph graph(m_ecdb);
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(t1Key, TraversalDirection::Backward));
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(t2Key, TraversalDirection::Backward));
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(b2Key, TraversalDirection::Forward));
+
+    auto const* t1Rel = graph.GetRelated(t1Key);
+    ASSERT_NE(nullptr, t1Rel);
+    ASSERT_EQ(1U, t1Rel->size());
+    EXPECT_EQ(a1Key, (*t1Rel)[0].GetKey());
+
+    auto const* t2Rel = graph.GetRelated(t2Key);
+    ASSERT_NE(nullptr, t2Rel);
+    ASSERT_EQ(1U, t2Rel->size());
+    EXPECT_EQ(b1Key, (*t2Rel)[0].GetKey());
+
+    auto const* b2Rel = graph.GetRelated(b2Key);
+    EXPECT_TRUE(b2Rel == nullptr || b2Rel->empty());
+    }
+
+    // Verify entity UPDATE and DELETE across both primary and overflow partitions.
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteECSql(Utf8PrintfString("UPDATE sovr.ClassB SET Ref.Id=%s WHERE ECInstanceId=%s", t1Key.GetInstanceId().ToString().c_str(), b1Key.GetInstanceId().ToString().c_str()).c_str()));
+    assertEdges({{a1Key.GetInstanceId(), t1Key.GetInstanceId()}, {b1Key.GetInstanceId(), t1Key.GetInstanceId()}});
+
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteECSql(Utf8PrintfString("DELETE FROM sovr.ClassB WHERE ECInstanceId=%s", b1Key.GetInstanceId().ToString().c_str()).c_str()));
+    assertEdges({{a1Key.GetInstanceId(), t1Key.GetInstanceId()}});
+    }
+
+    // Case 2: Non-sealed relationship (physical RelECClassId + SubRel : BaseRel) unavoidable split
+    {
+    SchemaItem const v1(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="SplitNS" alias="sns" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Name" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="BaseRel" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="BaseRel" strength="referencing" modifier="None">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECRelationshipClass typeName="SubRel" strength="referencing" modifier="Sealed">
+                <BaseClass>BaseRel</BaseClass>
+                <Source multiplicity="(0..*)" roleLabel="sub refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is sub referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="A1" typeName="long"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <ECProperty propertyName="B1" typeName="long"/>
+                <ECProperty propertyName="B2" typeName="long"/>
+                <ECProperty propertyName="B3" typeName="long"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    SchemaItem const v2(R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="SplitNS" alias="sns" version="01.00.01" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.03" alias="CoreCA"/>
+            <ECEntityClass typeName="Root" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00"><ApplyToSubclassesOnly>True</ApplyToSubclassesOnly></ShareColumns>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="Target" modifier="Sealed">
+                <ECProperty propertyName="Name" typeName="string"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="IMix" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.03"><AppliesToEntityClass>Root</AppliesToEntityClass></IsMixin>
+                </ECCustomAttributes>
+                <ECNavigationProperty propertyName="Ref" relationshipName="BaseRel" direction="Forward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="BaseRel" strength="referencing" modifier="None">
+                <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECRelationshipClass typeName="SubRel" strength="referencing" modifier="Sealed">
+                <BaseClass>BaseRel</BaseClass>
+                <Source multiplicity="(0..*)" roleLabel="sub refers to" polymorphic="true"><Class class="IMix"/></Source>
+                <Target multiplicity="(0..1)" roleLabel="is sub referenced by" polymorphic="false"><Class class="Target"/></Target>
+            </ECRelationshipClass>
+            <ECEntityClass typeName="ClassA">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="A1" typeName="long"/>
+            </ECEntityClass>
+            <ECEntityClass typeName="ClassB">
+                <BaseClass>Root</BaseClass>
+                <BaseClass>IMix</BaseClass>
+                <ECProperty propertyName="B1" typeName="long"/>
+                <ECProperty propertyName="B2" typeName="long"/>
+                <ECProperty propertyName="B3" typeName="long"/>
+            </ECEntityClass>
+        </ECSchema>)xml");
+
+    ASSERT_EQ(SUCCESS, SetupECDb("fk_split_non_sealed.ecdb", v1));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(SUCCESS, ImportSchema(v2));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Prove ClassA.Ref and ClassB.Ref occupy distinct physical (Id, RelECClassId) column pairs,
+    // with ClassB.B1/B2 colliding directly on ClassA.Ref.Id / ClassA.Ref.RelECClassId (ps1/ps2).
+    auto const classARefId = getMappedTableAndColumn("ClassA", "Ref.Id");
+    auto const classARefRelId = getMappedTableAndColumn("ClassA", "Ref.RelECClassId");
+    auto const classBRefId = getMappedTableAndColumn("ClassB", "Ref.Id");
+    auto const classBRefRelId = getMappedTableAndColumn("ClassB", "Ref.RelECClassId");
+    ASSERT_NE(classARefId, classBRefId);
+    ASSERT_NE(classARefRelId, classBRefRelId);
+    ASSERT_EQ(classARefId, getMappedTableAndColumn("ClassB", "B1"));
+    ASSERT_EQ(classARefRelId, getMappedTableAndColumn("ClassB", "B2"));
+
+    ECClassId const baseRelId = m_ecdb.Schemas().GetClassId("SplitNS", "BaseRel");
+    ECClassId const subRelId = m_ecdb.Schemas().GetClassId("SplitNS", "SubRel");
+    ASSERT_TRUE(baseRelId.IsValid() && subRelId.IsValid());
+
+    // Adversarial values: ClassB.B1 = t1.Id (collides with ClassA.Ref.Id in ps1),
+    // ClassB.B2 = subRelId (collides with ClassA.Ref.RelECClassId in ps2!).
+    ECInstanceKey t1Key, t2Key, a1Key, b1Key, b2Key;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t1Key, "INSERT INTO sns.Target(Name) VALUES('t1')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(t2Key, "INSERT INTO sns.Target(Name) VALUES('t2')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(a1Key, Utf8PrintfString("INSERT INTO sns.ClassA(A1, Ref.Id, Ref.RelECClassId) VALUES(1, %s, %s)", t1Key.GetInstanceId().ToString().c_str(), baseRelId.ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b1Key, Utf8PrintfString("INSERT INTO sns.ClassB(B1, B2, B3, Ref.Id, Ref.RelECClassId) VALUES(%lld, %lld, 1, %s, %s)", t1Key.GetInstanceId().GetValue(), subRelId.GetValue(), t2Key.GetInstanceId().ToString().c_str(), subRelId.ToString().c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(b2Key, Utf8PrintfString("INSERT INTO sns.ClassB(B1, B2, B3) VALUES(%lld, %lld, 1)", t1Key.GetInstanceId().GetValue(), subRelId.GetValue()).c_str()));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    m_ecdb.ClearECDbCache();
+
+    // Polymorphic BaseRel query: must return ONLY (a1->t1) and (b1->t2), ZERO phantom edges from ClassB.(B2, B3)!
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT SourceECInstanceId, TargetECInstanceId, ECClassId FROM sns.BaseRel ORDER BY SourceECInstanceId, TargetECInstanceId"));
+    bvector<std::tuple<ECInstanceId, ECInstanceId, ECClassId>> rows;
+    while (stmt.Step() == BE_SQLITE_ROW)
+        rows.emplace_back(stmt.GetValueId<ECInstanceId>(0), stmt.GetValueId<ECInstanceId>(1), stmt.GetValueId<ECClassId>(2));
+
+    ASSERT_EQ(2U, rows.size());
+    EXPECT_EQ(a1Key.GetInstanceId(), std::get<0>(rows[0]));
+    EXPECT_EQ(t1Key.GetInstanceId(), std::get<1>(rows[0]));
+    EXPECT_EQ(baseRelId, std::get<2>(rows[0]));
+    EXPECT_EQ(b1Key.GetInstanceId(), std::get<0>(rows[1]));
+    EXPECT_EQ(t2Key.GetInstanceId(), std::get<1>(rows[1]));
+    EXPECT_EQ(subRelId, std::get<2>(rows[1]));
+    }
+
+    // Derived SubRel query: must return ONLY (b1->t2)!
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT SourceECInstanceId, TargetECInstanceId FROM sns.SubRel"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(b1Key.GetInstanceId(), stmt.GetValueId<ECInstanceId>(0));
+    EXPECT_EQ(t2Key.GetInstanceId(), stmt.GetValueId<ECInstanceId>(1));
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // InstanceGraph traversal must also ignore ClassB.(B2, B3).
+    {
+    InstanceGraph graph(m_ecdb);
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(t1Key, TraversalDirection::Backward));
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(t2Key, TraversalDirection::Backward));
+    ASSERT_EQ(SUCCESS, graph.ExpandNode(b2Key, TraversalDirection::Forward));
+
+    auto const* t1Rel = graph.GetRelated(t1Key);
+    ASSERT_NE(nullptr, t1Rel);
+    ASSERT_EQ(1U, t1Rel->size());
+    EXPECT_EQ(a1Key, (*t1Rel)[0].GetKey());
+
+    auto const* t2Rel = graph.GetRelated(t2Key);
+    ASSERT_NE(nullptr, t2Rel);
+    ASSERT_EQ(1U, t2Rel->size());
+    EXPECT_EQ(b1Key, (*t2Rel)[0].GetKey());
+
+    auto const* b2Rel = graph.GetRelated(b2Key);
+    EXPECT_TRUE(b2Rel == nullptr || b2Rel->empty());
+    }
+
+    // Verify UPDATE & DELETE DML on non-sealed split partitions.
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteECSql(Utf8PrintfString("UPDATE sns.ClassB SET Ref.Id=%s, Ref.RelECClassId=%s WHERE ECInstanceId=%s", t1Key.GetInstanceId().ToString().c_str(), baseRelId.ToString().c_str(), b1Key.GetInstanceId().ToString().c_str()).c_str()));
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM sns.SubRel"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(0, stmt.GetValueInt(0));
+    }
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteECSql(Utf8PrintfString("DELETE FROM sns.ClassB WHERE ECInstanceId=%s", b1Key.GetInstanceId().ToString().c_str()).c_str()));
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM sns.BaseRel"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(1, stmt.GetValueInt(0));
+    }
     }
     }
 

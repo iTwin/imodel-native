@@ -262,6 +262,7 @@ struct SchemaImportContext final
                 m_builtinSchemaNames(ProfileManager::GetECDbSchemaNames()),
 				m_remapManager(ecdb){}
         bool AllowDataTransform();
+        bool HasClassMapsToSave() const { return !m_classMapsToSave.empty(); }
         bool ClassMapNeedsSaving(ECN::ECClassId classId) const { return m_classMapsToSave.find(classId) != m_classMapsToSave.end(); }
         bool IsSemanticRebasing() const { return m_semanticRebasing; }
         bool MaintainsDataTables() const { return !Enum::Contains(m_options, SchemaManager::SchemaImportOptions::DoNotCreateOrUpdateDataTables); }

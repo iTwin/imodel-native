@@ -115,6 +115,9 @@ struct GraphStatementCache final
         // Relationship discovery cache: ECClassId → applicable relationships
         bmap<ECN::ECClassId, bvector<ApplicableRelationship>> m_relDiscoveryCache;
 
+        // Partition count cache: end-table relationship ECClassId → physical concrete partition count
+        bmap<ECN::ECClassId, size_t> m_endTablePartitionCounts;
+
         GraphStatementCache(GraphStatementCache const&) = delete;
         GraphStatementCache& operator=(GraphStatementCache const&) = delete;
 
@@ -131,13 +134,14 @@ struct GraphStatementCache final
 
         //! Caller must hold m_mutex.
         BentleyStatus GetOrBuildEntryUnsafe(GraphStatementEntry const*& out, ApplicableRelationship const& rel, TraversalDirection dir,
-                                            size_t partitionIdx, bool navRelClassIdFallback);
+                                            size_t partitionIdx, bool navRelClassIdFallback,
+                                            ForeignKeyPartitionView const* preloadedFkView = nullptr);
 
     public:
         explicit GraphStatementCache(ECDbCR ecdb) : m_ecdb(ecdb) {}
         ~GraphStatementCache() {}
 
-        void Clear() { BeMutexHolder holder(m_mutex); m_entries.clear(); m_relDiscoveryCache.clear(); }
+        void Clear() { BeMutexHolder holder(m_mutex); m_entries.clear(); m_relDiscoveryCache.clear(); m_endTablePartitionCounts.clear(); }
 
         //! Get or discover applicable relationships for an entity class.
         //! @remarks The result is copied out, but the ECRelationshipClass pointers it contains

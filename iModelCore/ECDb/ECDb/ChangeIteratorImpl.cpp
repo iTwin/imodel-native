@@ -599,7 +599,14 @@ DbColumn const* ChangeIterator::TableClassMap::EndTableRelationshipMap::GetForei
         return it->second;
 
     auto fkView = ForeignKeyPartitionView::CreateReadonly(ecdb.Schemas().Main(), relationshipClass);
-    ForeignKeyPartitionView::Partition const* firstPartition = fkView->GetPartitions(true, true).front();
+    if (fkView == nullptr)
+        return nullptr;
+
+    auto const partitions = fkView->GetPartitions(true, true);
+    if (partitions.empty())
+        return nullptr;
+
+    ForeignKeyPartitionView::Partition const* firstPartition = partitions.front();
     if (!firstPartition)
         return nullptr;
 

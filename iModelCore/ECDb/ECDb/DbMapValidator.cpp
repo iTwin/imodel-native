@@ -1281,6 +1281,68 @@ BentleyStatus DbMapValidator::ValidateRelationshipClassEndTableMap(RelationshipC
         return ERROR;
         }
 
+    if (!relMap.GetRelationshipClass().HasBaseClasses())
+        {
+        if (ForeignKeyPartitionView::CreateReadonly(GetSchemaManager(), relMap.GetRelationshipClass()) == nullptr)
+            {
+            const auto severity = m_mode == DbMapValidationMode::ChangesetApply ? IssueSeverity::Warning : IssueSeverity::Error;
+            Issues().ReportV(
+                severity,
+                IssueCategory::BusinessProperties,
+                IssueType::ECDbIssue,
+                ECDbIssueId::ECDb_0754,
+                "Failed to load foreign key partition view for ECRelationshipClass '%s'.",
+                relMap.GetClass().GetFullName());
+            if (m_mode != DbMapValidationMode::ChangesetApply)
+                return ERROR;
+            }
+
+        CachedStatementPtr stmt = GetECDb().GetImpl().GetCachedSqliteStatement(
+            "SELECT BaseTableName, MemberKind, group_concat(ColumnName, ', ') "
+            "FROM ("
+            "  SELECT DISTINCT "
+            "    baseT.Id AS BaseTableId, "
+            "    baseT.Name AS BaseTableName, "
+            "    SUBSTR(pp.AccessString, INSTR(pp.AccessString, '.') + 1) AS MemberKind, "
+            "    c.Id AS ColumnId, "
+            "    t.Name || '.' || c.Name AS ColumnName "
+            "  FROM main." TABLE_Property " p "
+            "  JOIN main." TABLE_PropertyPath " pp ON pp.RootPropertyId = p.Id "
+            "  JOIN main." TABLE_PropertyMap " pm ON pm.PropertyPathId = pp.Id "
+            "  JOIN main." TABLE_Column " c ON c.Id = pm.ColumnId "
+            "  JOIN main." TABLE_Table " t ON t.Id = c.TableId "
+            "  JOIN main." TABLE_Table " baseT ON baseT.Id = CASE WHEN t.Type = " SQLVAL_DbTable_Type_Overflow " AND t.ParentTableId IS NOT NULL THEN t.ParentTableId ELSE t.Id END "
+            "  WHERE p.NavigationRelationshipClassId = ?1 "
+            "    AND t.Type <> " SQLVAL_DbTable_Type_Virtual " "
+            "  ORDER BY t.Name, c.Name"
+            ") "
+            "GROUP BY BaseTableId, MemberKind "
+            "HAVING COUNT(*) > 1");
+        if (stmt == nullptr || BE_SQLITE_OK != stmt->BindId(1, relMap.GetRelationshipClass().GetId()))
+            {
+            BeAssert(false);
+            return ERROR;
+            }
+
+        // Split FK columns in one table can occur legitimately across independent schema imports
+        // (e.g., when a later schema adds a subclass implementing an existing mixin on a base class
+        // whose shared column is already occupied) or in older iModels. Report as a warning so
+        // PRAGMA validate_persisted_mappings surfaces it without breaking valid multi-session imports.
+        while (stmt->Step() == BE_SQLITE_ROW)
+            {
+            Issues().ReportV(
+                IssueSeverity::Warning,
+                IssueCategory::BusinessProperties,
+                IssueType::ECDbIssue,
+                ECDbIssueId::ECDb_0755,
+                "The foreign key type ECRelationshipClass '%s' maps its navigation property '%s' to multiple columns in table '%s': %s.",
+                relMap.GetClass().GetFullName(),
+                stmt->GetValueText(1),
+                stmt->GetValueText(0),
+                stmt->GetValueText(2));
+            }
+        }
+
     return SUCCESS;
     }
 
