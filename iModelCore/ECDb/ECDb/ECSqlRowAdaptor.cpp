@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 #include "ECDbPch.h"
 #include "ECSqlRowRenderer.h"
+#include "JsPropertyNaming.h"
 #include <GeomSerialization/GeomLibsSerialization.h>
 #include <GeomSerialization/GeomLibsJsonSerialization.h>
 #include <cmath>
@@ -24,7 +25,7 @@ BentleyStatus ECSqlRowAdaptor::RenderRow(BeJsValue rowJson, IECSqlRow const& stm
                 continue;
             }
 
-            if (ecsqlValue.IsNull()) {
+            if (ecsqlValue.IsNull() && m_options.IncludeNulls() == false) {
                 ++consecutiveNulls;
                 continue;
             }
@@ -44,33 +45,13 @@ BentleyStatus ECSqlRowAdaptor::RenderRow(BeJsValue rowJson, IECSqlRow const& stm
             if (m_options.SkipReadOnlyProperties() && ecsqlValue.GetColumnInfo().GetProperty() && ecsqlValue.GetColumnInfo().GetProperty()->GetIsReadOnly()) {
                 continue;
             }
-            if (ecsqlValue.IsNull()) {
+            if (ecsqlValue.IsNull() && m_options.IncludeNulls() == false) {
                 continue;
             }
 
             const auto memberProp = ecsqlValue.GetColumnInfo().GetProperty();
             if (m_options.UseJsNames()) {
-                const auto prim = memberProp->GetAsPrimitiveProperty();
-                Utf8String memberName = memberProp->GetName();
-                if (prim && !prim->GetExtendedTypeName().empty()) {
-                    const auto extendTypeId = ExtendedTypeHelper::GetExtendedType(prim->GetExtendedTypeName());
-                    if (extendTypeId == ExtendedTypeHelper::ExtendedType::Id && memberName.EqualsIAscii(ECDBSYS_PROP_ECInstanceId))
-                        memberName = ECN::ECJsonSystemNames::Id();
-                    else if(extendTypeId == ExtendedTypeHelper::ExtendedType::ClassId && memberName.EqualsIAscii(ECDBSYS_PROP_ECClassId))
-                        memberName = m_options.UseClassFullNameInsteadofClassName() ?  ECN::ECJsonSystemNames::ClassFullName() : ECN::ECJsonSystemNames::ClassName();
-                    else if(extendTypeId == ExtendedTypeHelper::ExtendedType::SourceId && memberName.EqualsIAscii(ECDBSYS_PROP_SourceECInstanceId))
-                        memberName = ECN::ECJsonSystemNames::SourceId();
-                    else if(extendTypeId == ExtendedTypeHelper::ExtendedType::SourceClassId && memberName.EqualsIAscii(ECDBSYS_PROP_SourceECClassId))
-                        memberName = ECN::ECJsonSystemNames::SourceClassName();
-                    else if(extendTypeId == ExtendedTypeHelper::ExtendedType::TargetId && memberName.EqualsIAscii(ECDBSYS_PROP_TargetECInstanceId))
-                        memberName = ECN::ECJsonSystemNames::TargetId();
-                    else if(extendTypeId == ExtendedTypeHelper::ExtendedType::TargetClassId && memberName.EqualsIAscii(ECDBSYS_PROP_TargetECClassId))
-                        memberName = ECN::ECJsonSystemNames::TargetClassName();
-                    else
-                        ECN::ECJsonUtilities::LowerFirstChar(memberName);
-                } else {
-                    ECN::ECJsonUtilities::LowerFirstChar(memberName);
-                }
+                const auto memberName = GetJsMemberName(*memberProp, m_options.UseClassFullNameInsteadofClassName());
 
                 if (m_skipPropertyHandler && m_skipPropertyHandler(*memberProp))
                     continue;
@@ -106,6 +87,12 @@ BentleyStatus ECSqlRowAdaptor::RenderProperty(BeJsValue out, IECSqlValue const& 
         BeAssert(false && "property is null");
         return ERROR;
     }
+    
+    if (in.IsNull() && m_options.IncludeNulls() == true) {
+        out.SetNull();
+        return SUCCESS;
+    }
+
     if (prop->GetIsPrimitive())
         return RenderPrimitiveProperty(out, in, nullptr);
     if (prop->GetIsStruct())
@@ -316,7 +303,7 @@ BentleyStatus ECSqlRowAdaptor::RenderNavigationProperty(BeJsValue out, IECSqlVal
 BentleyStatus ECSqlRowAdaptor::RenderStructProperty(BeJsValue out, IECSqlValue const& in) const {
     out.SetEmptyObject();
     for (IECSqlValue const& structMemberValue : in.GetStructIterable()) {
-        if (structMemberValue.IsNull())
+        if (structMemberValue.IsNull() && m_options.IncludeNulls() == false)
             continue;
 
         auto memberProp = structMemberValue.GetColumnInfo().GetProperty();
@@ -339,8 +326,11 @@ BentleyStatus ECSqlRowAdaptor::RenderPrimitiveArrayProperty(BeJsValue out, IECSq
     out.SetEmptyArray();
     auto elementType  = in.GetColumnInfo().GetProperty()->GetAsPrimitiveArrayProperty()->GetPrimitiveElementType();
     for (IECSqlValue const& arrayElementValue : in.GetArrayIterable()) {
-        if (arrayElementValue.IsNull())
+        if (arrayElementValue.IsNull()) {
+            if (m_options.IncludeNulls())
+                out.appendValue().SetNull();
             continue;
+        }
 
         if (SUCCESS != RenderPrimitiveProperty(out.appendValue(), arrayElementValue, &elementType))
             return ERROR;
@@ -353,8 +343,11 @@ BentleyStatus ECSqlRowAdaptor::RenderPrimitiveArrayProperty(BeJsValue out, IECSq
 BentleyStatus ECSqlRowAdaptor::RenderStructArrayProperty(BeJsValue out, IECSqlValue const& in) const {
     out.SetEmptyArray();
     for (IECSqlValue const& arrayElementValue : in.GetArrayIterable()) {
-        if (arrayElementValue.IsNull()){
-            out.appendValue().SetEmptyObject();
+        if (arrayElementValue.IsNull()) {
+            if (m_options.IncludeNulls())
+                out.appendValue().SetNull();
+            else
+                out.appendValue().SetEmptyObject();
             continue;
         }
 
@@ -422,25 +415,7 @@ void ECSqlRowAdaptor::GetMetaData(ECSqlRowProperty::List& list, ECSqlStatement c
                 jsName = tmp;
                 ECN::ECJsonUtilities::LowerFirstChar(jsName);
             } else {
-                jsName.assign(prop->GetName());
-                if (extendedTypeId == ExtendedTypeHelper::ExtendedType::Id && jsName.EqualsIAscii(ECDBSYS_PROP_ECInstanceId))
-                    jsName = ECN::ECJsonSystemNames::Id();
-                else if(extendedTypeId == ExtendedTypeHelper::ExtendedType::ClassId && jsName.EqualsIAscii(ECDBSYS_PROP_ECClassId))
-                    jsName = m_options.UseClassFullNameInsteadofClassName() ? ECN::ECJsonSystemNames::ClassFullName(): ECN::ECJsonSystemNames::ClassName();
-                else if(extendedTypeId == ExtendedTypeHelper::ExtendedType::SourceId && jsName.EqualsIAscii(ECDBSYS_PROP_SourceECInstanceId))
-                    jsName = ECN::ECJsonSystemNames::SourceId();
-                else if(extendedTypeId == ExtendedTypeHelper::ExtendedType::SourceClassId && jsName.EqualsIAscii(ECDBSYS_PROP_SourceECClassId))
-                    jsName = ECN::ECJsonSystemNames::SourceClassName();
-                else if(extendedTypeId == ExtendedTypeHelper::ExtendedType::TargetId && jsName.EqualsIAscii(ECDBSYS_PROP_TargetECInstanceId))
-                    jsName = ECN::ECJsonSystemNames::TargetId();
-                else if(extendedTypeId == ExtendedTypeHelper::ExtendedType::TargetClassId && jsName.EqualsIAscii(ECDBSYS_PROP_TargetECClassId))
-                    jsName = ECN::ECJsonSystemNames::TargetClassName();
-                else if(extendedTypeId == ExtendedTypeHelper::ExtendedType::NavId && jsName.EqualsIAscii(ECDBSYS_PROP_NavPropId))
-                    jsName = ECN::ECJsonSystemNames::Navigation::Id();
-                else if(extendedTypeId == ExtendedTypeHelper::ExtendedType::NavRelClassId && jsName.EqualsIAscii(ECDBSYS_PROP_NavPropRelECClassId))
-                    jsName = ECN::ECJsonSystemNames::Navigation::RelClassName();
-                else
-                    ECN::ECJsonUtilities::LowerFirstChar(jsName);
+                jsName = GetJsMemberName(*prop, m_options.UseClassFullNameInsteadofClassName(), true);
             }
         } else {
             jsName = col.GetPropertyPath().ToString();
@@ -476,8 +451,8 @@ void JsReadOptions::FromJson(BeJsValue opts) {
     if (opts.isBoolMember(JClassIdsToClassNames))
         m_classIdToClassNames = opts[JClassIdsToClassNames].asBool();
 
-    if (opts.isBoolMember(JUseJsName))
-        m_useJsName = opts[JUseJsName].asBool();
+    if (opts.isBoolMember(JUseJsNames))
+        m_useJsNames = opts[JUseJsNames].asBool();
 
     if (opts.isBoolMember(JDoNotConvertClassIdsToClassNamesWhenAliased))
         m_doNotConvertClassIdsToClassNamesWhenAliased = opts[JDoNotConvertClassIdsToClassNamesWhenAliased].asBool();
@@ -487,6 +462,9 @@ void JsReadOptions::FromJson(BeJsValue opts) {
 
     if (opts.isBoolMember(JUseClassFullNameInsteadofClassName))
         m_useClassFullNameInsteadofClassName = opts[JUseClassFullNameInsteadofClassName].asBool();
+
+    if (opts.isBoolMember(JIncludeNulls))
+        m_includeNulls = opts[JIncludeNulls].asBool();
 }
 
 //---------------------------------------------------------------------------------------
@@ -496,10 +474,11 @@ void JsReadOptions::ToJson(BeJsValue opts) const {
     opts.SetEmptyObject();
     opts[JAbbreviateBlobs] = m_abbreviateBlobs;
     opts[JClassIdsToClassNames] = m_classIdToClassNames;
-    opts[JUseJsName] = m_useJsName;
+    opts[JUseJsNames] = m_useJsNames;
     opts[JDoNotConvertClassIdsToClassNamesWhenAliased] = m_doNotConvertClassIdsToClassNamesWhenAliased;
     opts[JSkipReadOnlyProperties] = m_skipReadOnlyProperties;
     opts[JUseClassFullNameInsteadofClassName] = m_useClassFullNameInsteadofClassName;
+    opts[JIncludeNulls] = m_includeNulls;
 }
 
 END_BENTLEY_SQLITE_EC_NAMESPACE
