@@ -606,7 +606,6 @@ int launchCompare(bvector<JsonData> allData, bool &canUseGeometry, int &type, in
 	// Type should always be a 1 or 2... error
 	return 1;
 	}
-extern "C"
 int main(int argc, char **argv)
     {
     bvector<JsonData> allData;
