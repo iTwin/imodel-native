@@ -1890,10 +1890,383 @@ TEST_F(InstanceWriterFixture, LongStringBoundaries) {
 
     // Decimal values outside int64 are rejected, even those that fit in 64 bits in hex.
     for (Utf8CP value : {"9223372036854775808", "-9223372036854775809", "18446744073709551615", "0x10000000000000000",
-                         "", "+1", " 1", "1 ", "1.5", "1e3", "-0x1", "0x", "0xg", "-"}) {
+                         "", "+1", " 1", "1 ", "1.5", "1e3", "-0x1", "0x", "0xg", "-",
+                         // JSON-escaped embedded NULs: the whole string must be digits, not just the part before the NUL.
+                         "12\\u0000", "12\\u0000abc", "0x1f\\u0000zz", "\\u000012"}) {
         EXPECT_EQ(BE_SQLITE_ERROR, update(value)) << value;
         EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Expected long")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
         EXPECT_EQ(31, readLong()) << value;
+    }
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(InstanceWriterFixture, MalformedBase64BinaryIsRejected) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECEntityClass typeName="P">
+                <ECProperty propertyName="bin" typeName="binary" />
+            </ECEntityClass>
+        </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    ECInstanceKey key;
+    {
+        BeJsDocument doc;
+        doc.Parse(R"json({ "className": "TestSchema.P", "bin": "encoding=base64;AQID" })json");
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, opt, key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+    const auto readBinary = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT bin FROM ts.P WHERE ECInstanceId=?"));
+        stmt.BindId(1, key.GetInstanceId());
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        int size = 0;
+        Byte const* data = static_cast<Byte const*>(stmt.GetValueBlob(0, &size));
+        return std::vector<Byte>(data, data + size);
+    };
+    const auto update = [&](Utf8CP value) {
+        BeJsDocument doc;
+        doc.Parse(Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "bin": "%s" })json", key.GetInstanceId().ToHexStr().c_str(), value));
+        InstanceWriter::UpdateOptions opt;
+        opt.UseJsNames(true);
+        return UpdateInstance(m_ecdb, doc, opt);
+    };
+
+    const std::vector<std::pair<Utf8CP, std::vector<Byte>>> accepted = {
+        {"encoding=base64;AQI", {1, 2}},
+        {"encoding=base64;AQI=", {1, 2}},
+        {"encoding=base64;AQ==", {1}},
+        {"encoding=base64;AQIDBA==", {1, 2, 3, 4}},
+    };
+    for (auto const& [value, expected] : accepted) {
+        EXPECT_EQ(BE_SQLITE_DONE, update(value)) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(expected, readBinary()) << value;
+    }
+
+    // Each of these previously decoded only the part before the first invalid character and stored a truncated blob.
+    const std::vector<Byte> lastStored = {1, 2, 3, 4};
+    for (Utf8CP value : {"encoding=base64;AQ!D", "encoding=base64;AQID A==", "encoding=base64;AQ-_", "encoding=base64;AQIDB",
+                         "encoding=base64;AQ=D", "encoding=base64;AQ==AQID", "encoding=base64;AQI==", "encoding=base64;AQ===",
+                         "encoding=base64;AQID\\u0000AQ", "encoding=base64;\\u0000"}) {
+        EXPECT_EQ(BE_SQLITE_ERROR, update(value)) << value;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Invalid base64 string for property")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(lastStored, readBinary()) << value;
+    }
+}
+
+//---------------------------------------------------------------------------------------
+// An incremental struct update copies the given members before binding them; a long or base64 string
+// with an embedded NUL must still be rejected rather than copied up to the NUL.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(InstanceWriterFixture, IncrementalStructUpdateRejectsEmbeddedNul) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECStructClass typeName="S">
+                <ECProperty propertyName="l" typeName="long" />
+                <ECProperty propertyName="bin" typeName="binary" />
+            </ECStructClass>
+            <ECEntityClass typeName="P">
+                <ECStructProperty propertyName="st" typeName="S" />
+            </ECEntityClass>
+        </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    ECInstanceKey key;
+    {
+        BeJsDocument doc;
+        doc.Parse(R"json({ "className": "TestSchema.P", "st": { "l": "12", "bin": "encoding=base64;AQID" } })json");
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, opt, key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+    const auto readStored = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT st.l, st.bin FROM ts.P WHERE ECInstanceId=?"));
+        stmt.BindId(1, key.GetInstanceId());
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        int size = 0;
+        Byte const* data = static_cast<Byte const*>(stmt.GetValueBlob(1, &size));
+        return std::make_pair(stmt.GetValueInt64(0), std::vector<Byte>(data, data + size));
+    };
+    const auto update = [&](Utf8CP members) {
+        BeJsDocument doc;
+        doc.Parse(Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "st": { %s } })json", key.GetInstanceId().ToHexStr().c_str(), members));
+        InstanceWriter::UpdateOptions opt;
+        opt.UseJsNames(true);
+        opt.UseIncrementalUpdate(true);
+        return UpdateInstance(m_ecdb, doc, opt);
+    };
+    const auto original = std::make_pair(int64_t(12), std::vector<Byte>({1, 2, 3}));
+    EXPECT_EQ(original, readStored());
+
+    EXPECT_EQ(BE_SQLITE_ERROR, update(R"json("l": "34\u0000abc")json"));
+    EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Expected long")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(original, readStored());
+
+    EXPECT_EQ(BE_SQLITE_ERROR, update(R"json("bin": "encoding=base64;AQID\u0000AQ")json"));
+    EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Invalid base64 string for property")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(original, readStored());
+
+    // Without the NUL both members are accepted, and the omitted one is kept.
+    ASSERT_EQ(BE_SQLITE_DONE, update(R"json("l": "34")json")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(std::make_pair(int64_t(34), std::vector<Byte>({1, 2, 3})), readStored());
+    ASSERT_EQ(BE_SQLITE_DONE, update(R"json("bin": "encoding=base64;AQ==")json")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(std::make_pair(int64_t(34), std::vector<Byte>({1})), readStored());
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(InstanceWriterFixture, IdStringsWithEmbeddedNulAreRejected) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.04" alias="ecdbmap" />
+            <ECEntityClass typeName="P">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.04">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                </ECCustomAttributes>
+                <ECProperty propertyName="S" typeName="string" />
+                <ECNavigationProperty propertyName="Parent" relationshipName="POwnsChildPs" direction="Backward"/>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="POwnsChildPs" strength="embedding" modifier="Sealed">
+                <Source multiplicity="(0..1)" roleLabel="owns" polymorphic="true">
+                    <Class class="P"/>
+                </Source>
+                <Target multiplicity="(0..*)" roleLabel="is owned by" polymorphic="true">
+                    <Class class="P"/>
+                </Target>
+            </ECRelationshipClass>
+            <ECRelationshipClass typeName="PRefersToPs" strength="referencing" modifier="None">
+                <ECCustomAttributes>
+                    <LinkTableRelationshipMap xmlns="ECDbMap.02.00.04">
+                        <CreateForeignKeyConstraints>False</CreateForeignKeyConstraints>
+                    </LinkTableRelationshipMap>
+                    <ClassMap xmlns="ECDbMap.02.00.04">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                </ECCustomAttributes>
+                <Source multiplicity="(0..*)" roleLabel="1" polymorphic="true">
+                    <Class class="P"/>
+                </Source>
+                <Target multiplicity="(0..*)" roleLabel="2" polymorphic="true">
+                    <Class class="P"/>
+                </Target>
+            </ECRelationshipClass>
+        </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    ECInstanceKey parentKey, childKey;
+    for (ECInstanceKey* key : {&parentKey, &childKey}) {
+        BeJsDocument doc;
+        doc.Parse(R"json({ "className": "TestSchema.P", "s": "initial" })json");
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, opt, *key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+    const Utf8String parentId = parentKey.GetInstanceId().ToHexStr();
+    const Utf8String childId = childKey.GetInstanceId().ToHexStr();
+    const Utf8String classId = childKey.GetClassId().ToHexStr();
+    const Utf8String relClassId = m_ecdb.Schemas().GetClassId("TestSchema", "POwnsChildPs").ToHexStr();
+    ASSERT_FALSE(relClassId.empty());
+    const Utf8String refersToClassId = m_ecdb.Schemas().GetClassId("TestSchema", "PRefersToPs").ToHexStr();
+
+    const auto readS = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT S FROM ts.P WHERE ECInstanceId=?"));
+        stmt.BindId(1, childKey.GetInstanceId());
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        return Utf8String(stmt.GetValueText(0));
+    };
+    const auto update = [&](bool useJsNames, bool convert, Utf8StringCR json) {
+        BeJsDocument doc;
+        doc.Parse(json);
+        EXPECT_FALSE(doc.hasParseError()) << json;
+        InstanceWriter::UpdateOptions opt;
+        opt.UseJsNames(useJsNames);
+        opt.ConvertClassIdsToClassNames(convert);
+        return UpdateInstance(m_ecdb, doc, opt);
+    };
+
+    // Each case puts nulSuffix after one id or class name. Previously, only the part before the NUL was checked, so the id
+    // or class before it was used. The same JSON without the suffix must still be accepted.
+    Utf8CP nulSuffix = "\\u0000zz";
+    struct Case {
+        bool useJsNames;
+        bool convert;
+        std::function<Utf8String(Utf8CP suffix, Utf8CP s)> makeJson;
+        Utf8CP expectedError;
+    };
+    const std::vector<Case> cases = {
+        {true, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "id": "%s%s", "className": "TestSchema.P", "s": "%s" })json", childId.c_str(), suffix, s); },
+         "Value supplied is not a valid decimal value"},
+        {false, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s%s", "ECClassId": "%s", "S": "%s" })json", childId.c_str(), suffix, classId.c_str(), s); },
+         "Value supplied is not a valid decimal or hexadecimal value"},
+        {false, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s%s", "S": "%s" })json", childId.c_str(), classId.c_str(), suffix, s); },
+         "for the ECClassId field"},
+        {false, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "%s", "Parent": "%s%s" })json", childId.c_str(), classId.c_str(), s, parentId.c_str(), suffix); },
+         "for the ECInstanceId/id field"},
+        {false, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "%s", "Parent": { "Id": "%s", "RelECClassId": "%s%s" } })json", childId.c_str(), classId.c_str(), s, parentId.c_str(), relClassId.c_str(), suffix); },
+         "for the RelECClassId field"},
+        // Navigation objects.
+        {false, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "%s", "Parent": { "Id": "%s%s", "RelECClassId": "%s" } })json", childId.c_str(), classId.c_str(), s, parentId.c_str(), suffix, relClassId.c_str()); },
+         "for the ECInstanceId/id field"},
+        {true, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "s": "%s", "parent": { "id": "%s%s", "relClassName": "TestSchema.POwnsChildPs" } })json", childId.c_str(), s, parentId.c_str(), suffix); },
+         "for the ECInstanceId/id field"},
+        // Class names.
+        {true, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "s": "%s", "parent": { "id": "%s", "relClassName": "TestSchema.POwnsChildPs%s" } })json", childId.c_str(), s, parentId.c_str(), suffix); },
+         "Failed to find class with name"},
+        {true, false, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P%s", "s": "%s" })json", childId.c_str(), suffix, s); },
+         "Failed to find class with name"},
+        {false, true, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "TestSchema.P%s", "S": "%s" })json", childId.c_str(), suffix, s); },
+         "Failed to find class with name"},
+        {false, true, [&](Utf8CP suffix, Utf8CP s) { return Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "TestSchema.P", "S": "%s", "Parent": { "Id": "%s", "RelECClassId": "TestSchema.POwnsChildPs%s" } })json", childId.c_str(), s, parentId.c_str(), suffix); },
+         "Failed to find class with name"},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        auto const& testCase = cases[i];
+        const Utf8String before = readS();
+        const Utf8String rejectedJson = testCase.makeJson(nulSuffix, "rejected");
+        EXPECT_EQ(BE_SQLITE_ERROR, update(testCase.useJsNames, testCase.convert, rejectedJson)) << rejectedJson;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find(testCase.expectedError)) << rejectedJson << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_STREQ(before.c_str(), readS().c_str()) << rejectedJson;
+
+        const Utf8String accepted = Utf8PrintfString("accepted%d", (int)i);
+        const Utf8String acceptedJson = testCase.makeJson("", accepted.c_str());
+        EXPECT_EQ(BE_SQLITE_DONE, update(testCase.useJsNames, testCase.convert, acceptedJson)) << acceptedJson << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_STREQ(accepted.c_str(), readS().c_str()) << acceptedJson;
+    }
+
+    // An empty id string is not an id, rather than an invalid id bound as NULL.
+    const std::vector<std::pair<bool, Utf8String>> emptyNavIds = {
+        {false, Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "rejected", "Parent": "" })json", childId.c_str(), classId.c_str())},
+        {false, Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s", "S": "rejected", "Parent": { "Id": "", "RelECClassId": "%s" } })json", childId.c_str(), classId.c_str(), relClassId.c_str())},
+        {true, Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P", "s": "rejected", "parent": { "id": "", "relClassName": "TestSchema.POwnsChildPs" } })json", childId.c_str())},
+    };
+    for (auto const& [useJsNames, json] : emptyNavIds) {
+        const Utf8String before = readS();
+        EXPECT_EQ(BE_SQLITE_ERROR, update(useJsNames, false, json)) << json;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("for the ECInstanceId/id field")) << json << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_STREQ(before.c_str(), readS().c_str()) << json;
+    }
+
+    // Link-table relationship constraint ids and class names. Both endpoints exist, so a lookup that stops at the NUL would
+    // insert a row instead of failing.
+    const auto countRels = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM ts.PRefersToPs"));
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        return stmt.GetValueInt(0);
+    };
+    const auto insertRel = [&](bool convert, Utf8StringCR json) {
+        BeJsDocument doc;
+        doc.Parse(json);
+        EXPECT_FALSE(doc.hasParseError()) << json;
+        InstanceWriter::InsertOptions opt;
+        opt.ConvertClassIdsToClassNames(convert);
+        return InsertInstance(m_ecdb, doc, opt);
+    };
+    struct RelCase {
+        bool convert;
+        std::function<Utf8String(Utf8CP suffix)> makeJson;
+        Utf8CP expectedError;
+    };
+    const std::vector<RelCase> relCases = {
+        {false, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s%s", "SourceECClassId": "%s", "TargetECInstanceId": "%s", "TargetECClassId": "%s" })json", refersToClassId.c_str(), parentId.c_str(), suffix, classId.c_str(), childId.c_str(), classId.c_str()); },
+         "for the SourceECInstanceId field"},
+        {false, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s", "TargetECInstanceId": "%s%s", "TargetECClassId": "%s" })json", refersToClassId.c_str(), parentId.c_str(), classId.c_str(), childId.c_str(), suffix, classId.c_str()); },
+         "for the TargetECInstanceId field"},
+        {false, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s%s", "TargetECInstanceId": "%s", "TargetECClassId": "%s" })json", refersToClassId.c_str(), parentId.c_str(), classId.c_str(), suffix, childId.c_str(), classId.c_str()); },
+         "for the SourceECClassId field"},
+        {false, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s", "TargetECInstanceId": "%s", "TargetECClassId": "%s%s" })json", refersToClassId.c_str(), parentId.c_str(), classId.c_str(), childId.c_str(), classId.c_str(), suffix); },
+         "for the TargetECClassId field"},
+        {true, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "TestSchema.PRefersToPs", "SourceECInstanceId": "%s", "SourceECClassId": "TestSchema.P%s", "TargetECInstanceId": "%s", "TargetECClassId": "TestSchema.P" })json", parentId.c_str(), suffix, childId.c_str()); },
+         "Failed to find class with name"},
+        {true, [&](Utf8CP suffix) { return Utf8PrintfString(R"json({ "ECClassId": "TestSchema.PRefersToPs%s", "SourceECInstanceId": "%s", "SourceECClassId": "TestSchema.P", "TargetECInstanceId": "%s", "TargetECClassId": "TestSchema.P" })json", suffix, parentId.c_str(), childId.c_str()); },
+         "Failed to find class with name"},
+    };
+    for (auto const& relCase : relCases) {
+        const Utf8String rejectedJson = relCase.makeJson(nulSuffix);
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRel(relCase.convert, rejectedJson)) << rejectedJson;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find(relCase.expectedError)) << rejectedJson << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(0, countRels()) << rejectedJson;
+
+        const Utf8String acceptedJson = relCase.makeJson("");
+        EXPECT_EQ(BE_SQLITE_DONE, insertRel(relCase.convert, acceptedJson)) << acceptedJson << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(1, countRels()) << acceptedJson;
+        ECSqlStatement del;
+        ASSERT_EQ(ECSqlStatus::Success, del.Prepare(m_ecdb, "DELETE FROM ts.PRefersToPs"));
+        ASSERT_EQ(BE_SQLITE_DONE, del.Step());
+    }
+
+    // Without ConvertClassIdsToClassNames, any other non-id string for a constraint class id is rejected rather than parsed
+    // leniently, which bound "<id>abc" as the id and a class name as 0.
+    const auto insertRelClassIds = [&](bool useJsNames, Utf8StringCR sourceClass, Utf8StringCR targetClass) {
+        const Utf8String json = useJsNames
+            ? Utf8PrintfString(R"json({ "className": "TestSchema.PRefersToPs", "sourceId": "%s", "sourceClassName": "%s", "targetId": "%s", "targetClassName": "%s" })json", parentId.c_str(), sourceClass.c_str(), childId.c_str(), targetClass.c_str())
+            : Utf8PrintfString(R"json({ "ECClassId": "%s", "SourceECInstanceId": "%s", "SourceECClassId": "%s", "TargetECInstanceId": "%s", "TargetECClassId": "%s" })json", refersToClassId.c_str(), parentId.c_str(), sourceClass.c_str(), childId.c_str(), targetClass.c_str());
+        BeJsDocument doc;
+        doc.Parse(json);
+        EXPECT_FALSE(doc.hasParseError()) << json;
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(useJsNames);
+        return InsertInstance(m_ecdb, doc, opt);
+    };
+    const std::vector<Utf8String> malformedClassIds = {Utf8PrintfString("%szz", classId.c_str()), Utf8PrintfString("%sabc", childKey.GetClassId().ToString().c_str()), "TestSchema.P", ""};
+    for (Utf8StringCR value : malformedClassIds) {
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(false, value, classId)) << value;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("for the SourceECClassId field")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(false, classId, value)) << value;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("for the TargetECClassId field")) << value << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(0, countRels()) << value;
+    }
+
+    // In JS names, sourceClassName and targetClassName are class names.
+    const std::vector<Utf8String> badClassNames = {Utf8PrintfString("TestSchema.P%s", nulSuffix), "TestSchema.NoSuchClass", ""};
+    for (Utf8StringCR name : badClassNames) {
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(true, name, "TestSchema.P")) << name;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Failed to find class with name")) << name << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(BE_SQLITE_ERROR, insertRelClassIds(true, "TestSchema.P", name)) << name;
+        EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Failed to find class with name")) << name << ": " << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_EQ(0, countRels()) << name;
+    }
+    EXPECT_EQ(BE_SQLITE_DONE, insertRelClassIds(true, "TestSchema.P", "TestSchema.P")) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    EXPECT_EQ(1, countRels());
+
+    // InstanceRepository::Read looks up the key with TryGetId and TryGetClassId.
+    auto& repo = m_ecdb.GetInstanceRepository();
+    BeJsDocument noOpts;
+    BeJsDocument convertOpts;
+    convertOpts["convertClassIdsToClassNames"] = true;
+    const auto read = [&](JsFormat fmt, Utf8CP suffix) {
+        const Utf8String json = fmt == JsFormat::JsName
+            ? Utf8PrintfString(R"json({ "id": "%s%s", "className": "TestSchema.P" })json", childId.c_str(), suffix)
+            : Utf8PrintfString(R"json({ "ECInstanceId": "%s%s", "ECClassId": "%s" })json", childId.c_str(), suffix, classId.c_str());
+        BeJsDocument key, out;
+        key.Parse(json);
+        return repo.Read(key, out, noOpts, fmt);
+    };
+    const auto readClassName = [&](JsFormat fmt, Utf8CP suffix) {
+        const Utf8String json = fmt == JsFormat::JsName
+            ? Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.P%s" })json", childId.c_str(), suffix)
+            : Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "TestSchema.P%s" })json", childId.c_str(), suffix);
+        BeJsDocument key, out;
+        key.Parse(json);
+        return repo.Read(key, out, convertOpts, fmt);
+    };
+    for (JsFormat fmt : {JsFormat::JsName, JsFormat::Standard}) {
+        EXPECT_EQ(BE_SQLITE_ERROR, read(fmt, nulSuffix));
+        EXPECT_EQ(BE_SQLITE_ROW, read(fmt, ""));
+        EXPECT_EQ(BE_SQLITE_ERROR, readClassName(fmt, nulSuffix));
+        EXPECT_EQ(BE_SQLITE_ROW, readClassName(fmt, ""));
+    }
+    {
+        BeJsDocument key, out;
+        key.Parse(Utf8PrintfString(R"json({ "ECInstanceId": "%s", "ECClassId": "%s%s" })json", childId.c_str(), classId.c_str(), nulSuffix));
+        EXPECT_EQ(BE_SQLITE_ERROR, repo.Read(key, out, noOpts, JsFormat::Standard));
     }
 }
 END_ECDBUNITTESTS_NAMESPACE
