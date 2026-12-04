@@ -75,11 +75,36 @@ bool Ogc3DLength(PreparedGeometry const& a, double& outLength, InterruptCheck co
 // --- Strict Native Engineering Solid Operations (iModel_*) ---
 
 bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool NativeIsOgc(PreparedGeometry const& input, bool& outIsOgc, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool NativeEntryCount(PreparedGeometry const& input, size_t& outCount, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool NativeCanFootprint(PreparedGeometry const& input, bool& outCanFootprint, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeVolume(PreparedGeometry const& input, double& outVolume, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeSurfaceArea(PreparedGeometry const& input, double& outArea, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeSolidDistance(PreparedGeometry const& a, PreparedGeometry const& b, double maxCutoffOrNeg, std::optional<double>& outDist, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeSolidIntersects(PreparedGeometry const& a, PreparedGeometry const& b, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeSolidDWithin(PreparedGeometry const& a, PreparedGeometry const& b, double maxDistance, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
+
+// --- Explicit-Tolerance Mixed-Geometry 3D Distance (for GeomVLib.Nearest3d with chordTolerance) ---
+
+struct General3dGeometrySet;
+using General3dGeometrySetPtr = std::shared_ptr<General3dGeometrySet>;
+
+bool PrepareGeneral3dGeometry(
+    PreparedGeometry const& input,
+    double chordTolerance,
+    bool skipNonMathematical,
+    General3dGeometrySetPtr& outSet,
+    bool& outHasAnyMath,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+bool ComputeGeneral3dDistance(
+    General3dGeometrySet const& a,
+    General3dGeometrySet const& b,
+    double maxCutoffOrNeg,
+    std::optional<double>& outDist,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
 
 } // namespace GeometryQuery
 
