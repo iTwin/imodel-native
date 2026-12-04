@@ -353,7 +353,7 @@ bool GeometryStreamCursorReader::EnsureSpatialModelsLoaded(Utf8StringR err)
         }
     sql.append(" FROM bis_Model m");
     for (ExtraJoinTable const& jt : extraTables)
-        sql.AppendFormatted(" LEFT JOIN [%s] %s ON %s.[%s] = m.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str());
+        sql.append(Utf8PrintfString(" LEFT JOIN [%s] %s ON %s.[%s] = m.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str()));
 
     BeSQLite::Statement modelStmt;
     DbResult rc = modelStmt.Prepare(m_db, sql.c_str());
@@ -610,7 +610,7 @@ bool GeometryStreamCursorReader::EnsurePartStmt(Utf8StringR err)
         selectExprs[1].c_str(), selectExprs[2].c_str(), selectExprs[3].c_str(),
         selectExprs[4].c_str(), selectExprs[5].c_str(), selectExprs[6].c_str());
     for (ExtraJoinTable const& jt : extraTables)
-        sql.AppendFormatted(" LEFT JOIN [%s] %s ON %s.[%s] = e.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str());
+        sql.append(Utf8PrintfString(" LEFT JOIN [%s] %s ON %s.[%s] = e.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str()));
     sql.append(" WHERE e.Id = ? AND e.ECClassId IN (SELECT ClassId FROM ec_cache_ClassHierarchy WHERE BaseClassId = ?)");
 
     DbResult rc = m_partStmt.Prepare(m_db, sql.c_str());
