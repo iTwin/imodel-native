@@ -103,6 +103,74 @@ describe("ECSqlStatement", () => {
     assert.deepEqual(read(), first);
   });
 
+  function createInstanceNamingDb(fileName: string) {
+    return createECDb(outDir, fileName, `
+      <ECSchema schemaName="ReadTest" alias="rt" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECEntityClass typeName="Thing">
+          <ECProperty propertyName="Label" typeName="string"/>
+        </ECEntityClass>
+      </ECSchema>`);
+  }
+
+  it("uses the requested naming format when reading instances", () => {
+    db = createInstanceNamingDb("read-instance-names.ecdb");
+    const options = { convertClassIdsToClassNames: true };
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const id = db.insertInstance({ ECClassId: "ReadTest.Thing", Label: "example" }, options);
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const ecKey = { ECClassId: "ReadTest.Thing", ECInstanceId: id };
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const expectedEc = { ECClassId: "ReadTest.Thing", ECInstanceId: id, Label: "example" };
+    assert.deepEqual(db.readInstance(ecKey, options), expectedEc);
+    assert.deepEqual(db.readInstance(ecKey, { ...options, useJsNames: false }), expectedEc);
+    assert.deepEqual(db.readInstance({ classFullName: "ReadTest:Thing", id }, { ...options, useJsNames: true }),
+      { classFullName: "ReadTest:Thing", id, label: "example" });
+  });
+
+  it("uses the requested naming format when inserting instances", () => {
+    db = createInstanceNamingDb("insert-instance-names.ecdb");
+    const readOptions = { convertClassIdsToClassNames: true };
+    for (const useJsNames of [undefined, false, true]) {
+      const options = useJsNames === undefined ? readOptions : { ...readOptions, useJsNames };
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      const input = useJsNames ? { classFullName: "ReadTest:Thing", label: "inserted" } : { ECClassId: "ReadTest.Thing", Label: "inserted" };
+      const id = db.insertInstance(input, options);
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      assert.equal(db.readInstance({ ECClassId: "ReadTest.Thing", ECInstanceId: id }, readOptions).Label, "inserted");
+    }
+  });
+
+  it("uses the requested naming format when updating instances", () => {
+    db = createInstanceNamingDb("update-instance-names.ecdb");
+    const readOptions = { convertClassIdsToClassNames: true };
+    for (const useJsNames of [undefined, false, true]) {
+      const options = useJsNames === undefined ? readOptions : { ...readOptions, useJsNames };
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      const id = db.insertInstance({ ECClassId: "ReadTest.Thing", Label: "original" }, readOptions);
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      const ecKey = { ECClassId: "ReadTest.Thing", ECInstanceId: id };
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      const update = useJsNames ? { classFullName: "ReadTest:Thing", id, label: "updated" } : { ...ecKey, Label: "updated" };
+      assert.isTrue(db.updateInstance(update, options));
+      assert.equal(db.readInstance(ecKey, readOptions).Label, "updated");
+    }
+  });
+
+  it("uses the requested naming format when deleting instances", () => {
+    db = createInstanceNamingDb("delete-instance-names.ecdb");
+    const readOptions = { convertClassIdsToClassNames: true };
+    for (const useJsNames of [undefined, false, true]) {
+      const options = useJsNames === undefined ? readOptions : { ...readOptions, useJsNames };
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      const id = db.insertInstance({ ECClassId: "ReadTest.Thing", Label: "original" }, readOptions);
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      const ecKey = { ECClassId: "ReadTest.Thing", ECInstanceId: id };
+      const key = useJsNames ? { classFullName: "ReadTest:Thing", id } : ecKey;
+      assert.isTrue(db.deleteInstance(key, options));
+      expect(() => db.readInstance(ecKey, readOptions)).to.throw("Failed to read instance");
+    }
+  });
+
   it("should throw exception if toRow is called when statement is not prepared", () => {
     expect(() => stmt.toRow({})).to.throw("ECSqlStatement is not prepared.");
   });
@@ -369,6 +437,38 @@ describe("ECSqlStatement", () => {
     assert.equal(stmt.prepare(db, "SELECT Schema.Id, Schema.RelECClassId, ECClassId AS CustomClass FROM meta.ECClassDef LIMIT 1").status, DbResult.BE_SQLITE_OK);
     assert.deepEqual(stmt.getMetadata().meta.map((column: { jsonName: string }) => column.jsonName),
       ["schema.id", "schema.relClassName", "customClass"]);
+  });
+
+  it("uses full class names in rows and metadata when requested with JS names", () => {
+    db = createECDb(outDir, "full-class-names.ecdb");
+    assert.equal(stmt.prepare(db, `SELECT ECClassId, Schema, Schema.RelECClassId, Schema.Id
+      FROM meta.ECClassDef WHERE Name = 'ECClassDef'`).status, DbResult.BE_SQLITE_OK);
+    assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW);
+    const schemaId = stmt.getValue(3).getId();
+
+    const defaultOptions: IModelJsNative.ECSqlRowAdaptorOptions = { useJsNames: true };
+    const shortOptions: IModelJsNative.ECSqlRowAdaptorOptions = { useJsNames: true, useClassFullNameInsteadofClassName: false };
+    const fullOptions: IModelJsNative.ECSqlRowAdaptorOptions = { useJsNames: true, useClassFullNameInsteadofClassName: true };
+    for (const options of [defaultOptions, shortOptions]) {
+      assert.deepEqual(stmt.toRow(options).data,
+        ["ECDbMeta.ECClassDef", { id: schemaId, relClassName: "ECDbMeta.SchemaOwnsClasses" }, "ECDbMeta.SchemaOwnsClasses", schemaId]);
+      assert.deepEqual(stmt.getMetadata(options).meta.map((column: { jsonName: string }) => column.jsonName),
+        ["className", "schema", "schema.relClassName", "schema.id"]);
+    }
+
+    assert.deepEqual(stmt.toRow(fullOptions).data,
+      ["ECDbMeta:ECClassDef", { id: schemaId, relClassName: "ECDbMeta:SchemaOwnsClasses" }, "ECDbMeta:SchemaOwnsClasses", schemaId]);
+    assert.deepEqual(stmt.getMetadata(fullOptions).meta.map((column: { jsonName: string }) => column.jsonName),
+      ["classFullName", "schema", "schema.relClassName", "schema.id"]);
+
+    const ecOptions: IModelJsNative.ECSqlRowAdaptorOptions = {
+      useJsNames: false, classIdsToClassNames: true, useClassFullNameInsteadofClassName: true,
+    };
+    assert.deepEqual(stmt.toRow(ecOptions).data,
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      ["ECDbMeta.ECClassDef", { Id: schemaId, RelECClassId: "ECDbMeta.SchemaOwnsClasses" }, "ECDbMeta.SchemaOwnsClasses", schemaId]);
+    assert.deepEqual(stmt.getMetadata(ecOptions).meta.map((column: { jsonName: string }) => column.jsonName),
+      ["className", "schema", "schema.relClassName", "schema.id"]);
   });
 
   it("should return correct row when toRow is called after statement is prepared and executed", async () => {
