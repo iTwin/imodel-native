@@ -110,7 +110,7 @@ struct ECSqlConfig {
                     }
                 }
             }
-            bool Exists(Utf8String functionName) const{
+            bool Exists(Utf8StringCR functionName) const {
                 for(auto it = m_disabledFuncList.begin(); it != m_disabledFuncList.end(); ++it) {
                     if ((*it).EqualsIAscii(functionName)) {
                         return true;
@@ -122,6 +122,9 @@ struct ECSqlConfig {
     };
     private:
         DisableSqlFunctions m_disabledFunctions;
+        DisableSqlFunctions m_experimentalFunctions;
+        DisableSqlFunctions m_experimentalVirtualSchemas;
+        DisableSqlFunctions m_workerExcludedFunctions;
         bool m_experimentalFeaturesEnabled;
         bool m_validateWriteValues;
         bool m_purgeUnusedColumns;
@@ -135,6 +138,12 @@ struct ECSqlConfig {
         ECSqlConfig(const ECSqlConfig&)=delete;
         ECSqlConfig& operator=(const ECSqlConfig&)=delete;
         DisableSqlFunctions& GetDisableFunctions() {return m_disabledFunctions;}
+        DisableSqlFunctions& GetExperimentalFunctions() {return m_experimentalFunctions;}
+        DisableSqlFunctions const& GetExperimentalFunctions() const {return m_experimentalFunctions;}
+        DisableSqlFunctions& GetExperimentalVirtualSchemas() {return m_experimentalVirtualSchemas;}
+        DisableSqlFunctions const& GetExperimentalVirtualSchemas() const {return m_experimentalVirtualSchemas;}
+        DisableSqlFunctions& GetWorkerExcludedFunctions() {return m_workerExcludedFunctions;}
+        DisableSqlFunctions const& GetWorkerExcludedFunctions() const {return m_workerExcludedFunctions;}
         bool GetOptimizationOption(OptimizationOptions option) const {return m_optimisationOptionsMap[option];}
         void SetOptimizationOption(OptimizationOptions option, bool flag) {m_optimisationOptionsMap[option] = flag;}
         bool GetExperimentalFeaturesEnabled() const { return m_experimentalFeaturesEnabled; }
