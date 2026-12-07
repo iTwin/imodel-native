@@ -2394,7 +2394,7 @@ TEST_F(PropertyTypeUpdateTests, ReAddDeletedStructMember_StaleValuesObserved)
     ECSqlStatement stmt;
     ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM ts.Gadget WHERE Size.Height IS NOT NULL"));
     ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
-    GTEST_LOG_(INFO) << "Gadget rows showing a Size.Height after delete and re-add: " << stmt.GetValueInt(0);
+    LOG.infov("Gadget rows showing a Size.Height after delete and re-add: %d", stmt.GetValueInt(0));
     }
 
 //---------------------------------------------------------------------------------------
