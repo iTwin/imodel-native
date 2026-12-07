@@ -7,6 +7,7 @@
 #include "../TestFixture/DgnDbTestFixtures.h"
 #include <DgnPlatform/DgnGeoCoord.h>
 #include <Bentley/Desktop/FileSystem.h>
+#include <Bentley/md5.h>
 #include <stdexcept>
 
 /*--------------------------------------------------------------------------------**//**
@@ -1380,6 +1381,108 @@ TEST_F(SetAndGetDgnGeoCoord, SetAndGetAndCompare)
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
+TEST_F(SetAndGetDgnGeoCoord, ReadsLegacyHorizontalCrsFixtures)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    auto namedHeight = CreateCustomVerticalGcs("Legacy fixture height");
+    ASSERT_TRUE(namedHeight.IsValid());
+    BeJsDocument vertical;
+    ASSERT_EQ(SUCCESS, namedHeight->ToVerticalJson(vertical["verticalCRS"]));
+
+    for (bool withVerticalJson : {false, true})
+        {
+        BeFileName fileName;
+        BeTest::GetHost().GetOutputRoot(fileName);
+        fileName.AppendToPath(withVerticalJson ? L"Type66WithVerticalJson.ibim" : L"Type66Only.ibim");
+        if (BeFileName::DoesPathExist(fileName))
+            BeFileName::BeDeleteFile(fileName);
+
+        DbResult dbStatus;
+        auto project = DgnDb::CreateIModel(&dbStatus, fileName, CreateDgnDbParams("Legacy horizontal CRS"));
+        ASSERT_TRUE(project.IsValid());
+        DPoint3d origin = DPoint3d::From(100, 200, 300);
+        project->GeoLocation().SetGlobalOrigin(origin);
+        project->GeoLocation().Save();
+
+        auto source = DgnGCS::CreateGCS("UTM84-10N", *project);
+        ASSERT_TRUE(source.IsValid() && source->IsValid());
+        Utf8String error;
+        ASSERT_EQ(SUCCESS, source->FromVerticalJson(vertical["verticalCRS"], error));
+        ASSERT_EQ(SUCCESS, source->SetPaperScale(2.5, *project));
+        // Write the legacy layout directly so the fixtures do not depend on the current Store implementation.
+        short blob[2000];
+        uint32_t size;
+        ASSERT_EQ(SUCCESS, source->CreateGeoCoordType66(blob, size, *project, true));
+        ASSERT_EQ(BE_SQLITE_OK, project->SaveProperty(DgnProjectProperty::DgnGCS(), blob, size));
+        if (withVerticalJson)
+            {
+            MD5 hash;
+            vertical["type66Hash"] = hash(blob, size);
+            ASSERT_EQ(BE_SQLITE_OK, project->SavePropertyString(DgnProjectProperty::DgnGCSVerticalCRS(), vertical.Stringify()));
+            }
+        ASSERT_EQ(BE_SQLITE_OK, project->SaveChanges());
+        project->CloseDb();
+
+        project = DgnDb::OpenIModelDb(&dbStatus, fileName, DgnDb::OpenParams(Db::OpenMode::Readonly));
+        ASSERT_TRUE(project.IsValid());
+        auto stored = project->GeoLocation().GetDgnGCS();
+        ASSERT_NE(nullptr, stored);
+        EXPECT_EQ(2.5, stored->GetPaperScale());
+        DPoint3d cartesian;
+        stored->CartesianFromUors(cartesian, DPoint3d::From(101, 202, 303));
+        EXPECT_NEAR(0.0, cartesian.Distance(DPoint3d::From(1, 2, 3)), 1.0e-9);
+        GeoPoint meridian = {-123.0, 0.0, 0.0};
+        ASSERT_EQ(REPROJECT_Success, stored->CartesianFromLatLong(cartesian, meridian));
+        EXPECT_NEAR(500000.0, cartesian.x, 1.0e-6);
+        EXPECT_NEAR(0.0, cartesian.y, 1.0e-6);
+        BeJsDocument storedVertical;
+        ASSERT_EQ(SUCCESS, stored->ToVerticalJson(storedVertical));
+        EXPECT_EQ(withVerticalJson, storedVertical["crsName"].asString().Equals("Legacy fixture height"));
+        project->CloseDb();
+        }
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, TwoStepHorizontalDatumCannotBeEncodedInType66)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    BeJsDocument definition(R"json({
+        "horizontalCRS": {
+            "id": "TwoStepTM", "unit": "Meter", "datumId": "TwoStepDatum",
+            "projection": {"method":"TransverseMercator","centralMeridian":0,"latitudeOfOrigin":0,
+                           "scaleFactor":1,"falseEasting":0,"falseNorthing":0},
+            "datum": {"id":"TwoStepDatum","ellipsoidId":"WGS84","transforms":[
+                {"method":"Geocentric","sourceEllipsoid":{"id":"WGS84"},"targetEllipsoid":{"id":"WGS84"},
+                 "geocentric":{"delta":{"x":0,"y":100,"z":0}}},
+                {"method":"Geocentric","sourceEllipsoid":{"id":"WGS84"},"targetEllipsoid":{"id":"WGS84"},
+                 "geocentric":{"delta":{"x":0,"y":200,"z":0}}}
+            ]}
+        },
+        "verticalCRS": {"id":"ELLIPSOID"},
+        "additionalTransform": {"helmert2DWithZOffset":{
+            "rotDeg":0,"scale":1,"translationX":10,"translationY":20,"translationZ":30}}
+    })json");
+    auto gcs = DgnGCS::CreateGCS(*m_db);
+    ASSERT_TRUE(gcs.IsValid());
+    Utf8String error;
+    ASSERT_EQ(SUCCESS, gcs->FromJson(definition, error));
+    ASSERT_TRUE(gcs->IsValid());
+    auto target = GeoCoordinates::BaseGCS::CreateGCS("LL84");
+    ASSERT_TRUE(target.IsValid() && target->IsValid());
+    GeoPoint start = {0, 0, 0}, result;
+    ASSERT_EQ(REPROJECT_Success, gcs->LatLongFromLatLong(result, start, *target));
+    // At the equator and prime meridian, the two translations move ECEF (6378137, 0, 0) to (6378137, 300, 0).
+    EXPECT_NEAR(0.00269494585, result.longitude, 1.0e-9);
+    EXPECT_NEAR(0.0, result.latitude, 1.0e-9);
+    DPoint3d local;
+    ASSERT_EQ(REPROJECT_Success, gcs->CartesianFromLatLong(local, start));
+    EXPECT_NEAR(0.0, local.Distance(DPoint3d::From(-10, -20, -30)), 1.0e-6);
+    short blob[2000];
+    uint32_t size;
+    EXPECT_EQ(ERROR, gcs->CreateGeoCoordType66(blob, size, *m_db, true));
+    }
+
 TEST_F(SetAndGetDgnGeoCoord, RefreshesVerticalCrsAfterUndoRedo)
     {
     ASSERT_TRUE(InitGeoCoord());
