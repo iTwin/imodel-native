@@ -5330,47 +5330,96 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
     // Make sure GCS is initialized
     T_HOST.GetGeoCoordinationAdmin()._GetServices();
 
-    uint32_t propSize;
-    if (project.QueryPropertySize(propSize, DgnProjectProperty::DgnGCS()) != BeSQLite::BE_SQLITE_ROW)
+    // QueryProperty reports the same error for a missing row and a failed query.
+    // Select the three optional records together; let BeSQLite handle blob decompression.
+    auto binaryProp = DgnProjectProperty::DgnGCS();
+    auto horizontalProp = DgnProjectProperty::DgnGCSHorizontalCRS();
+    auto verticalProp = DgnProjectProperty::DgnGCSVerticalCRS();
+    BeSQLite::Statement stmt;
+    if (BeSQLite::BE_SQLITE_OK != stmt.Prepare(project, "SELECT Name,StrData,coalesce(nullif(RawSize,0),length(Data)) FROM " BEDB_TABLE_Property
+            " WHERE Namespace=? AND Id=0 AND SubId=0 AND Name IN (?,?,?)") ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(1, binaryProp.GetNamespace(), BeSQLite::Statement::MakeCopy::No) ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(2, binaryProp.GetName(), BeSQLite::Statement::MakeCopy::No) ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(3, horizontalProp.GetName(), BeSQLite::Statement::MakeCopy::No) ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(4, verticalProp.GetName(), BeSQLite::Statement::MakeCopy::No))
+        project.ThrowException("Cannot query DgnGCS properties", (int)DgnDbStatus::ReadError);
+
+    bvector<Byte> blob;
+    BeJsDocument horizontal, vertical;
+    BeSQLite::DbResult rc;
+    while (BeSQLite::BE_SQLITE_ROW == (rc = stmt.Step()))
         {
-        project.AddAppData(NotFoundAppData::GetKey(), new NotFoundAppData());
-        return NULL;
+        Utf8CP name = stmt.GetValueText(0);
+        if (0 == strcmp(name, binaryProp.GetName()))
+            {
+            auto size = stmt.GetValueInt64(2);
+            if (size <= 0 || size > UINT32_MAX)
+                project.ThrowException("Invalid DgnGCS blob size", (int)DgnDbStatus::ReadError);
+            blob.resize(static_cast<uint32_t>(size));
+            if (BeSQLite::BE_SQLITE_ROW != project.QueryProperty(blob.data(), static_cast<uint32_t>(size), binaryProp))
+                project.ThrowException("Cannot read DgnGCS blob", (int)DgnDbStatus::ReadError);
+            continue;
+            }
+
+        bool isHorizontal = 0 == strcmp(name, horizontalProp.GetName());
+        auto& doc = isHorizontal ? horizontal : vertical;
+        Utf8CP json = stmt.GetValueText(1);
+        if (json)
+            doc.Parse(json);
+        if (doc.hasParseError() || !doc.isObject() || !doc[isHorizontal ? "horizontalCRS" : "verticalCRS"].isObject() || !doc["type66Hash"].isString() ||
+            (isHorizontal && (doc.hasMember("verticalCRS") || (doc.hasMember("additionalTransform") && !doc["additionalTransform"].isObject()) ||
+                (doc.hasMember("paperScale") && (!doc["paperScale"].isNumeric() || 0.0 == doc["paperScale"].asDouble())))))
+            project.ThrowException(Utf8PrintfString("Invalid %s property", name).c_str(), (int)DgnDbStatus::ReadError);
+        }
+    if (BeSQLite::BE_SQLITE_DONE != rc)
+        project.ThrowException("Cannot read DgnGCS properties", (int)DgnDbStatus::ReadError);
+
+    Utf8String hash;
+    if (!blob.empty() && (!horizontal.isNull() || !vertical.isNull()))
+        hash = MD5()(blob.data(), blob.size());
+    auto matches = [&](BeJsConst doc, Utf8CP name)
+        {
+        if (doc.isNull())
+            return false;
+        if (hash.Equals(doc["type66Hash"].asString()))
+            return true;
+        Logging::LogMessageV("GeoCoord", LOG_WARNING, "Ignoring %s because it does not match Type 66", name);
+        return false;
+        };
+    bool useHorizontal = matches(horizontal, horizontalProp.GetName());
+    bool useVertical = matches(vertical, verticalProp.GetName());
+    DgnGCSPtr legacy, gcs;
+    if (!blob.empty() && (!useHorizontal || !useVertical))
+        {
+        if (blob.size() < sizeof(short) + sizeof(GeoCoordType66) || blob.size() < 429 * sizeof(short) + sizeof(ProjectionParams))
+            project.ThrowException("Truncated DgnGCS blob", (int)DgnDbStatus::ReadError);
+        legacy = FromGeoCoordType66AppData(reinterpret_cast<short const*>(blob.data()), project);
+        if (legacy.IsNull())
+            project.ThrowException("Invalid DgnGCS blob", (int)DgnDbStatus::ReadError);
         }
 
-    ScopedArray<Byte> buffer(propSize);
-    project.QueryProperty(buffer.GetData(), propSize, DgnProjectProperty::DgnGCS());
+    Utf8String errorMessage;
+    if (useHorizontal)
+        {
+        gcs = CreateGCS(project);
+        if (SUCCESS != gcs->FromJson(horizontal, errorMessage))
+            project.ThrowException(Utf8PrintfString("Invalid Horizontal CRS definition in DgnGCSHorizontalCRS property: %s", errorMessage.c_str()).c_str(), (int)DgnDbStatus::ReadError);
+        if (horizontal.hasMember("paperScale") && SUCCESS != gcs->SetPaperScale(horizontal["paperScale"].asDouble(), project))
+            project.ThrowException("Invalid DgnGCSHorizontalCRS paper scale", (int)DgnDbStatus::ReadError);
+        if (!useVertical && legacy.IsValid() && SUCCESS != gcs->SetVerticalDatumCode(legacy->GetVerticalDatumCode()))
+            project.ThrowException("Cannot apply Type 66 vertical datum to horizontal CRS", (int)DgnDbStatus::ReadError);
+        }
+    else
+        gcs = legacy;
 
-    DgnGCSPtr gcs = FromGeoCoordType66AppData((short const*)buffer.GetData(), project);
     if (gcs.IsNull())
         {
         project.AddAppData(NotFoundAppData::GetKey(), new NotFoundAppData());
-        return NULL;
+        return nullptr;
         }
+    if (useVertical && SUCCESS != gcs->FromVerticalJson(vertical["verticalCRS"], errorMessage))
+        project.ThrowException(Utf8PrintfString("Invalid Vertical CRS definition in DgnGCSVerticalCRS property: %s", errorMessage.c_str()).c_str(), (int)DgnDbStatus::ReadError);
 
-    Utf8String verticalCrsJson;
-    if (BeSQLite::BE_SQLITE_ROW == project.QueryProperty(verticalCrsJson, DgnProjectProperty::DgnGCSVerticalCRS()))
-        {
-        BeJsDocument storedVerticalCrs(verticalCrsJson);
-        if (storedVerticalCrs.hasParseError() || !storedVerticalCrs.isObject() || !storedVerticalCrs["verticalCRS"].isObject() || !storedVerticalCrs["type66Hash"].isString())
-            project.ThrowException("Invalid DgnGCSVerticalCRS property", (int)DgnDbStatus::ReadError);
-
-        BeJsConst verticalCrs = storedVerticalCrs["verticalCRS"];
-        MD5 type66Hasher;
-        Utf8String type66Hash = type66Hasher(buffer.GetData(), propSize);
-        // An older writer can update Type 66 without updating this property, so only use named metadata written with the current Type 66 payload.
-        if (type66Hash.Equals(storedVerticalCrs["type66Hash"].asString()))
-            {
-            Utf8String errorMessage;
-            if (SUCCESS != gcs->FromVerticalJson(verticalCrs, errorMessage))
-                project.ThrowException(Utf8PrintfString("Invalid Vertical CRS definition in DgnGCSVerticalCRS property: %s", errorMessage.c_str()).c_str(), (int)DgnDbStatus::ReadError);
-            }
-        else
-            {
-            Logging::LogMessageV("GeoCoord", LOG_WARNING, "Ignoring named Vertical CRS because it does not match Type 66; using the Type 66 fallback");
-            }
-        }
-
-        // *** NEEDS WORK: Global origin is not saved, right? I have to get it from the project, don't I?
     gcs->m_globalOrigin = project.GeoLocation().GetGlobalOrigin();
 
     project.AddAppData(DgnGCSAppData::GetKey(), new DgnGCSAppData(*gcs));

@@ -1481,6 +1481,96 @@ TEST_F(SetAndGetDgnGeoCoord, TwoStepHorizontalDatumCannotBeEncodedInType66)
     short blob[2000];
     uint32_t size;
     EXPECT_EQ(ERROR, gcs->CreateGeoCoordType66(blob, size, *m_db, true));
+
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCS()));
+    BeJsDocument vertical;
+    vertical["verticalCRS"].From(definition["verticalCRS"]);
+    vertical["type66Hash"] = "";
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSVerticalCRS(), vertical.Stringify()));
+    definition.removeMember("verticalCRS");
+    definition["type66Hash"] = "";
+    definition["paperScale"] = 2.5;
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), definition.Stringify()));
+    DgnGCS::InvalidateCache(*m_db);
+    auto stored = DgnGCS::FromProject(*m_db);
+    ASSERT_NE(nullptr, stored);
+    EXPECT_EQ(2.5, stored->GetPaperScale());
+    ASSERT_EQ(REPROJECT_Success, stored->LatLongFromLatLong(result, start, *target));
+    EXPECT_NEAR(0.00269494585, result.longitude, 1.0e-9);
+    ASSERT_EQ(REPROJECT_Success, stored->CartesianFromLatLong(local, start));
+    EXPECT_NEAR(0.0, local.Distance(DPoint3d::From(-10, -20, -30)), 1.0e-6);
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, SelectsHorizontalAndVerticalRecordsIndependently)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    auto legacy = DgnGCS::CreateGCS("UTM84-10N", *m_db);
+    ASSERT_TRUE(legacy.IsValid() && legacy->IsValid());
+    ASSERT_EQ(SUCCESS, legacy->SetVerticalDatumCode(GeoCoordinates::vdcGeoid));
+    short blob[2000];
+    uint32_t size;
+    ASSERT_EQ(SUCCESS, legacy->CreateGeoCoordType66(blob, size, *m_db, true));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveProperty(DgnProjectProperty::DgnGCS(), blob, size));
+    auto hash = MD5()(blob, size);
+    BeJsDocument horizontal, vertical;
+    for (bool useHorizontal : {false, true})
+        for (bool useVertical : {false, true})
+            {
+            horizontal["horizontalCRS"]["id"] = useHorizontal ? "UTM84-11N" : "Invalid stale CRS";
+            horizontal["type66Hash"] = useHorizontal ? hash.c_str() : "";
+            vertical["verticalCRS"]["id"] = useVertical ? "ELLIPSOID" : "Invalid stale CRS";
+            vertical["type66Hash"] = useVertical ? hash.c_str() : "";
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), horizontal.Stringify()));
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSVerticalCRS(), vertical.Stringify()));
+            DgnGCS::InvalidateCache(*m_db);
+            auto stored = DgnGCS::FromProject(*m_db);
+            ASSERT_NE(nullptr, stored);
+            Utf8String displayName;
+            EXPECT_STREQ(useHorizontal ? "UTM84-11N" : "UTM84-10N", stored->GetDisplayName(displayName));
+            EXPECT_EQ(useVertical ? GeoCoordinates::vdcEllipsoid : GeoCoordinates::vdcGeoid, stored->GetNetVerticalDatumCode());
+            }
+
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCS()));
+    DgnGCS::InvalidateCache(*m_db);
+    EXPECT_EQ(nullptr, DgnGCS::FromProject(*m_db));
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, RejectsInvalidHorizontalRecordsWithoutCachingFailure)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCS()));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSVerticalCRS(),
+        R"json({"verticalCRS":{"id":"GEOID"},"type66Hash":""})json"));
+    DgnGCS::InvalidateCache(*m_db);
+    EXPECT_EQ(nullptr, DgnGCS::FromProject(*m_db));
+    DgnGCS::InvalidateCache(*m_db);
+
+    for (Utf8CP json : {R"json({"horizontalCRS":{"id":"LL84"}})json",
+                        R"json({"horizontalCRS":null,"type66Hash":"stale"})json",
+                        R"json({"horizontalCRS":{"id":"Not-a-real-CRS"},"type66Hash":""})json"})
+        {
+        ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), json));
+        try
+            {
+            DgnGCS::FromProject(*m_db);
+            FAIL() << "Expected invalid horizontal CRS read to fail";
+            }
+        catch (std::runtime_error const& ex)
+            {
+            EXPECT_NE(Utf8String::npos, Utf8String(ex.what()).find("DgnGCSHorizontalCRS"));
+            }
+        }
+
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(),
+        R"json({"horizontalCRS":{"id":"LL84"},"type66Hash":""})json"));
+    auto stored = DgnGCS::FromProject(*m_db);
+    ASSERT_NE(nullptr, stored);
+    EXPECT_EQ(1.0, stored->GetPaperScale());
+    EXPECT_EQ(GeoCoordinates::vdcGeoid, stored->GetNetVerticalDatumCode());
     }
 
 TEST_F(SetAndGetDgnGeoCoord, RefreshesVerticalCrsAfterUndoRedo)
