@@ -663,18 +663,20 @@ DgnDbStatus JsInterop::SimplifyElementGeometry(DgnDbR db, Napi::Object simplifyA
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-void JsInterop::UpdateProjectExtents(DgnDbR dgndb, BeJsConst newExtents) {
+void JsInterop::UpdateProjectExtents(DgnDbR dgndb, BeJsConst newExtents) try {
     auto& geolocation = dgndb.GeoLocation();
     AxisAlignedBox3d extents;
     extents.FromJson(newExtents);
     geolocation.SetProjectExtents(extents);
     geolocation.Save();
+} catch (std::runtime_error const& error) {
+    THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
 }
 
 /*---------------------------------------------------------------------------------**//**
  @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-void JsInterop::UpdateIModelProps(DgnDbR dgndb, BeJsConst props) {
+void JsInterop::UpdateIModelProps(DgnDbR dgndb, BeJsConst props) try {
     GeoCoordinates::BaseGCSPtr newGCS;
     auto gcsJson = props[json_geographicCoordinateSystem()];
     if (!gcsJson.isNull()) {
@@ -714,6 +716,9 @@ void JsInterop::UpdateIModelProps(DgnDbR dgndb, BeJsConst props) {
         geolocation.SetGCS(newGCS.get());
 
     geolocation.Save();
+} catch (std::runtime_error const& error) {
+    // A native DgnDb without an associated JS iModelDb reports save errors as std::runtime_error.
+    THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
 }
 
 /*---------------------------------------------------------------------------------**//**

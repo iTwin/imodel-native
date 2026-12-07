@@ -25433,18 +25433,12 @@ StatusInt         Datum::ToJson(BeJsValue jsonValue, bool expandEllipsoid, bool 
 
     jsonValue["ellipsoidId"] = Utf8String(GetEllipsoidName());
 
-    EllipsoidCP theEllipsoid = Ellipsoid::CreateEllipsoid(GetEllipsoidName());
-
-    if (theEllipsoid != nullptr)
-        {
-        if (expandEllipsoid)
-            result = theEllipsoid->ToJson(jsonValue["ellipsoid"]);
-        theEllipsoid->Destroy();
-        if (SUCCESS != result)
-            return BadProperty("Ellipsoid", result);
-        }
-    else
+    EllipsoidCP theEllipsoid = GetEllipsoid();
+    if (theEllipsoid == nullptr)
         return ERROR;
+
+    if (expandEllipsoid && SUCCESS != (result = theEllipsoid->ToJson(jsonValue["ellipsoid"])))
+        return BadProperty("Ellipsoid", result);
 
     // Now we need to obtain the geodetic transformation to WGS84
     DatumCP wgs84Datum = GetWgs84Datum();

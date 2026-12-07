@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 import { assert, expect } from "chai";
 import { spawnSync } from "child_process";
+import { createHash } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { IModelStatus, OpenMode } from "@itwin/core-bentley";
@@ -447,10 +448,57 @@ describe("GeoServices", () => {
         iModelDb.closeFile();
         iModelDb.openIModel(iModelPath, OpenMode.ReadWrite);
         expect(iModelDb.getIModelProps()).to.deep.equal(updatedProps);
+        const blob = iModelDb.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, false);
+        const horizontal = iModelDb.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCSHorizontalCRS" }, true);
+        if (!(blob instanceof Uint8Array) || typeof horizontal !== "string")
+          assert.fail("Expected both Type 66 and horizontal CRS JSON after reopening");
+        const record = JSON.parse(horizontal);
+        expect(record.horizontalCRS.id).to.equal("LL84");
+        expect(record).not.to.have.property("verticalCRS");
+        expect(record.type66Hash.toLowerCase()).to.equal(createHash("md5").update(blob).digest("hex"));
       }
     } finally {
       iModelDb.closeFile();
       fs.rmSync(iModelPath, { force: true });
+    }
+  });
+
+  it("reopens a two-step horizontal datum without a Type 66 record", () => {
+    const file = path.join(getOutputDir(), "TwoStepHorizontalCrs.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    const translation = (y: number) => ({
+      method: "Geocentric" as const, sourceEllipsoid: { id: "WGS84" }, targetEllipsoid: { id: "WGS84" },
+      geocentric: { delta: { x: 0, y, z: 0 } },
+    });
+    try {
+      db.createIModel(file, { rootSubject: { name: "Two-step horizontal datum" } });
+      db.updateIModelProps({
+        rootSubject: { name: "ignored" },
+        geographicCoordinateSystem: {
+          horizontalCRS: {
+            id: "TwoStepTM", unit: "Meter", datumId: "TwoStepDatum",
+            projection: { method: "TransverseMercator", centralMeridian: 0, latitudeOfOrigin: 0, scaleFactor: 1, falseEasting: 0, falseNorthing: 0 },
+            datum: { id: "TwoStepDatum", ellipsoidId: "WGS84", transforms: [translation(100), translation(200)] },
+          },
+          verticalCRS: { id: "GEOID" },
+          additionalTransform: { helmert2DWithZOffset: { rotDeg: 0, scale: 1, translationX: 10, translationY: 20, translationZ: 30 } },
+        },
+      });
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, false)).to.be.undefined;
+      const restored = db.getIModelProps().geographicCoordinateSystem;
+      expect(restored?.horizontalCRS?.datum?.transforms?.map((t) => t.geocentric?.delta.y)).to.deep.equal([100, 200]);
+      expect(restored?.verticalCRS?.id).to.equal("GEOID");
+      expect(restored?.additionalTransform?.helmert2DWithZOffset?.translationZ).to.equal(30);
+      expect(() => db.updateIModelProps({
+        rootSubject: { name: "ignored" }, geographicCoordinateSystem: { horizontalCRS: { id: "LL84" } },
+      })).to.throw(/Cannot save geographic coordinate system/).with.property("errorNumber", IModelStatus.WriteError);
+    } finally {
+      db.closeFile();
+      fs.rmSync(file, { force: true });
     }
   });
 

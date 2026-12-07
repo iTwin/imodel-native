@@ -1442,12 +1442,7 @@ TEST_F(SetAndGetDgnGeoCoord, ReadsLegacyHorizontalCrsFixtures)
         }
     }
 
-TEST_F(SetAndGetDgnGeoCoord, TwoStepHorizontalDatumCannotBeEncodedInType66)
-    {
-    ASSERT_TRUE(InitGeoCoord());
-    SetupSeedProject();
-    ASSERT_TRUE(m_db.IsValid());
-    BeJsDocument definition(R"json({
+static Utf8CP const s_twoStepCrs = R"json({
         "horizontalCRS": {
             "id": "TwoStepTM", "unit": "Meter", "datumId": "TwoStepDatum",
             "projection": {"method":"TransverseMercator","centralMeridian":0,"latitudeOfOrigin":0,
@@ -1462,7 +1457,14 @@ TEST_F(SetAndGetDgnGeoCoord, TwoStepHorizontalDatumCannotBeEncodedInType66)
         "verticalCRS": {"id":"ELLIPSOID"},
         "additionalTransform": {"helmert2DWithZOffset":{
             "rotDeg":0,"scale":1,"translationX":10,"translationY":20,"translationZ":30}}
-    })json");
+    })json";
+
+TEST_F(SetAndGetDgnGeoCoord, TwoStepHorizontalDatumCannotBeEncodedInType66)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    BeJsDocument definition(s_twoStepCrs);
     auto gcs = DgnGCS::CreateGCS(*m_db);
     ASSERT_TRUE(gcs.IsValid());
     Utf8String error;
@@ -1499,6 +1501,133 @@ TEST_F(SetAndGetDgnGeoCoord, TwoStepHorizontalDatumCannotBeEncodedInType66)
     EXPECT_NEAR(0.00269494585, result.longitude, 1.0e-9);
     ASSERT_EQ(REPROJECT_Success, stored->CartesianFromLatLong(local, start));
     EXPECT_NEAR(0.0, local.Distance(DPoint3d::From(-10, -20, -30)), 1.0e-6);
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, WritesRepresentableAndJsonOnlyCrs)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    auto legacy = CreateCustomVerticalGcs("Writer fixture height");
+    ASSERT_TRUE(legacy.IsValid());
+    auto writeRepresentable = [&]()
+        {
+        m_db->GeoLocation().SetGCS(legacy.get());
+        m_db->GeoLocation().Save();
+        uint32_t size;
+        ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryPropertySize(size, DgnProjectProperty::DgnGCS()));
+        bvector<Byte> blob(size);
+        ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(blob.data(), size, DgnProjectProperty::DgnGCS()));
+        auto hash = MD5()(blob.data(), size);
+        Utf8String text;
+        ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSHorizontalCRS()));
+        BeJsDocument horizontal(text);
+        EXPECT_EQ(hash, horizontal["type66Hash"].asString());
+        EXPECT_FALSE(horizontal.hasMember("verticalCRS"));
+        EXPECT_FALSE(horizontal.hasMember("additionalTransform"));
+        EXPECT_FALSE(horizontal.hasMember("paperScale"));
+        ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSVerticalCRS()));
+        BeJsDocument vertical(text);
+        EXPECT_EQ(hash, vertical["type66Hash"].asString());
+        EXPECT_STREQ("Writer fixture height", vertical["verticalCRS"]["crsName"].asCString());
+        };
+    writeRepresentable();
+
+    auto rich = DgnGCS::CreateGCS(*m_db);
+    ASSERT_TRUE(rich.IsValid());
+    BeJsDocument definition(s_twoStepCrs);
+    Utf8String error;
+    ASSERT_EQ(SUCCESS, rich->FromJson(definition, error));
+    ASSERT_EQ(SUCCESS, rich->SetVerticalDatumCode(GeoCoordinates::vdcGeoid));
+    ASSERT_EQ(SUCCESS, rich->SetPaperScale(2.5, *m_db));
+    ASSERT_EQ(SUCCESS, rich->Store(*m_db));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+    auto fileName = m_db->GetFileName();
+    CloseDb();
+    DbResult rc;
+    m_db = DgnDb::OpenIModelDb(&rc, fileName, DgnDb::OpenParams(Db::OpenMode::ReadWrite));
+    ASSERT_TRUE(m_db.IsValid());
+    EXPECT_FALSE(m_db->HasProperty(DgnProjectProperty::DgnGCS()));
+    Utf8String text;
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSHorizontalCRS()));
+    BeJsDocument horizontal(text);
+    EXPECT_STREQ("", horizontal["type66Hash"].asCString());
+    EXPECT_FALSE(horizontal.hasMember("verticalCRS"));
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSVerticalCRS()));
+    BeJsDocument vertical(text);
+    EXPECT_STREQ("", vertical["type66Hash"].asCString());
+    EXPECT_STREQ("GEOID", vertical["verticalCRS"]["id"].asCString());
+    auto stored = DgnGCS::FromProject(*m_db);
+    ASSERT_NE(nullptr, stored);
+    EXPECT_EQ(2.5, stored->GetPaperScale());
+    EXPECT_EQ(GeoCoordinates::vdcGeoid, stored->GetNetVerticalDatumCode());
+    GeoPoint start = {0, 0, 0}, result;
+    stored->SetReprojectElevation(false); // test the horizontal conversion without requiring geoid grid files
+    ASSERT_EQ(REPROJECT_Success, stored->LatLongFromLatLong(result, start, *legacy));
+    EXPECT_NEAR(0.00269494585, result.longitude, 1.0e-9);
+    DPoint3d local;
+    ASSERT_EQ(REPROJECT_Success, stored->CartesianFromLatLong(local, start));
+    EXPECT_NEAR(0.0, local.Distance(DPoint3d::From(-10, -20, -30)), 1.0e-6);
+    writeRepresentable();
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, FailedCrsWritePreservesPropertiesAndCanBeRetried)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject(Db::OpenMode::ReadWrite, true);
+    ASSERT_TRUE(m_db.IsValid());
+    ASSERT_TRUE(m_db->Txns().IsTracking());
+    auto oldCrs = CreateCustomVerticalGcs("Original height");
+    auto newCrs = GeoCoordinates::BaseGCS::CreateGCS("UTM84-11N");
+    ASSERT_TRUE(oldCrs.IsValid() && newCrs.IsValid());
+    ASSERT_EQ(SUCCESS, newCrs->SetVerticalDatumCode(GeoCoordinates::vdcGeoid));
+    auto& geo = m_db->GeoLocation();
+    geo.SetGCS(oldCrs.get());
+    geo.Save();
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+    Utf8String oldHorizontal, oldVertical, oldUnits;
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(oldHorizontal, DgnProjectProperty::DgnGCSHorizontalCRS()));
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(oldVertical, DgnProjectProperty::DgnGCSVerticalCRS()));
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(oldUnits, DgnProjectProperty::Units()));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::Description(), "uncommitted edit"));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->ExecuteDdl("CREATE TEMP TRIGGER fail_geolocation_units BEFORE INSERT ON be_Prop "
+        "WHEN NEW.Namespace='dgn_Db' AND NEW.Name='Units' BEGIN SELECT RAISE(ABORT,'test write failure'); END"));
+    geo.SetGCS(newCrs.get());
+    geo.SetGlobalOrigin(DPoint3d::From(1, 2, 3));
+    auto pending = geo.GetDgnGCS();
+    try
+        {
+        geo.Save();
+        FAIL() << "Expected the Units write to fail";
+        }
+    catch (std::runtime_error const& ex)
+        {
+        EXPECT_NE(Utf8String::npos, Utf8String(ex.what()).find("Cannot save geographic coordinate system"));
+        }
+    EXPECT_EQ(pending, geo.GetDgnGCS());
+    Utf8String text;
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::Description()));
+    EXPECT_STREQ("uncommitted edit", text.c_str());
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::Units()));
+    EXPECT_EQ(oldUnits, text);
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSHorizontalCRS()));
+    EXPECT_EQ(oldHorizontal, text);
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSVerticalCRS()));
+    EXPECT_EQ(oldVertical, text);
+    uint32_t size;
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryPropertySize(size, DgnProjectProperty::DgnGCS()));
+    bvector<Byte> blob(size);
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(blob.data(), size, DgnProjectProperty::DgnGCS()));
+    EXPECT_EQ(BeJsDocument(oldHorizontal)["type66Hash"].asString(), MD5()(blob.data(), size));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->ExecuteDdl("DROP TRIGGER fail_geolocation_units"));
+    geo.Save();
+    ASSERT_NE(nullptr, geo.GetDgnGCS());
+    EXPECT_STREQ("UTM84-11N", geo.GetDgnGCS()->GetName());
+    EXPECT_FALSE(m_db->HasProperty(DgnProjectProperty::DgnGCSVerticalCRS()));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->AbandonChanges());
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSHorizontalCRS()));
+    EXPECT_EQ(oldHorizontal, text);
     }
 
 TEST_F(SetAndGetDgnGeoCoord, SelectsHorizontalAndVerticalRecordsIndependently)

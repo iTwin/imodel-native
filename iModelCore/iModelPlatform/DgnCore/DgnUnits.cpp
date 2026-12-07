@@ -455,9 +455,11 @@ void DgnGeoLocation::Save()
         jsonObj[json_extentsSource()] = (int) m_extentSource;
 
     // Save GCS if it has been set
-    if (m_GCSHasBeenSet && m_gcs && m_gcs->IsValid())
+    if (m_GCSHasBeenSet && m_gcs)
         {
-        m_gcs->Store(m_dgndb);
+        auto status = m_gcs->StoreWithUnits(m_dgndb, jsonObj.Stringify().c_str());
+        if (SUCCESS != status)
+            m_dgndb.ThrowException(Utf8PrintfString("Cannot save geographic coordinate system (status %d)", status).c_str(), (int)DgnDbStatus::WriteError);
 
         // This will force reloading the GCS to share the same pointer as the DgnDB AppData
         m_GCSHasBeenSet = false;
@@ -467,8 +469,8 @@ void DgnGeoLocation::Save()
         m_gcs->Release();
         m_gcs = nullptr;
         }
-
-    m_dgndb.SavePropertyString(DgnProjectProperty::Units(), jsonObj.Stringify());
+    else if (BeSQLite::BE_SQLITE_OK != m_dgndb.SavePropertyString(DgnProjectProperty::Units(), jsonObj.Stringify()))
+        m_dgndb.ThrowException("Cannot save geolocation units", (int)DgnDbStatus::WriteError);
     }
 
 /*---------------------------------------------------------------------------------**//**
