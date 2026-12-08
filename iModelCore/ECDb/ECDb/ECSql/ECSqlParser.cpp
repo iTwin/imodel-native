@@ -1016,7 +1016,9 @@ BentleyStatus ECSqlParser::ParseParameter(std::unique_ptr<ValueExp>& exp, OSQLPa
             }
         }
 
-    exp = std::make_unique<ParameterExp>(paramName);
+    auto paramExp = std::make_unique<ParameterExp>(paramName);
+    paramExp->SetParameterIndex(m_context->AssignECSqlParameterIndex(*paramExp));
+    exp = std::move(paramExp);
     return SUCCESS;
     }
 
@@ -4806,24 +4808,30 @@ BentleyStatus ECSqlParseContext::TryResolveClass(std::shared_ptr<ClassNameExp::I
 //-----------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
-int ECSqlParseContext::TrackECSqlParameter(ParameterExp& parameterExp)
+int ECSqlParseContext::AssignECSqlParameterIndex(ParameterExp const& parameterExp)
     {
-    m_parameterExpList.push_back(&parameterExp);
-
     const bool isNamedParameter = parameterExp.IsNamedParameter();
 
     if (isNamedParameter)
         {
-        auto it = m_ecsqlParameterNameToIndexMapping.find(parameterExp.GetParameterName().c_str());
+        auto it = m_ecsqlParameterNameToIndexMapping.find(parameterExp.GetParameterName());
         if (it != m_ecsqlParameterNameToIndexMapping.end())
             return it->second;
         }
 
     m_currentECSqlParameterIndex++;
     if (isNamedParameter)
-        m_ecsqlParameterNameToIndexMapping[parameterExp.GetParameterName().c_str()] = m_currentECSqlParameterIndex;
+        m_ecsqlParameterNameToIndexMapping[parameterExp.GetParameterName()] = m_currentECSqlParameterIndex;
 
     return m_currentECSqlParameterIndex;
+    }
+
+//-----------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+void ECSqlParseContext::TrackECSqlParameter(ParameterExp& parameterExp)
+    {
+    m_parameterExpList.push_back(&parameterExp);
     }
 
 //-----------------------------------------------------------------------------------------

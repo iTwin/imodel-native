@@ -7828,6 +7828,95 @@ TEST_F(ECSqlStatementTestFixture, GetParameterIndex)
 //---------------------------------------------------------------------------------------
 // @bsiclass
 //+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ECSqlStatementTestFixture, NamedParametersAcrossClauses)
+    {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("ecsqlstatementtests.ecdb", SchemaItem::CreateForFile("ECSqlTest.01.00.00.ecschema.xml")));
+
+    ECInstanceKey key1, key2, key3;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(key1, "INSERT INTO ecsql.PSA(I,D,S) VALUES(10, 2.1, 'first')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(key2, "INSERT INTO ecsql.PSA(I,D,S) VALUES(20, 3.5, 'second')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(key3, "INSERT INTO ecsql.PSA(I,D,S) VALUES(20, 4.0, 'third')"));
+
+    // SELECT + FROM IdSet: bound by name, bound by index, and positional '?'
+    {
+    Utf8CP namedSql = "SELECT e.D * :factor AS Scaled FROM IdSet(:ids) v JOIN ecsql.PSA e ON e.ECInstanceId = v.id";
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, namedSql));
+    EXPECT_EQ(1, stmt.GetParameterIndex("factor"));
+    EXPECT_EQ(2, stmt.GetParameterIndex("ids"));
+
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindDouble(stmt.GetParameterIndex("factor"), 10.0));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.GetBinder(stmt.GetParameterIndex("ids")).AddArrayElement().BindId(key1.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_DOUBLE_EQ(21.0, stmt.GetValueDouble(0));
+    ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+
+    stmt.Reset();
+    stmt.ClearBindings();
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindDouble(1, 10.0));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.GetBinder(2).AddArrayElement().BindId(key1.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_DOUBLE_EQ(21.0, stmt.GetValueDouble(0));
+    ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT e.D * ? AS Scaled FROM IdSet(?) v JOIN ecsql.PSA e ON e.ECInstanceId = v.id"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindDouble(1, 10.0));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.GetBinder(2).AddArrayElement().BindId(key1.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_DOUBLE_EQ(21.0, stmt.GetValueDouble(0));
+    ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // SELECT + JOIN ... ON
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT e.D * :factor AS Scaled FROM ecsql.PSA e JOIN ecsql.PSA e2 ON e2.ECInstanceId = e.ECInstanceId AND e2.S = :label"));
+    EXPECT_EQ(1, stmt.GetParameterIndex("factor"));
+    EXPECT_EQ(2, stmt.GetParameterIndex("label"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindDouble(stmt.GetParameterIndex("factor"), 10.0));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(stmt.GetParameterIndex("label"), "first", IECSqlBinder::MakeCopy::No));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_DOUBLE_EQ(21.0, stmt.GetValueDouble(0));
+    ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // HAVING + ORDER BY
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT e.I, COUNT(*) FROM ecsql.PSA e GROUP BY e.I HAVING COUNT(*) >= :minCount ORDER BY e.I * :orderFactor DESC"));
+    EXPECT_EQ(1, stmt.GetParameterIndex("minCount"));
+    EXPECT_EQ(2, stmt.GetParameterIndex("orderFactor"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindInt(stmt.GetParameterIndex("minCount"), 1));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindInt(stmt.GetParameterIndex("orderFactor"), -1));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(10, stmt.GetValueInt(0));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(20, stmt.GetValueInt(0));
+    ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // Repeated named parameter across SELECT and WHERE alongside FROM IdSet
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT e.I + :offset FROM IdSet(:ids) v JOIN ecsql.PSA e ON e.ECInstanceId = v.id WHERE e.I >= :offset"));
+    EXPECT_EQ(1, stmt.GetParameterIndex("offset"));
+    EXPECT_EQ(2, stmt.GetParameterIndex("ids"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindInt(stmt.GetParameterIndex("offset"), 15));
+    IECSqlBinder& idsBinder = stmt.GetBinder(stmt.GetParameterIndex("ids"));
+    ASSERT_EQ(ECSqlStatus::Success, idsBinder.AddArrayElement().BindId(key1.GetInstanceId()));
+    ASSERT_EQ(ECSqlStatus::Success, idsBinder.AddArrayElement().BindId(key2.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(35, stmt.GetValueInt(0));
+    ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsiclass
+//+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(ECSqlStatementTestFixture, NoECClassIdFilterOption)
     {
     const auto perClassRowCount = 10;
