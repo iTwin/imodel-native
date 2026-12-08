@@ -2932,11 +2932,11 @@ BentleyStatus ECSqlParser::ParseValuesCommalist(std::unique_ptr<SelectStatementE
     // 1st:(, 2nd: row_value_constructor_commalist, 3rd:)
     BeAssert(parseNode.count() % 3 == 0);
 
-    std::unique_ptr<SelectStatementExp> prevSelectExp = nullptr;
-    // traverse in reverse order so the converted native SQL is in the same order as input
-    for (int i = (int)parseNode.count() - 1; i >= 0; i = i - 3)
+    std::vector<std::unique_ptr<SingleSelectStatementExp>> singleSelects;
+    singleSelects.reserve(parseNode.count() / 3);
+    for (size_t i = 1; i < parseNode.count(); i += 3)
         {
-        OSQLParseNode const* listNode = parseNode.getChild(i - 1);
+        OSQLParseNode const* listNode = parseNode.getChild(i);
         if (listNode == nullptr)
             {
             BeAssert(false);
@@ -2953,15 +2953,17 @@ BentleyStatus ECSqlParser::ParseValuesCommalist(std::unique_ptr<SelectStatementE
         if (SUCCESS != ParseRowValueConstructorCommalist(valueExpList, *listNode))
             return ERROR;
 
-        std::unique_ptr<SingleSelectStatementExp> singleSelect = std::make_unique<SingleSelectStatementExp>(valueExpList);
+        singleSelects.push_back(std::make_unique<SingleSelectStatementExp>(valueExpList));
+        }
+
+    // Assemble right-nested chain from back to front so native SQL preserves input row order.
+    std::unique_ptr<SelectStatementExp> prevSelectExp = nullptr;
+    for (auto it = singleSelects.rbegin(); it != singleSelects.rend(); ++it)
+        {
         if (prevSelectExp == nullptr)
-            prevSelectExp = std::make_unique<SelectStatementExp>(std::move(singleSelect));
+            prevSelectExp = std::make_unique<SelectStatementExp>(std::move(*it));
         else
-            {
-            std::unique_ptr<SelectStatementExp> selectExp = nullptr;
-            selectExp = std::make_unique<SelectStatementExp>(std::move(singleSelect), SelectStatementExp::CompoundOperator::Union, true /*isAll*/, std::move(prevSelectExp));
-            prevSelectExp = std::move(selectExp);
-            }
+            prevSelectExp = std::make_unique<SelectStatementExp>(std::move(*it), SelectStatementExp::CompoundOperator::Union, true /*isAll*/, std::move(prevSelectExp));
         }
 
     exp = std::move(prevSelectExp);

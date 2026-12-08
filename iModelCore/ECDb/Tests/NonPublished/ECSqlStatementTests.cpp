@@ -7901,16 +7901,33 @@ TEST_F(ECSqlStatementTestFixture, NamedParametersAcrossClauses)
     // Repeated named parameter across SELECT and WHERE alongside FROM IdSet
     {
     ECSqlStatement stmt;
-    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT e.I + :offset FROM IdSet(:ids) v JOIN ecsql.PSA e ON e.ECInstanceId = v.id WHERE e.I >= :offset"));
-    EXPECT_EQ(1, stmt.GetParameterIndex("offset"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT e.I + :delta FROM IdSet(:ids) v JOIN ecsql.PSA e ON e.ECInstanceId = v.id WHERE e.I >= :delta"));
+    EXPECT_EQ(1, stmt.GetParameterIndex("delta"));
     EXPECT_EQ(2, stmt.GetParameterIndex("ids"));
-    ASSERT_EQ(ECSqlStatus::Success, stmt.BindInt(stmt.GetParameterIndex("offset"), 15));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindInt(stmt.GetParameterIndex("delta"), 15));
     IECSqlBinder& idsBinder = stmt.GetBinder(stmt.GetParameterIndex("ids"));
     ASSERT_EQ(ECSqlStatus::Success, idsBinder.AddArrayElement().BindId(key1.GetInstanceId()));
     ASSERT_EQ(ECSqlStatus::Success, idsBinder.AddArrayElement().BindId(key2.GetInstanceId()));
     ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
     EXPECT_EQ(35, stmt.GetValueInt(0));
     ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // Multi-row VALUES positional parameters in UPDATE preserve source row order
+    {
+    ECSqlStatement updateStmt;
+    ASSERT_EQ(ECSqlStatus::Success, updateStmt.Prepare(m_ecdb, "UPDATE ecsql.PSA SET D = (VALUES(0.0 + ?), (0.0 + ?)) WHERE ECInstanceId = ?"));
+    ASSERT_EQ(ECSqlStatus::Success, updateStmt.BindDouble(1, 10.0));
+    ASSERT_EQ(ECSqlStatus::Success, updateStmt.BindDouble(2, 20.0));
+    ASSERT_EQ(ECSqlStatus::Success, updateStmt.BindId(3, key1.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_DONE, updateStmt.Step());
+
+    ECSqlStatement checkStmt;
+    ASSERT_EQ(ECSqlStatus::Success, checkStmt.Prepare(m_ecdb, "SELECT D FROM ecsql.PSA WHERE ECInstanceId = ?"));
+    ASSERT_EQ(ECSqlStatus::Success, checkStmt.BindId(1, key1.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, checkStmt.Step());
+    EXPECT_DOUBLE_EQ(10.0, checkStmt.GetValueDouble(0));
+    ASSERT_EQ(BE_SQLITE_DONE, checkStmt.Step());
     }
     }
 
