@@ -229,7 +229,17 @@ $(CoreObjs)DgnDb$(oext) :                           $(DgnCoreDir)DgnDb.cpp $(iMo
 
 $(CoreObjs)DgnDbSchema$(oext) :                     $(DgnCoreDir)DgnDbSchema.cpp $(iModelPlatformAPISrc)DgnDb.h $(iModelPlatformAPISrc)DgnDbTables.h ${MultiCompileDepends}
 
-$(CoreObjs)DgnSqlFuncs$(oext) :                     $(DgnCoreDir)DgnSqlFuncs.cpp ${MultiCompileDepends}
+$(CoreObjs)DgnSqlFuncs$(oext) :                     $(DgnCoreDir)DgnSqlFuncs.cpp $(DgnCoreDir)GeometryQueryFunctions.h ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryValue$(oext) :              $(DgnCoreDir)GeometryQueryValue.cpp $(DgnCoreDir)GeometryQueryValue.h ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryReader$(oext) :             $(DgnCoreDir)GeometryQueryReader.cpp $(DgnCoreDir)GeometryQueryReader.h $(DgnCoreDir)GeometryQueryValue.h ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryOps$(oext) :                $(DgnCoreDir)GeometryQueryOps.cpp $(DgnCoreDir)GeometryQueryOps.h $(DgnCoreDir)GeometryQueryValue.h ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryFunctions$(oext) :          $(DgnCoreDir)GeometryQueryFunctions.cpp $(DgnCoreDir)GeometryQueryFunctions.h $(DgnCoreDir)GeometryQueryOps.h $(DgnCoreDir)GeometryQueryVTabs.h ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryVTabs$(oext) :              $(DgnCoreDir)GeometryQueryVTabs.cpp $(DgnCoreDir)GeometryQueryVTabs.h $(DgnCoreDir)GeometryQueryReader.h $(DgnCoreDir)GeometryQueryOps.h $(DgnCoreDir)GeometryQueryFunctions.h ${MultiCompileDepends}
 
 $(CoreObjs)DgnUnits$(oext) :                        $(DgnCoreDir)DgnUnits.cpp $(iModelPlatformAPISrc)DgnDb.h $(iModelPlatformAPISrc)DgnDbTables.h ${MultiCompileDepends}
 
