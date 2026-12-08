@@ -132,10 +132,10 @@ struct GraphStatementCache final
 
         BentleyStatus DiscoverRelationshipsForClass(bvector<ApplicableRelationship>& out, ECN::ECClassId entityClassId);
 
-        //! Caller must hold m_mutex.
-        BentleyStatus GetOrBuildEntryUnsafe(GraphStatementEntry const*& out, ApplicableRelationship const& rel, TraversalDirection dir,
-                                            size_t partitionIdx, bool navRelClassIdFallback,
-                                            ForeignKeyPartitionView const* preloadedFkView = nullptr);
+        //! Builds a single entry without holding m_mutex.
+        BentleyStatus BuildEntry(GraphStatementEntry& out, ApplicableRelationship const& rel, TraversalDirection dir,
+                                 size_t partitionIdx, bool navRelClassIdFallback,
+                                 ForeignKeyPartitionView const* preloadedFkView = nullptr);
 
     public:
         explicit GraphStatementCache(ECDbCR ecdb) : m_ecdb(ecdb) {}

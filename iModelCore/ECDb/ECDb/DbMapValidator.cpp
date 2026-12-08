@@ -1297,49 +1297,62 @@ BentleyStatus DbMapValidator::ValidateRelationshipClassEndTableMap(RelationshipC
                 return ERROR;
             }
 
-        CachedStatementPtr stmt = GetECDb().GetImpl().GetCachedSqliteStatement(
-            "SELECT BaseTableName, MemberKind, group_concat(ColumnName, ', ') "
-            "FROM ("
-            "  SELECT DISTINCT "
-            "    baseT.Id AS BaseTableId, "
-            "    baseT.Name AS BaseTableName, "
-            "    SUBSTR(pp.AccessString, INSTR(pp.AccessString, '.') + 1) AS MemberKind, "
-            "    c.Id AS ColumnId, "
-            "    t.Name || '.' || c.Name AS ColumnName "
-            "  FROM main." TABLE_Property " p "
-            "  JOIN main." TABLE_PropertyPath " pp ON pp.RootPropertyId = p.Id "
-            "  JOIN main." TABLE_PropertyMap " pm ON pm.PropertyPathId = pp.Id "
-            "  JOIN main." TABLE_Column " c ON c.Id = pm.ColumnId "
-            "  JOIN main." TABLE_Table " t ON t.Id = c.TableId "
-            "  JOIN main." TABLE_Table " baseT ON baseT.Id = CASE WHEN t.Type = " SQLVAL_DbTable_Type_Overflow " AND t.ParentTableId IS NOT NULL THEN t.ParentTableId ELSE t.Id END "
-            "  WHERE p.NavigationRelationshipClassId = ?1 "
-            "    AND t.Type <> " SQLVAL_DbTable_Type_Virtual " "
-            "  ORDER BY t.Name, c.Name"
-            ") "
-            "GROUP BY BaseTableId, MemberKind "
-            "HAVING COUNT(*) > 1");
-        if (stmt == nullptr || BE_SQLITE_OK != stmt->BindId(1, relMap.GetRelationshipClass().GetId()))
-            {
-            BeAssert(false);
-            return ERROR;
-            }
-
         // Split FK columns in one table can occur legitimately across independent schema imports
         // (e.g., when a later schema adds a subclass implementing an existing mixin on a base class
-        // whose shared column is already occupied) or in older iModels. Report as a warning so
-        // PRAGMA validate_persisted_mappings surfaces it without breaking valid multi-session imports.
-        while (stmt->Step() == BE_SQLITE_ROW)
+        // whose shared column is already occupied) or in older iModels. Since split partitions query
+        // correctly, only report ECDb_0755 in diagnostic validation (PRAGMA validate_persisted_mappings)
+        // rather than logging on every subsequent import or schema changeset apply, and report once
+        // per split table instead of once for Id and once for RelECClassId.
+        if (m_mode == DbMapValidationMode::Diagnostic)
             {
-            Issues().ReportV(
-                IssueSeverity::Warning,
-                IssueCategory::BusinessProperties,
-                IssueType::ECDbIssue,
-                ECDbIssueId::ECDb_0755,
-                "The foreign key type ECRelationshipClass '%s' maps its navigation property '%s' to multiple columns in table '%s': %s.",
-                relMap.GetClass().GetFullName(),
-                stmt->GetValueText(1),
-                stmt->GetValueText(0),
-                stmt->GetValueText(2));
+            CachedStatementPtr stmt = GetECDb().GetImpl().GetCachedSqliteStatement(
+                "SELECT "
+                "  BaseTableName, "
+                "  group_concat(CASE WHEN MemberKind = 'Id' THEN ColumnName END, ', ' ORDER BY ColumnName) AS IdColumns, "
+                "  group_concat(CASE WHEN MemberKind = 'RelECClassId' THEN ColumnName END, ', ' ORDER BY ColumnName) AS RelColumns, "
+                "  COUNT(DISTINCT CASE WHEN MemberKind = 'Id' THEN ColumnId END) AS IdColCount, "
+                "  COUNT(DISTINCT CASE WHEN MemberKind = 'RelECClassId' THEN ColumnId END) AS RelColCount "
+                "FROM ("
+                "  SELECT DISTINCT "
+                "    baseT.Id AS BaseTableId, "
+                "    baseT.Name AS BaseTableName, "
+                "    SUBSTR(pp.AccessString, INSTR(pp.AccessString, '.') + 1) AS MemberKind, "
+                "    c.Id AS ColumnId, "
+                "    t.Name || '.' || c.Name AS ColumnName "
+                "  FROM main." TABLE_Property " p "
+                "  JOIN main." TABLE_PropertyPath " pp ON pp.RootPropertyId = p.Id "
+                "  JOIN main." TABLE_PropertyMap " pm ON pm.PropertyPathId = pp.Id "
+                "  JOIN main." TABLE_Column " c ON c.Id = pm.ColumnId "
+                "  JOIN main." TABLE_Table " t ON t.Id = c.TableId "
+                "  JOIN main." TABLE_Table " baseT ON baseT.Id = CASE WHEN t.Type = " SQLVAL_DbTable_Type_Overflow " AND t.ParentTableId IS NOT NULL THEN t.ParentTableId ELSE t.Id END "
+                "  WHERE p.NavigationRelationshipClassId = ?1 "
+                "    AND t.Type <> " SQLVAL_DbTable_Type_Virtual " "
+                ") "
+                "GROUP BY BaseTableId "
+                "HAVING IdColCount > 1 OR RelColCount > 1");
+            if (stmt == nullptr || BE_SQLITE_OK != stmt->BindId(1, relMap.GetRelationshipClass().GetId()))
+                {
+                BeAssert(false);
+                return ERROR;
+                }
+
+            while (stmt->Step() == BE_SQLITE_ROW)
+                {
+                Utf8CP baseTableName = stmt->GetValueText(0);
+                int const idColCount = stmt->GetValueInt(3);
+                Utf8CP memberKind = idColCount > 1 ? "Id" : "RelECClassId";
+                Utf8CP columns = idColCount > 1 ? stmt->GetValueText(1) : stmt->GetValueText(2);
+                Issues().ReportV(
+                    IssueSeverity::Warning,
+                    IssueCategory::BusinessProperties,
+                    IssueType::ECDbIssue,
+                    ECDbIssueId::ECDb_0755,
+                    "The foreign key type ECRelationshipClass '%s' maps its navigation property '%s' to multiple columns in table '%s': %s.",
+                    relMap.GetClass().GetFullName(),
+                    memberKind,
+                    baseTableName,
+                    columns);
+                }
             }
         }
 

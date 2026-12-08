@@ -1139,17 +1139,28 @@ BentleyStatus ViewGenerator::RenderRelationshipClassEndTableMap(NativeSqlBuilder
             {
             if (hasOverlappingPartition && !partition->GetMappedClassIds().empty())
                 {
+                // Match exact mapped class IDs rather than expanding descendants, because a derived
+                // class may map the same navigation property to a different partition.
                 unionQuerySql.Append(" AND ");
                 toSql(unionQuerySql, foreignClassIdColumn);
-                unionQuerySql.AppendFormatted(" IN (SELECT ClassId FROM [%s]." TABLE_ClassHierarchyCache " WHERE BaseClassId IN (", ctx.GetSchemaManager().GetTableSpace().GetName().c_str());
-                bvector<ECClassId> const& mappedClassIds = partition->GetMappedClassIds();
-                for (size_t i = 0; i < mappedClassIds.size(); ++i)
+                bset<ECClassId> const& mappedClassIds = partition->GetMappedClassIds();
+                if (mappedClassIds.size() == 1)
                     {
-                    if (i > 0)
-                        unionQuerySql.AppendComma();
-                    unionQuerySql.Append(mappedClassIds[i]);
+                    unionQuerySql.Append(ExpHelper::ToSql(BooleanSqlOperator::EqualTo)).Append(*mappedClassIds.begin());
                     }
-                unionQuerySql.Append("))");
+                else
+                    {
+                    unionQuerySql.Append(" IN (");
+                    bool first = true;
+                    for (ECClassId mappedClassId : mappedClassIds)
+                        {
+                        if (!first)
+                            unionQuerySql.AppendComma();
+                        unionQuerySql.Append(mappedClassId);
+                        first = false;
+                        }
+                    unionQuerySql.AppendParenRight();
+                    }
                 }
 
             if (referenceIdColumn.IsShared())

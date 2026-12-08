@@ -207,7 +207,9 @@ BentleyStatus RemapManager::CleanAddedProperty(RemapInfosForClass& remapInfo, Ad
 
 BentleyStatus RemapManager::CleanPropertyDownTheHierarchyByName(ECClassId classId, Utf8StringCR propertyName, bool includeClassInCleanup, std::set<ECPropertyId>& cleanedPropertyIds)
     {
-    //ColumnKind 4 indicates shared columns
+    // ColumnKind 4 indicates shared columns. Virtual ColumnKind 0 columns (e.g., virtual
+    // navigation RelECClassId) are only cleaned alongside a shared sibling column on the same
+    // (ClassId, RootPropertyId) so non-shared navigation properties never lose only their virtual half.
     Utf8CP getInfoSql = R"sqlstatement(
 SELECT [rootSchema].[Name], [rootClass].[Name], [rootClass].[Id], [s].[Name], [c].[Name], [c].[Id], [ecp].[Id], [ecp].[Name], [pp].[AccessString], [tab].[Name], [col].[Name], [pm].[ClassId]
     FROM [ec_PropertyMap] [pm]
@@ -219,7 +221,14 @@ SELECT [rootSchema].[Name], [rootClass].[Name], [rootClass].[Id], [s].[Name], [c
     JOIN [ec_Class] [rootClass] on [rootClass].[Id] = [ecp].[ClassId]
     JOIN [ec_Schema] [s] on [s].[Id] = [c].[SchemaId]
     JOIN [ec_Schema] [rootSchema] on [rootSchema].[Id] = [rootClass].[SchemaId]
-WHERE [ecp].[Name] = ? AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1)) AND [pm].[ClassId] IN (SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?)
+WHERE [ecp].[Name] = ?
+    AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1 AND EXISTS (
+        SELECT 1 FROM [ec_PropertyMap] [pm2]
+        JOIN [ec_PropertyPath] [pp2] ON [pp2].[Id] = [pm2].[PropertyPathId]
+        JOIN [ec_Column] [col2] ON [col2].[Id] = [pm2].[ColumnId]
+        WHERE [pm2].[ClassId] = [pm].[ClassId] AND [pp2].[RootPropertyId] = [pp].[RootPropertyId] AND [col2].[ColumnKind] = 4
+    )))
+    AND [pm].[ClassId] IN (SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?)
     )sqlstatement";
 
     Utf8CP getInfoIncludeClassInCleanupSql = R"sqlstatement(
@@ -233,7 +242,14 @@ SELECT [rootSchema].[Name], [rootClass].[Name], [rootClass].[Id], [s].[Name], [c
     JOIN [ec_Class] [rootClass] on [rootClass].[Id] = [ecp].[ClassId]
     JOIN [ec_Schema] [s] on [s].[Id] = [c].[SchemaId]
     JOIN [ec_Schema] [rootSchema] on [rootSchema].[Id] = [rootClass].[SchemaId]
-WHERE [ecp].[Name] = ?1 AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1)) AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2)
+WHERE [ecp].[Name] = ?1
+    AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1 AND EXISTS (
+        SELECT 1 FROM [ec_PropertyMap] [pm2]
+        JOIN [ec_PropertyPath] [pp2] ON [pp2].[Id] = [pm2].[PropertyPathId]
+        JOIN [ec_Column] [col2] ON [col2].[Id] = [pm2].[ColumnId]
+        WHERE [pm2].[ClassId] = [pm].[ClassId] AND [pp2].[RootPropertyId] = [pp].[RootPropertyId] AND [col2].[ColumnKind] = 4
+    )))
+    AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2)
     )sqlstatement";
 
     CachedStatementPtr getInfoStmt = m_ecdb.GetCachedStatement(includeClassInCleanup ? getInfoIncludeClassInCleanupSql : getInfoSql);
@@ -251,7 +267,14 @@ SELECT [pm].[Id]
     JOIN [ec_PropertyPath] [pp] on [pp].[Id] = [pm].[PropertyPathId]
     JOIN [ec_Column] [col] on [col].[Id] = [pm].[ColumnId]
     JOIN [ec_Table] [tab] on [col].[TableId] = [tab].[Id]
-WHERE [ecp].[Name] = ? AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1)) AND [pm].[ClassId] IN (SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?))
+WHERE [ecp].[Name] = ?
+    AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1 AND EXISTS (
+        SELECT 1 FROM [ec_PropertyMap] [pm2]
+        JOIN [ec_PropertyPath] [pp2] ON [pp2].[Id] = [pm2].[PropertyPathId]
+        JOIN [ec_Column] [col2] ON [col2].[Id] = [pm2].[ColumnId]
+        WHERE [pm2].[ClassId] = [pm].[ClassId] AND [pp2].[RootPropertyId] = [pp].[RootPropertyId] AND [col2].[ColumnKind] = 4
+    )))
+    AND [pm].[ClassId] IN (SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?))
     )sqlstatement";
     Utf8CP deleteIncludeClassSql = R"sqlstatement(
 DELETE FROM [ec_PropertyMap] WHERE [Id] IN(
@@ -261,7 +284,14 @@ SELECT [pm].[Id]
     JOIN [ec_PropertyPath] [pp] on [pp].[Id] = [pm].[PropertyPathId]
     JOIN [ec_Column] [col] on [col].[Id] = [pm].[ColumnId]
     JOIN [ec_Table] [tab] on [col].[TableId] = [tab].[Id]
-WHERE [ecp].[Name] = ? AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1)) AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2))
+WHERE [ecp].[Name] = ?
+    AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1 AND EXISTS (
+        SELECT 1 FROM [ec_PropertyMap] [pm2]
+        JOIN [ec_PropertyPath] [pp2] ON [pp2].[Id] = [pm2].[PropertyPathId]
+        JOIN [ec_Column] [col2] ON [col2].[Id] = [pm2].[ColumnId]
+        WHERE [pm2].[ClassId] = [pm].[ClassId] AND [pp2].[RootPropertyId] = [pp].[RootPropertyId] AND [col2].[ColumnKind] = 4
+    )))
+    AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] FROM [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2))
     )sqlstatement";
     CachedStatementPtr deleteStmt = m_ecdb.GetCachedStatement(includeClassInCleanup ? deleteIncludeClassSql : deleteSql);
     if (deleteStmt == nullptr)
@@ -461,7 +491,14 @@ SELECT [pm].[Id]
     JOIN [ec_PropertyPath] [pp] on [pp].[Id] = [pm].[PropertyPathId]
     JOIN [ec_Column] [col] on [col].[Id] = [pm].[ColumnId]
     JOIN [ec_Table] [tab] on [col].[TableId] = [tab].[Id]
-WHERE [ecp].[Id] = ?1 AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2) AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1)))
+WHERE [ecp].[Id] = ?1
+    AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2)
+    AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1 AND EXISTS (
+        SELECT 1 FROM [ec_PropertyMap] [pm2]
+        JOIN [ec_PropertyPath] [pp2] ON [pp2].[Id] = [pm2].[PropertyPathId]
+        JOIN [ec_Column] [col2] ON [col2].[Id] = [pm2].[ColumnId]
+        WHERE [pm2].[ClassId] = [pm].[ClassId] AND [pp2].[RootPropertyId] = [pp].[RootPropertyId] AND [col2].[ColumnKind] = 4
+    ))))
     )sqlstatement";
 
     //Parameters: 1 BaseClassId, 2 ClassId
@@ -522,7 +559,14 @@ SELECT distinct [mc].[RootPropertyId], [prop].[Name], [cl].[Name] FROM [migratin
                 JOIN [ec_Class] [rootClass] on [rootClass].[Id] = [ecp].[ClassId]
                 JOIN [ec_Schema] [s] on [s].[Id] = [c].[SchemaId]
                 JOIN [ec_Schema] [rootSchema] on [rootSchema].[Id] = [rootClass].[SchemaId]
-            WHERE [ecp].[Id] = ?1 AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2) AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1))
+            WHERE [ecp].[Id] = ?1
+                AND [pm].[ClassId] IN (SELECT ?2 as [ClassId] UNION ALL SELECT [ClassId] from [ec_Cache_ClassHierarchy] WHERE [BaseClassId] = ?2)
+                AND ([col].[ColumnKind] = 4 OR ([col].[ColumnKind] = 0 AND [col].[IsVirtual] = 1 AND EXISTS (
+                    SELECT 1 FROM [ec_PropertyMap] [pm2]
+                    JOIN [ec_PropertyPath] [pp2] ON [pp2].[Id] = [pm2].[PropertyPathId]
+                    JOIN [ec_Column] [col2] ON [col2].[Id] = [pm2].[ColumnId]
+                    WHERE [pm2].[ClassId] = [pm].[ClassId] AND [pp2].[RootPropertyId] = [pp].[RootPropertyId] AND [col2].[ColumnKind] = 4
+                )))
                 )sqlstatement";
         CachedStatementPtr collectInfoStmt = m_ecdb.GetCachedStatement(collectInfoSql);
         if (collectInfoStmt == nullptr)

@@ -786,86 +786,75 @@ bool ClassMapColumnFactory::IsColumnUsedByClassSharingNavigationRelationship(DbC
         return false;
 
     ECN::ECClassId const navRelId = navRel->GetId();
+    bset<ECN::ECClassId> const& navRelClasses = ctx.GetNavRelationshipClassAndAncestorIds(navRelId);
+    if (navRelClasses.empty())
+        return false;
 
     if (column.HasId())
         {
         CachedStatementPtr stmt = ctx.GetECDb().GetImpl().GetCachedSqliteStatement(
-            "SELECT EXISTS ("
-            "SELECT 1 FROM main." TABLE_Property " p "
-            "JOIN main." TABLE_ClassHierarchyCache " chNav ON chNav.BaseClassId = p.ClassId "
-            "JOIN main." TABLE_ClassHierarchyCache " chBase ON chBase.ClassId = chNav.ClassId "
-            "JOIN main." TABLE_PropertyMap " pm ON pm.ClassId = chBase.BaseClassId "
+            "SELECT pm.ClassId "
+            "FROM main." TABLE_PropertyMap " pm "
             "JOIN main." TABLE_PropertyPath " pp ON pp.Id = pm.PropertyPathId "
             "JOIN main." TABLE_Property " pmProp ON pmProp.Id = pp.RootPropertyId "
-            "WHERE p.NavigationRelationshipClassId = ?1 "
-            "AND pm.ColumnId = ?2 "
-            "AND (pmProp.NavigationRelationshipClassId IS NULL OR pmProp.NavigationRelationshipClassId != ?1) "
-            "LIMIT 1)");
+            "WHERE pm.ColumnId = ?1 "
+            "AND (pmProp.NavigationRelationshipClassId IS NULL OR pmProp.NavigationRelationshipClassId != ?2)");
         BeAssert(stmt.IsValid());
         if (stmt.IsValid())
             {
-            stmt->BindId(1, navRelId);
-            stmt->BindId(2, column.GetId());
-            if (stmt->Step() == BE_SQLITE_ROW && stmt->GetValueBoolean(0))
-                return true;
+            stmt->BindId(1, column.GetId());
+            stmt->BindId(2, navRelId);
+            while (stmt->Step() == BE_SQLITE_ROW)
+                {
+                if (navRelClasses.find(stmt->GetValueId<ECN::ECClassId>(0)) != navRelClasses.end())
+                    return true;
+                }
             }
         }
 
     if (ctx.HasClassMapsToSave())
         {
-        CachedStatementPtr classStmt = ctx.GetECDb().GetImpl().GetCachedSqliteStatement(
-            "SELECT DISTINCT chBase.BaseClassId "
-            "FROM main." TABLE_Property " p "
-            "JOIN main." TABLE_ClassHierarchyCache " chNav ON chNav.BaseClassId = p.ClassId "
-            "JOIN main." TABLE_ClassHierarchyCache " chBase ON chBase.ClassId = chNav.ClassId "
-            "WHERE p.NavigationRelationshipClassId = ?1");
-        BeAssert(classStmt.IsValid());
-        if (classStmt.IsValid())
+        ECN::ECClassId const currentClassId = m_classMap.GetClass().GetId();
+        DbTable const& colTable = column.GetTable();
+        for (ECN::ECClassId candidateClassId : navRelClasses)
             {
-            classStmt->BindId(1, navRelId);
-            ECN::ECClassId const currentClassId = m_classMap.GetClass().GetId();
-            DbTable const& colTable = column.GetTable();
-            while (classStmt->Step() == BE_SQLITE_ROW)
+            if (candidateClassId == currentClassId || !ctx.ClassMapNeedsSaving(candidateClassId))
+                continue;
+
+            ECN::ECClassCP candidateClass = ctx.GetSchemaManager().GetClass(candidateClassId);
+            if (candidateClass == nullptr)
+                continue;
+
+            ClassMap const* candidateMap = ctx.GetSchemaManager().GetClassMap(*candidateClass);
+            if (candidateMap == nullptr || candidateMap->GetMapStrategy().GetStrategy() == MapStrategy::NotMapped)
+                continue;
+
+            if (&candidateMap->GetJoinedOrPrimaryTable() != &colTable && candidateMap->GetOverflowTable() != &colTable)
+                continue;
+
+            for (PropertyMap const* propMap : candidateMap->GetPropertyMaps())
                 {
-                ECN::ECClassId const candidateClassId = classStmt->GetValueId<ECN::ECClassId>(0);
-                if (candidateClassId == currentClassId || !ctx.ClassMapNeedsSaving(candidateClassId))
+                if (!propMap->IsData())
                     continue;
 
-                ECN::ECClassCP candidateClass = ctx.GetSchemaManager().GetClass(candidateClassId);
-                if (candidateClass == nullptr)
-                    continue;
-
-                ClassMap const* candidateMap = ctx.GetSchemaManager().GetClassMap(*candidateClass);
-                if (candidateMap == nullptr || candidateMap->GetMapStrategy().GetStrategy() == MapStrategy::NotMapped)
-                    continue;
-
-                if (&candidateMap->GetJoinedOrPrimaryTable() != &colTable && candidateMap->GetOverflowTable() != &colTable)
-                    continue;
-
-                for (PropertyMap const* propMap : candidateMap->GetPropertyMaps())
+                if (propMap->GetType() == PropertyMap::Type::Navigation)
                     {
-                    if (!propMap->IsData())
+                    if (!propMap->GetAs<NavigationPropertyMap>().IsComplete())
                         continue;
 
-                    if (propMap->GetType() == PropertyMap::Type::Navigation)
+                    if (ECN::ECRelationshipClassCP propRel = propMap->GetProperty().GetAsNavigationProperty()->GetRelationshipClass())
                         {
-                        if (!propMap->GetAs<NavigationPropertyMap>().IsComplete())
+                        if (propRel->GetId() == navRelId)
                             continue;
-
-                        if (ECN::ECRelationshipClassCP propRel = propMap->GetProperty().GetAsNavigationProperty()->GetRelationshipClass())
-                            {
-                            if (propRel->GetId() == navRelId)
-                                continue;
-                            }
                         }
+                    }
 
-                    GetColumnsPropertyMapVisitor columnsVisitor;
-                    propMap->AcceptVisitor(columnsVisitor);
-                    for (DbColumn const* usedCol : columnsVisitor.GetColumns())
-                        {
-                        if (usedCol == &column)
-                            return true;
-                        }
+                GetColumnsPropertyMapVisitor columnsVisitor;
+                propMap->AcceptVisitor(columnsVisitor);
+                for (DbColumn const* usedCol : columnsVisitor.GetColumns())
+                    {
+                    if (usedCol == &column)
+                        return true;
                     }
                 }
             }
@@ -955,52 +944,28 @@ bool ClassMapColumnFactory::IsColumnReservedByNavigationRelationship(DbColumn co
         if (!usesColumn)
             continue;
 
-        CachedStatementPtr stmt = ctx.GetECDb().GetImpl().GetCachedSqliteStatement(
-            "SELECT EXISTS ("
-            "SELECT 1 FROM main." TABLE_Property " p "
-            "JOIN main." TABLE_ClassHierarchyCache " chNav ON chNav.BaseClassId = p.ClassId "
-            "JOIN main." TABLE_ClassHierarchyCache " chSub ON chSub.ClassId = chNav.ClassId "
-            "WHERE p.NavigationRelationshipClassId = ?1 AND chSub.BaseClassId = ?2 "
-            "LIMIT 1)");
-        BeAssert(stmt.IsValid());
-        if (!stmt.IsValid())
-            continue;
-
-        stmt->BindId(1, relId);
-        stmt->BindId(2, classId);
-        if (stmt->Step() == BE_SQLITE_ROW && stmt->GetValueBoolean(0))
+        bset<ECN::ECClassId> const& reservedClasses = ctx.GetNavRelationshipClassAndAncestorIds(relId);
+        if (reservedClasses.find(classId) != reservedClasses.end())
             return true;
         }
 
     // Also check persisted FK partitions not yet loaded into ctx.GetFkRelationshipMappingInfos().
+    // Persisted nav-rel IDs per column are cached on SchemaImportContext so ordinary non-navigation
+    // shared columns short-circuit in memory without querying SQLite repeatedly.
     if (!column.HasId())
         return false;
 
-    CachedStatementPtr stmt = ctx.GetECDb().GetImpl().GetCachedSqliteStatement(
-        "SELECT EXISTS ("
-        "SELECT 1 FROM main." TABLE_PropertyMap " pm "
-        "JOIN main." TABLE_PropertyPath " pp ON pp.Id = pm.PropertyPathId "
-        "JOIN main." TABLE_Property " p ON p.Id = pp.RootPropertyId "
-        "JOIN main." TABLE_Property " pPeer ON pPeer.NavigationRelationshipClassId = p.NavigationRelationshipClassId "
-        "JOIN main." TABLE_ClassHierarchyCache " chNav ON chNav.BaseClassId = pPeer.ClassId "
-        "JOIN main." TABLE_ClassHierarchyCache " chSub ON chSub.ClassId = chNav.ClassId "
-        "WHERE pm.ColumnId = ?1 "
-        "AND p.NavigationRelationshipClassId IS NOT NULL "
-        "AND (?3 IS NULL OR p.NavigationRelationshipClassId != ?3) "
-        "AND chSub.BaseClassId = ?2 "
-        "LIMIT 1)");
-    BeAssert(stmt.IsValid());
-    if (!stmt.IsValid())
-        return false;
+    for (ECN::ECClassId relId : ctx.GetPersistedNavRelationshipIdsForColumn(column.GetId()))
+        {
+        if (relId == currentNavRelId)
+            continue;
 
-    stmt->BindId(1, column.GetId());
-    stmt->BindId(2, classId);
-    if (currentNavRelId.IsValid())
-        stmt->BindId(3, currentNavRelId);
-    else
-        stmt->BindNull(3);
+        bset<ECN::ECClassId> const& reservedClasses = ctx.GetNavRelationshipClassAndAncestorIds(relId);
+        if (reservedClasses.find(classId) != reservedClasses.end())
+            return true;
+        }
 
-    return stmt->Step() == BE_SQLITE_ROW && stmt->GetValueBoolean(0);
+    return false;
     }
 
 //------------------------------------------------------------------------------------------

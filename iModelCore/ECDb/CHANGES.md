@@ -7,6 +7,13 @@ This document including important changes to syntax or file format.
 | Profile | `4.0.0.5` |
 | ECSQL   | `2.0.4.2` |
 
+## `12/07/2026`: Foreign-key relationship shared-column alignment and split-partition querying
+* Schema import now avoids placing a mixin- or relationship-shared navigation property into a shared column already used by another class sharing that foreign-key relationship, and skips columns reserved by an existing foreign-key partition when allocating unrelated properties.
+* Foreign-key relationships whose navigation properties were split across multiple columns in the same table hierarchy (for example across independent schema imports or in older iModels) now load and query reliably in both ECSQL and `InstanceGraph` by scoping each overlapping partition to its mapped `ECClassId`s so unrelated shared-column values do not produce phantom rows.
+* Schema remapping cleans virtual `RelECClassId` property maps only alongside shared navigation `Id` columns, preventing partial cleanup of non-shared foreign-key navigation properties.
+* `DbMapValidator` now reports `ECDb_0754` when a foreign-key partition view fails to load (Error during schema import and diagnostic validation; Warning during `AfterSchemaChangeSetApplied`) and reports `ECDb_0755` as a diagnostic Warning in `PRAGMA validate_persisted_mappings` when a foreign-key relationship splits across multiple columns in one table hierarchy. `PRAGMA validate_persisted_mappings` clears the ECDb cache before reloading `DbSchema` so live statements and writers cannot retain stale pointers.
+* Profile and ECSql versions are unchanged.
+
 ## `11/23/2026`: Schema upgrades safely map lazily loaded subclasses
 * Mapping a derived class during schema import can lazily load additional subclasses and grow the base class's derived-class list. The mapper now iterates a stable copy of that list, preventing an access violation during schema upgrades.
 * Profile and ECSql versions are unchanged.

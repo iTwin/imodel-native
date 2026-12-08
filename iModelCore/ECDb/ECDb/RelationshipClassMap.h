@@ -133,7 +133,7 @@ struct ForeignKeyPartitionView final
             DbColumn const* m_cols[6];
             bool m_persisted = false;
             bvector<std::pair<ECN::ECClassId, ECN::ECClassId>> m_navigationProperties;
-            bvector<ECN::ECClassId> m_mappedClassIds;
+            bset<ECN::ECClassId> m_mappedClassIds;
 
             explicit Partition(ForeignKeyPartitionView const&);
             //not copyable
@@ -167,7 +167,7 @@ struct ForeignKeyPartitionView final
             NavigationInfo GetNavigationColumns() const { return NavigationInfo(GetFromECInstanceIdColumn(), GetECClassIdColumn()); }
             void AddNavigationProperty(ECN::ECClassId relationshipClassId, ECN::ECClassId declaringClassId);
             void AddMappedClassId(ECN::ECClassId classId);
-            bvector<ECN::ECClassId> const& GetMappedClassIds() const { return m_mappedClassIds; }
+            bset<ECN::ECClassId> const& GetMappedClassIds() const { return m_mappedClassIds; }
             bool TryGetNavigationFallback(ECN::ECClassId& relationshipClassId, bvector<ECN::ECClassId>& declaringClassIds,
                                           ECN::ECRelationshipClassCR queriedRelationship, bool polymorphic) const;
             bool IsConcrete() const;

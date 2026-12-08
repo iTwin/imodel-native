@@ -130,7 +130,6 @@ struct ClassMapColumnFactory final
         bool IsColumnUsedByAnyDerivedClass(DbColumn const&, SchemaImportContext&) const;
         bool IsColumnUsedByClassSharingNavigationRelationship(DbColumn const&, ECN::NavigationECPropertyCR, SchemaImportContext&) const;
         bool IsColumnReservedByNavigationRelationship(DbColumn const&, ECN::ECPropertyCP, SchemaImportContext&) const;
-        bool IsColumnOfBaseClassProperty(Utf8StringCR accessString, DbColumn const&) const;
         ColumnMaps* GetColumnMaps() const;
         DbColumn* RegisterColumnMap(Utf8StringCR accessString, DbColumn* column) const;
         bool IsCompatible(DbColumn const&, DbColumn::Type, DbColumn::CreateParams const&) const;
@@ -144,6 +143,7 @@ struct ClassMapColumnFactory final
         ~ClassMapColumnFactory() {};
         bool UsesSharedColumnStrategy() const { return m_useSharedColumnStrategy; }
         bool IsColumnInUse(DbColumn const& column) const;
+        bool IsColumnOfBaseClassProperty(Utf8StringCR accessString, DbColumn const&) const;
         bool IsColumnUsedByAnyDerivedClassForOtherProperty(DbColumn const& column, ECN::NavigationECPropertyCR navProp, SchemaImportContext& ctx) const;
         bool MarkNavPropertyMapColumnUsed(NavigationPropertyMap const& map) const
             {
