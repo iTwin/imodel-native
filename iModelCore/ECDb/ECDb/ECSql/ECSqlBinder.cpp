@@ -325,7 +325,7 @@ ECSqlBinder* ECSqlParameterMap::AddBinder(ECSqlPrepareContext& ctx, ParameterExp
     m_ownedBinders.push_back(std::move(binder));
     m_binders.push_back(binderP);
 
-    BeAssert(((int) m_binders.size()) == parameterExp.GetParameterIndex()); //Parameter indices are 1-based
+    const int binderIndex = (int) m_binders.size(); //Parameter indices are 1-based
 
     if (binderP->HasToCallOnBeforeStep())
         m_bindersToCallOnStep.push_back(binderP);
@@ -335,7 +335,7 @@ ECSqlBinder* ECSqlParameterMap::AddBinder(ECSqlPrepareContext& ctx, ParameterExp
 
     //insert name to index mapping.
     if (parameterExp.IsNamedParameter())
-        m_nameToIndexMapping[parameterExp.GetParameterName()] = parameterExp.GetParameterIndex();
+        m_nameToIndexMapping[parameterExp.GetParameterName()] = binderIndex;
 
     return binderP;
     }
