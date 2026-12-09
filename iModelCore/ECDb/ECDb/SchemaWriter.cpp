@@ -2903,9 +2903,9 @@ BentleyStatus SchemaWriter::UpdateCustomAttributes(Context& ctx, SchemaPersisten
                 return ERROR;
                 }
 
-            if (InsertCAEntry(ctx, *ca, ca->GetClass().GetId(), containerId, containerType, ++customAttributeIndex) != SUCCESS)
+            if (ReplaceCAEntry(ctx, *ca, ca->GetClass().GetId(), containerId, containerType, ++customAttributeIndex) != SUCCESS)
                 {
-                LOG.debugv("SchemaWriter::UpdateCustomAttributes - Failed to InsertCAEntry for %s on %s", ca->GetClass().GetFullName(), newContainer.GetContainerName().c_str());
+                LOG.debugv("SchemaWriter::UpdateCustomAttributes - Failed to ReplaceCAEntry for %s on %s", ca->GetClass().GetFullName(), newContainer.GetContainerName().c_str());
                 return ERROR;
                 }
             }
@@ -3418,6 +3418,139 @@ BentleyStatus SchemaWriter::UpdateProperties(Context& ctx, PropertyChanges& prop
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+BentleyStatus SchemaWriter::HasSchemaDependenciesOnReferencedSchema(bool& hasRefs, Context& ctx, ECSchemaId schemaId, ECSchemaId referencedSchemaId)
+    {
+    hasRefs = false;
+    CachedStatementPtr stmt = ctx.GetCachedStatement(
+        "SELECT 1 WHERE "
+        "EXISTS(SELECT 1 FROM main." TABLE_CustomAttribute " ca "
+            "JOIN main." TABLE_Class " cac ON cac.Id = ca.ClassId "
+            "WHERE cac.SchemaId=?2 AND ("
+                "(ca.ContainerType=?3 AND ca.ContainerId=?1) OR "
+                "(ca.ContainerType=?4 AND ca.ContainerId IN (SELECT Id FROM main." TABLE_Class " WHERE SchemaId=?1)) OR "
+                "(ca.ContainerType=?5 AND ca.ContainerId IN (SELECT p.Id FROM main." TABLE_Property " p JOIN main." TABLE_Class " c ON c.Id = p.ClassId WHERE c.SchemaId=?1)) OR "
+                "(ca.ContainerType IN (?6, ?7) AND ca.ContainerId IN (SELECT rc.Id FROM main." TABLE_RelationshipConstraint " rc JOIN main." TABLE_Class " c ON c.Id = rc.RelationshipClassId WHERE c.SchemaId=?1))"
+            ")) OR "
+        "EXISTS(SELECT 1 FROM main." TABLE_ClassHasBaseClasses " cbc "
+            "JOIN main." TABLE_Class " c ON c.Id = cbc.ClassId "
+            "JOIN main." TABLE_Class " bc ON bc.Id = cbc.BaseClassId "
+            "WHERE c.SchemaId=?1 AND bc.SchemaId=?2) OR "
+        "EXISTS(SELECT 1 FROM main." TABLE_Property " p "
+            "JOIN main." TABLE_Class " c ON c.Id = p.ClassId "
+            "LEFT JOIN main." TABLE_Enumeration " e ON e.Id = p.EnumerationId "
+            "LEFT JOIN main." TABLE_Class " sc ON sc.Id = p.StructClassId "
+            "LEFT JOIN main." TABLE_KindOfQuantity " koq ON koq.Id = p.KindOfQuantityId "
+            "LEFT JOIN main." TABLE_PropertyCategory " pc ON pc.Id = p.CategoryId "
+            "LEFT JOIN main." TABLE_Class " nrc ON nrc.Id = p.NavigationRelationshipClassId "
+            "WHERE c.SchemaId=?1 AND (e.SchemaId=?2 OR sc.SchemaId=?2 OR koq.SchemaId=?2 OR pc.SchemaId=?2 OR nrc.SchemaId=?2)) OR "
+        "EXISTS(SELECT 1 FROM main." TABLE_RelationshipConstraint " rc "
+            "JOIN main." TABLE_Class " rel ON rel.Id = rc.RelationshipClassId "
+            "LEFT JOIN main." TABLE_Class " ac ON ac.Id = rc.AbstractConstraintClassId "
+            "LEFT JOIN main." TABLE_RelationshipConstraintClass " rcc ON rcc.ConstraintId = rc.Id "
+            "LEFT JOIN main." TABLE_Class " cc ON cc.Id = rcc.ClassId "
+            "WHERE rel.SchemaId=?1 AND (ac.SchemaId=?2 OR cc.SchemaId=?2)) OR "
+        "EXISTS(SELECT 1 FROM main." TABLE_Unit " u "
+            "LEFT JOIN main." TABLE_Phenomenon " ph ON ph.Id = u.PhenomenonId "
+            "LEFT JOIN main." TABLE_UnitSystem " us ON us.Id = u.UnitSystemId "
+            "LEFT JOIN main." TABLE_Unit " iu ON iu.Id = u.InvertingUnitId "
+            "WHERE u.SchemaId=?1 AND (ph.SchemaId=?2 OR us.SchemaId=?2 OR iu.SchemaId=?2)) OR "
+        "EXISTS(SELECT 1 FROM main." TABLE_FormatCompositeUnit " fcu "
+            "JOIN main." TABLE_Format " f ON f.Id = fcu.FormatId "
+            "JOIN main." TABLE_Unit " u ON u.Id = fcu.UnitId "
+            "WHERE f.SchemaId=?1 AND u.SchemaId=?2)");
+    if (stmt == nullptr)
+        {
+        LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to prepare statement");
+        return ERROR;
+        }
+
+    if (BE_SQLITE_OK != stmt->BindId(1, schemaId) ||
+        BE_SQLITE_OK != stmt->BindId(2, referencedSchemaId) ||
+        BE_SQLITE_OK != stmt->BindInt(3, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Schema)) ||
+        BE_SQLITE_OK != stmt->BindInt(4, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Class)) ||
+        BE_SQLITE_OK != stmt->BindInt(5, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Property)) ||
+        BE_SQLITE_OK != stmt->BindInt(6, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::SourceRelationshipConstraint)) ||
+        BE_SQLITE_OK != stmt->BindInt(7, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::TargetRelationshipConstraint)))
+        {
+        LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to bind parameters");
+        return ERROR;
+        }
+
+    const DbResult rc = stmt->Step();
+    if (rc == BE_SQLITE_ROW)
+        {
+        hasRefs = true;
+        return SUCCESS;
+        }
+    if (rc == BE_SQLITE_DONE)
+        return SUCCESS;
+
+    LOG.errorv("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - step failed (rc=%d)", (int) rc);
+    return ERROR;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+BentleyStatus SchemaWriter::DeleteSchemaReferences(Context& ctx, SchemaReferenceChanges& referenceChanges, ECSchemaCR oldSchema)
+    {
+    for (size_t i = 0; i < referenceChanges.Count(); i++)
+        {
+        StringChange& change = referenceChanges[i];
+        if (change.GetOpCode() != ECChange::OpCode::Deleted)
+            continue;
+
+        SchemaKey oldRef;
+        if (SchemaKey::ParseSchemaFullName(oldRef, change.GetOld().Value().c_str()) != ECObjectsStatus::Success)
+            {
+            ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0367,
+                "ECSchema Upgrade failed. ECSchema %s: Schema Reference %s: Failed to parse previous ECSchema reference name.", oldSchema.GetFullSchemaName().c_str(), change.GetOld().Value().c_str());
+            return ERROR;
+            }
+
+        ECSchemaId referenceSchemaId = SchemaPersistenceHelper::GetSchemaId(ctx.GetECDb(), DbTableSpace::Main(), oldRef.GetName().c_str(), SchemaLookupMode::ByName);
+        if (!referenceSchemaId.IsValid())
+            continue;
+
+        bool hasDependencies = false;
+        if (SUCCESS != HasSchemaDependenciesOnReferencedSchema(hasDependencies, ctx, oldSchema.GetId(), referenceSchemaId))
+            return ERROR;
+
+        if (hasDependencies)
+            {
+            LOG.warningv("SchemaWriter::DeleteSchemaReferences - Retaining ECSchema reference '%s' on '%s' because persisted schema items still depend on it.",
+                oldRef.GetFullSchemaName().c_str(), oldSchema.GetFullSchemaName().c_str());
+            continue;
+            }
+
+        CachedStatementPtr stmt = ctx.GetCachedStatement("DELETE FROM main." TABLE_SchemaReference " WHERE SchemaId=? AND ReferencedSchemaId=?");
+        if (stmt == nullptr)
+            {
+            LOG.debugv("SchemaWriter::DeleteSchemaReferences - failed to prepare delete statement");
+            return ERROR;
+            }
+
+        if (BE_SQLITE_OK != stmt->BindId(1, oldSchema.GetId()) ||
+            BE_SQLITE_OK != stmt->BindId(2, referenceSchemaId))
+            {
+            LOG.debugv("SchemaWriter::DeleteSchemaReferences - failed to bind delete statement parameters");
+            return ERROR;
+            }
+
+        if (stmt->Step() != BE_SQLITE_DONE)
+            {
+            ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0368,
+                "ECSchema Upgrade failed. ECSchema %s: Schema Reference %s: Failed to remove ECSchema reference.", oldSchema.GetFullSchemaName().c_str(), oldRef.GetFullSchemaName().c_str());
+            return ERROR;
+            }
+        }
+
+    return SUCCESS;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 BentleyStatus SchemaWriter::UpdateSchemaReferences(Context& ctx, SchemaReferenceChanges& referenceChanges, ECSchemaCR oldSchema, ECSchemaCR newSchema)
     {
     for (size_t i = 0; i < referenceChanges.Count(); i++)
@@ -3425,31 +3558,8 @@ BentleyStatus SchemaWriter::UpdateSchemaReferences(Context& ctx, SchemaReference
         StringChange& change = referenceChanges[i];
         if (change.GetOpCode() == ECChange::OpCode::Deleted)
             {
-            SchemaKey oldRef;
-            if (SchemaKey::ParseSchemaFullName(oldRef, change.GetOld().Value().c_str()) != ECObjectsStatus::Success)
-                {
-                ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0367,
-                    "ECSchema Upgrade failed. ECSchema %s: Schema Reference %s: Failed to parse previous ECSchema reference name.", oldSchema.GetFullSchemaName().c_str(), change.GetOld().Value().c_str());
-                return ERROR;
-                }
-
-            ECSchemaId referenceSchemaId = SchemaPersistenceHelper::GetSchemaId(ctx.GetECDb(), DbTableSpace::Main(), oldRef.GetName().c_str(), SchemaLookupMode::ByName);
-            Statement stmt;
-            if (stmt.Prepare(ctx.GetECDb(), "DELETE FROM main." TABLE_SchemaReference " WHERE SchemaId=? AND ReferencedSchemaId=?") != BE_SQLITE_OK)
-                {
-                LOG.debugv("SchemaWriter::UpdateSchemaReferences - failed to prepare delete statement");
-                return ERROR;
-                }
-
-            stmt.BindId(1, oldSchema.GetId());
-            stmt.BindId(2, referenceSchemaId);
-
-            if (stmt.Step() != BE_SQLITE_DONE)
-                {
-                ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0368,
-                    "ECSchema Upgrade failed. ECSchema %s: Schema Reference %s: Failed to remove ECSchema reference.", oldSchema.GetFullSchemaName().c_str(), oldRef.GetFullSchemaName().c_str());
-                return ERROR;
-                }
+            // Deletions are deferred to DeleteSchemaReferences after classes and custom attributes are updated.
+            continue;
             }
         else if (change.GetOpCode() == ECChange::OpCode::Modified)
             {
@@ -3739,11 +3849,21 @@ BentleyStatus SchemaWriter::DeleteInstances(Context& ctx, ECClassCR deletedClass
         return ERROR;
         }
 
-    if (BE_SQLITE_DONE != stmt.Step())
+    const DbResult stepResult = stmt.Step();
+    if (BE_SQLITE_DONE != stepResult)
         {
-        ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0382,
-            "ECSchema Upgrade failed. ECSchema %s: Deleting ECClass '%s' failed. Failed to delete existing instances for the class.",
-            deletedClass.GetSchema().GetFullSchemaName().c_str(), deletedClass.GetName().c_str());
+        if (stepResult == BE_SQLITE_CONSTRAINT_FOREIGNKEY)
+            {
+            ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0382,
+                "ECSchema Upgrade failed. ECSchema %s: Deleting ECClass '%s' failed because existing instances are still referenced by foreign key constraints (e.g., child elements, aspects, or relationships). Delete those instances and their dependents before deleting the class.",
+                deletedClass.GetSchema().GetFullSchemaName().c_str(), deletedClass.GetName().c_str());
+            }
+        else
+            {
+            ctx.Issues().ReportV(IssueSeverity::Error, IssueCategory::BusinessProperties, IssueType::ECDbIssue, ECDbIssueId::ECDb_0382,
+                "ECSchema Upgrade failed. ECSchema %s: Deleting ECClass '%s' failed. Failed to delete existing instances for the class.",
+                deletedClass.GetSchema().GetFullSchemaName().c_str(), deletedClass.GetName().c_str());
+            }
         return ERROR;
         }
 
@@ -3893,7 +4013,7 @@ BentleyStatus SchemaWriter::DeleteProperty(Context& ctx, PropertyChange& propert
                     }
 
                 Utf8String ecsql;
-                ecsql.Sprintf("UPDATE %s SET [%s]=NULL", ecClass.GetECSqlName().c_str(), deletedProperty.GetName().c_str());
+                ecsql.Sprintf("UPDATE %s SET [%s]=NULL ECSQLOPTIONS %s", ecClass.GetECSqlName().c_str(), deletedProperty.GetName().c_str(), OptionsExp::READONLYPROPERTIESAREUPDATABLE_OPTION);
                 ECSqlStatement stmt;
                 if (ECSqlStatus::Success != stmt.Prepare(ctx.GetECDb(), ecsql.c_str(), ctx.GetECDb().GetImpl().GetSettingsManager().GetCrudWriteToken()) ||
                     BE_SQLITE_DONE != stmt.Step())
@@ -5657,6 +5777,12 @@ BentleyStatus SchemaWriter::UpdateSchema(Context& ctx, SchemaChange& schemaChang
     if (SUCCESS != UpdateCustomAttributes(ctx, SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Schema, schemaId, schemaChange.CustomAttributes(), oldSchema, newSchema))
         {
         LOG.debugv("SchemaWriter::UpdateSchema - failed to UpdateCustomAttributes for %s", newSchema.GetFullSchemaName().c_str());
+        }
+
+    if (SUCCESS != DeleteSchemaReferences(ctx, schemaChange.References(), oldSchema))
+        {
+        LOG.debugv("SchemaWriter::UpdateSchema - failed to DeleteSchemaReferences for %s", newSchema.GetFullSchemaName().c_str());
+        return ERROR;
         }
 
     return SUCCESS;

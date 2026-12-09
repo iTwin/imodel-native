@@ -2582,7 +2582,22 @@ BentleyStatus SchemaReader::LoadCAFromDb(ECN::IECCustomAttributeContainerR caCon
         if (InstanceReadStatus::Success != IECInstance::ReadFromXmlString(deserializedCa, caXml, *readContext))
             return ERROR;
         BeAssert(deserializedCa != nullptr);
-        caConstainer.SetCustomAttribute(*deserializedCa);
+
+        ECSchemaCP containerSchema = caConstainer.GetContainerSchema();
+        if (containerSchema != nullptr && containerSchema != &caClass->GetSchema() && !ECSchema::IsSchemaReferenced(*containerSchema, caClass->GetSchema()))
+            {
+            LOG.warningv("SchemaReader::LoadCAFromDb - Skipping custom attribute '%s' on '%s' because ECSchema '%s' does not reference ECSchema '%s'.",
+                caClass->GetFullName(), caConstainer.GetContainerName().c_str(),
+                containerSchema->GetFullSchemaName().c_str(), caClass->GetSchema().GetFullSchemaName().c_str());
+            continue;
+            }
+
+        const ECObjectsStatus setStatus = caConstainer.SetCustomAttribute(*deserializedCa);
+        if (ECObjectsStatus::Success != setStatus)
+            {
+            LOG.warningv("SchemaReader::LoadCAFromDb - Failed to apply custom attribute '%s' to '%s' (status=%d).",
+                caClass->GetFullName(), caConstainer.GetContainerName().c_str(), (int) setStatus);
+            }
         }
 
     return SUCCESS;
