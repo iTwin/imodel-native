@@ -283,8 +283,8 @@ void EXP_LVL9 CStrmerS (struct cs_Csprm_ *csprm)
 	double nTerm4;
 	double tmp1;
 
-	double test_ll [3] = {0.0, 0.0, 0.0};
-	double test_xy [3] = {0.0, 0.0, 0.0};
+	double test_ll [2];
+	double test_xy [2];
 
 	trmer = &csprm->proj_prms.trmer;
 

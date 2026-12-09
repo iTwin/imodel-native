@@ -212,7 +212,7 @@ void CSinsertFullWktName (struct cs_Csdef_* csDefPtr,const char* fullWktName)
 	{
 		// Normal case, 99.999% of the time.
 		CS_stncp (csDefPtr->desc_nm,fullWktName,sizeof (csDefPtr->desc_nm));
-		csDefPtr->desc_nm [sizeof (csDefPtr->desc_nm) - 1] = '\0';
+		csDefPtr->desc_nm [sizeof (csDefPtr->desc_nm)] = '\0';
 	}
 	else
 	{
