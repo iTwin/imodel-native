@@ -155,6 +155,7 @@ public:
     ECDb const* GetECDb() const;
 
     BentleyStatus GetTableName(Utf8StringR tableName) const;
+    BentleyStatus GetExclusiveRootClassId(ECClassId& classId) const;
     BentleyStatus GetOpcode(DbOpcode& opcode) const;
     int GetColumnCount(Stage stage) const;
 

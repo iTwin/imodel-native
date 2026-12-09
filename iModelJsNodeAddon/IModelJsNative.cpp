@@ -5660,6 +5660,13 @@ private:
         metadata.Set("opCode", Napi::Number::New(env, static_cast<int>(opcode)));
         metadata.Set("isIndirectChange", Napi::Boolean::New(env, isIndirectChange));
         metadata.Set("isECTable", Napi::Boolean::New(env, isECTable));
+        if (isECTable && (m_reader.GetColumnCount(Changes::Change::Stage::Old) > 0 || m_reader.GetColumnCount(Changes::Change::Stage::New) > 0)) {
+            ECClassId rootClassId;
+            if (m_reader.GetExclusiveRootClassId(rootClassId) != SUCCESS)
+                THROW_JS_IMODEL_NATIVE_EXCEPTION(env, "Failed to get exclusive root class ID", IModelJsNativeErrorKey::ChangesetError);
+            if (rootClassId.IsValid())
+                metadata.Set("exclusiveRootClassId", Napi::String::New(env, rootClassId.ToHexStr().c_str()));
+        }
         return metadata;
         }
 

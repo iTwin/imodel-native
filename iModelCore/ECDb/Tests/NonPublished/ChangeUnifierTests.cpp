@@ -291,12 +291,50 @@ TEST_F(ChangeUnifierTests, JoinedTable_InsertMergesRowsFromAllTables)
     BeJsConst meta = inst["$meta"];
     EXPECT_FALSE(meta["isIndirectChange"].asBool(true));
     EXPECT_STREQ(ExpectedInstanceKey(key.GetInstanceId(), ClassId("JChild")).c_str(), meta["instanceKey"].asString().c_str());
+    EXPECT_STREQ(ClassId("JBase").ToHexStr().c_str(), meta["exclusiveRootClassId"].asString().c_str());
     ASSERT_EQ(2u, meta["changeIndexes"].size());
     EXPECT_EQ(1, meta["changeIndexes"][0u].asInt());
     EXPECT_EQ(2, meta["changeIndexes"][1u].asInt());
     auto fetched = StringArray(meta["changeFetchedPropNames"]);
     for (Utf8CP name : {"ECInstanceId", "BaseCode", "P", "Q"})
         EXPECT_NE(fetched.end(), std::find(fetched.begin(), fetched.end(), Utf8String(name))) << name;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ChangeUnifierTests, ReaderExclusiveRootClassForAllTableTypes)
+    {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("cu_reader_root.ecdb", SchemaItem(GetSchema())));
+    BeFileName cs = Capture("cu_reader_root.changeset", [&] {
+        Insert("INSERT INTO tu.JChild(BaseCode, P, Q) VALUES('base', 7, 'q')");
+        Insert("INSERT INTO tu.BigThing(A, B, C, D, E) VALUES('a', 'b', 'c', 'd', 'e')");
+        Insert("INSERT INTO tu.Gadget(Name) VALUES('gadget')");
+    });
+
+    ChangesetReader reader;
+    ECClassId root;
+    EXPECT_EQ(ERROR, reader.GetExclusiveRootClassId(root));
+    ASSERT_EQ(BE_SQLITE_OK, reader.OpenChangesetFile(m_ecdb, cs.GetNameUtf8(), false, ChangesetReader::PropertyFilter::InstanceKey));
+    std::map<Utf8String, ECClassId> expected = {
+        {"tu_JBase", ClassId("JBase")}, {"tu_JChild", ClassId("JBase")},
+        {"tu_Entity", ClassId("Entity")}, {"tu_Entity_Overflow", ClassId("Entity")},
+        {"tu_Gadget", ClassId("Gadget")},
+    };
+    DbResult result;
+    while ((result = reader.Step()) == BE_SQLITE_ROW) {
+        Utf8String table;
+        ASSERT_EQ(SUCCESS, reader.GetTableName(table));
+        auto it = expected.find(table);
+        ASSERT_NE(expected.end(), it) << table.c_str();
+        ASSERT_EQ(SUCCESS, reader.GetExclusiveRootClassId(root));
+        EXPECT_EQ(it->second, root) << table.c_str();
+        expected.erase(it);
+    }
+    EXPECT_EQ(BE_SQLITE_DONE, result);
+    EXPECT_TRUE(expected.empty());
+    EXPECT_EQ(ERROR, reader.GetExclusiveRootClassId(root));
+    EXPECT_EQ(SUCCESS, reader.Close());
     }
 
 //---------------------------------------------------------------------------------------

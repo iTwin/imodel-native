@@ -74,6 +74,13 @@ BentleyStatus ChangesetReader::GetOpcode(DbOpcode& opcode) const {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+BentleyStatus ChangesetReader::GetExclusiveRootClassId(ECClassId& classId) const {
+    return m_innerReader->GetExclusiveRootClassId(classId);
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 IECSqlValue const& ChangesetReader::GetValue(Stage stage, int columnIndex) const {
     return m_innerReader->GetValue(stage, columnIndex);
 }

@@ -611,6 +611,32 @@ BentleyStatus PreparedChangesetReader::GetTableName(Utf8StringR tableName) const
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+BentleyStatus PreparedChangesetReader::GetExclusiveRootClassId(ECClassId& classId) const {
+    classId.Invalidate();
+    if (!IsStepped()) {
+        LOG.errorv("Attempting to get the exclusive root class from a ChangesetReader that is not positioned on a row.");
+        return ERROR;
+    }
+
+    Utf8StringCR tableName = m_iterator.GetCurrentChange().GetTableName();
+    DbTable const* table = m_ecdb->Schemas().Main().GetDbSchema().FindTable(tableName);
+    if (table == nullptr) {
+        LOG.errorv("Cannot resolve exclusive root class: table '%s' is not an EC table.", tableName.c_str());
+        return ERROR;
+    }
+    while (table->GetLinkNode().GetParent() != nullptr)
+        table = &table->GetLinkNode().GetParent()->GetTable();
+    if (!table->HasExclusiveRootECClass()) {
+        LOG.warningv("Cannot resolve exclusive root class: primary table '%s' has no exclusive root class.", table->GetName().c_str());
+        return SUCCESS;
+    }
+    classId = table->GetExclusiveRootECClassId();
+    return SUCCESS;
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 BentleyStatus PreparedChangesetReader::GetOpcode(DbOpcode& opcode) const {
     if(!IsStepped()) {
         LOG.errorv("Attempting to get opcode from a ChangesetReader that is either not open or not stepped or has finished stepping and has reached the end.");

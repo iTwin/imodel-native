@@ -1783,6 +1783,7 @@ export declare namespace IModelJsNative {
     opCode: DbOpcode;
     isIndirectChange: boolean;
     isECTable: boolean;
+    exclusiveRootClassId?: Id64String;
   }
   interface ChangesetRowData {
     metadata: ChangesetRowMetadata;
@@ -1823,6 +1824,7 @@ export declare namespace IModelJsNative {
     stage: "Old" | "New";
     changeIndexes: number[];        // same meaning as today's $meta.changeIndexes
     instanceKey: string;            // "<hex ECInstanceId>-<hex ECClassId>", same format as ChangesetRowValue.key
+    exclusiveRootClassId?: Id64String;
     changeFetchedPropNames: string[]; // union across contributing rows, first-seen order
     isIndirectChange: boolean;
   }

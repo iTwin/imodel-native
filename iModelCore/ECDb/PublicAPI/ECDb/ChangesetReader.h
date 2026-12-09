@@ -99,6 +99,12 @@ public:
     //! @return SUCCESS on success, or ERROR if the reader is not positioned on a valid row.
     ECDB_EXPORT BentleyStatus GetTableName(Utf8StringR tableName) const;
 
+    //! Gets the exclusive root class of the primary table for the current EC table row.
+    //! Joined and overflow tables are resolved to their primary table.
+    //! @param[out] classId Receives the class id, or an invalid id if the primary table has no exclusive root.
+    //! @return SUCCESS on success, or ERROR if the reader is not positioned on an EC table row.
+    ECDB_EXPORT BentleyStatus GetExclusiveRootClassId(ECN::ECClassId& classId) const;
+
     //! Gets the DML opcode (Insert, Update, or Delete) of the current change row.
     //! @param[out] opcode Receives the opcode for the current row.
     //! @return SUCCESS on success, or ERROR if the reader is not positioned on a valid row.

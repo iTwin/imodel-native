@@ -208,7 +208,7 @@ void WriteRecord(std::vector<Byte>& out, KeyedEntry const& record) {
     size_t lenPos = out.size();
     ByteWriter::PutFixed32(out, 0);
     size_t start = out.size();
-    ByteWriter::PutFixed64(out, key.m_rootClassId);
+    ByteWriter::PutFixed64(out, key.m_mergeClassId);
     ByteWriter::PutFixed64(out, key.m_instanceId);
     ByteWriter::PutByte(out, key.m_stage);
     ByteWriter::PutFixed64(out, entry.m_classId);
@@ -239,7 +239,7 @@ BentleyStatus ReadRecord(Byte const* data, size_t size, KeyedEntry& record) {
     ByteReader reader(data, size);
     UnifiedKey& key = record.first;
     UnifiedEntry& entry = record.second;
-    key.m_rootClassId = reader.GetFixed64();
+    key.m_mergeClassId = reader.GetFixed64();
     key.m_instanceId = reader.GetFixed64();
     key.m_stage = reader.GetByte();
     entry.m_classId = reader.GetFixed64();

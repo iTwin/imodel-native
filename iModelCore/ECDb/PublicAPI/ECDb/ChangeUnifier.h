@@ -100,6 +100,7 @@ public:
     //! @remarks The first call finalizes the merge (sort and k-way merge of spilled runs). After that, AppendFrom fails.
     //! The instance contains the rendered property values plus a "$meta" object with the members
     //! tables, op, stage, changeIndexes, instanceKey, changeFetchedPropNames and isIndirectChange.
+    //! exclusiveRootClassId is also present when the primary table's exclusive root is available.
     //! @return BE_SQLITE_ROW if an instance was written, BE_SQLITE_DONE when all instances were returned,
     //! BE_SQLITE_MISUSE after Close() or after a previous failure, or an error code.
     ECDB_EXPORT DbResult Step(IInstanceWriter& writer);

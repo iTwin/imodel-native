@@ -39,7 +39,8 @@ private:
     enum class State { Appending, Stepping, Failed };
 
     struct TableInfo final {
-        uint64_t m_rootClassId = 0;
+        uint64_t m_mergeClassId = 0; //!< Primary root, or current table's root as a fallback; 0 means use the row's class.
+        uint64_t m_primaryRootClassId = 0; //!< Primary table's exclusive root, or 0 if unavailable.
         bool m_isOverflow = false;
     };
 
@@ -51,7 +52,7 @@ private:
     Utf8String m_lastError;
 
     //! Strings written for every instance, interned first so their ids are constants. Id 0 means "not interned".
-    struct Fixed final { enum : uint32_t { Meta = 1, Tables, Op, Stage, ChangeIndexes, InstanceKey, FetchedNames, IsIndirect, Inserted, Updated, Deleted, Old, New }; };
+    struct Fixed final { enum : uint32_t { Meta = 1, Tables, Op, Stage, ChangeIndexes, InstanceKey, FetchedNames, IsIndirect, Inserted, Updated, Deleted, Old, New, ExclusiveRootClassId }; };
 
     // interned strings, retained for the lifetime of the unifier (spill records reference them by id)
     std::vector<Utf8String> m_strings;
@@ -94,7 +95,7 @@ private:
         return m_keepProps.empty() || m_keepProps.find(propName) != m_keepProps.end();
     }
 
-    TableInfo const* GetTableInfo(ECDbCR ecdb, Utf8StringCR tableName, Utf8StringR err) {
+    TableInfo const* GetTableInfo(ChangesetReader const& reader, ECDbCR ecdb, Utf8StringCR tableName, Utf8StringR err) {
         auto it = m_tableCache.find(tableName);
         if (it != m_tableCache.end())
             return &it->second;
@@ -106,17 +107,18 @@ private:
         }
         TableInfo info;
         info.m_isOverflow = table->GetType() == DbTable::Type::Overflow;
-        DbTable const* primary = table;
-        while (primary->GetLinkNode().GetParent() != nullptr)
-            primary = &primary->GetLinkNode().GetParent()->GetTable();
-        if (primary->HasExclusiveRootECClass())
-            info.m_rootClassId = primary->GetExclusiveRootECClassId().GetValue();
-        else if (table->HasExclusiveRootECClass()) {
-            LOG.warningv("ChangeUnifier: primary table '%s' of '%s' has no exclusive root class. Using the root class of '%s'.", primary->GetName().c_str(), tableName.c_str(), tableName.c_str());
-            info.m_rootClassId = table->GetExclusiveRootECClassId().GetValue();
+        ECClassId primaryRootClassId;
+        if (SUCCESS != reader.GetExclusiveRootClassId(primaryRootClassId)) {
+            err.Sprintf("ChangeUnifier: failed to find the primary table's exclusive root class for '%s'.", tableName.c_str());
+            return nullptr;
+        }
+        if (primaryRootClassId.IsValid()) {
+            info.m_mergeClassId = info.m_primaryRootClassId = primaryRootClassId.GetValue();
+        } else if (table->HasExclusiveRootECClass()) {
+            LOG.warningv("ChangeUnifier: primary table of '%s' has no exclusive root class. Using the root class of '%s'.", tableName.c_str(), tableName.c_str());
+            info.m_mergeClassId = table->GetExclusiveRootECClassId().GetValue();
         } else {
             LOG.warningv("ChangeUnifier: table '%s' has no exclusive root class. Using the class id of each row as merge key.", tableName.c_str());
-            info.m_rootClassId = 0;
         }
         return &m_tableCache.insert(std::make_pair(tableName, info)).first->second;
     }
@@ -337,6 +339,22 @@ private:
         instanceKey[length++] = '-';
         ECClassId(entry.m_classId).ToString(instanceKey + length, BeInt64Id::UseHex::Yes);
         out.String(instanceKey, strlen(instanceKey), 0);
+        // A fallback merge class must not be reported as a primary root, even if another table
+        // with that primary root contributed to the same entry.
+        bool hasPrimaryRoot = key.m_mergeClassId != 0 && !entry.m_tables.empty();
+        for (uint32_t tableId : entry.m_tables) {
+            auto table = m_tableCache.find(m_strings[tableId]);
+            if (table == m_tableCache.end() || table->second.m_primaryRootClassId != key.m_mergeClassId) {
+                hasPrimaryRoot = false;
+                break;
+            }
+        }
+        if (hasPrimaryRoot) {
+            WriteKey(out, Fixed::ExclusiveRootClassId);
+            Utf8Char rootClassId[BeInt64Id::ID_STRINGBUFFER_LENGTH];
+            ECClassId(key.m_mergeClassId).ToString(rootClassId, BeInt64Id::UseHex::Yes);
+            out.String(rootClassId, strlen(rootClassId), 0);
+        }
         WriteKey(out, Fixed::FetchedNames);
         out.StartArray();
         for (uint32_t nameId : entry.m_fetchedNames)
@@ -352,7 +370,7 @@ private:
 public:
     explicit ChangeUnifierImpl(ChangeUnifier::Options const& options) : m_memoryBudgetBytes(options.m_memoryBudgetBytes) {
         static Utf8CP const s_fixedStrings[] = {"$meta", "tables", "op", "stage", "changeIndexes", "instanceKey", "changeFetchedPropNames",
-            "isIndirectChange", "Inserted", "Updated", "Deleted", "Old", "New"};
+            "isIndirectChange", "Inserted", "Updated", "Deleted", "Old", "New", "exclusiveRootClassId"};
         m_strings.emplace_back(); // id 0 is never handed out
         for (Utf8CP str : s_fixedStrings)
             Intern(str);
@@ -393,10 +411,10 @@ public:
             return Fail(BE_SQLITE_ERROR, "ChangeUnifier: failed to get change fetched property names.");
 
         Utf8String err;
-        TableInfo const* tableInfo = GetTableInfo(*m_ecdb, tableName, err);
+        TableInfo const* tableInfo = GetTableInfo(reader, *m_ecdb, tableName, err);
         if (tableInfo == nullptr)
             return Fail(BE_SQLITE_ERROR, err);
-        const uint64_t rootClassId = tableInfo->m_rootClassId;
+        const uint64_t mergeClassId = tableInfo->m_mergeClassId;
 
         // metadata shared by the Old and New stage of the row
         UnifiedEntry rowEntry;
@@ -416,7 +434,7 @@ public:
             UnifiedEntry entry = rowEntry;
             if (SUCCESS != ReadStageValues(reader, stage, adaptor, key, entry, err))
                 return Fail(BE_SQLITE_ERROR, err);
-            key.m_rootClassId = rootClassId != 0 ? rootClassId : entry.m_classId;
+            key.m_mergeClassId = mergeClassId != 0 ? mergeClassId : entry.m_classId;
             EnsureAncestors(*m_ecdb, entry.m_classId);
             AddEntry(key, std::move(entry));
             if (m_memoryBudgetBytes > 0 && m_estimatedBytes + m_entries.GetMemoryBytes() > m_memoryBudgetBytes) {
