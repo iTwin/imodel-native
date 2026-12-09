@@ -59,6 +59,64 @@ struct InstanceWriterFixture : ECDbTestFixture {
     }
 };
 
+TEST_F(InstanceWriterFixture, GeometryStreamBase64RoundTrip) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECEntityClass typeName="P">
+            <ECProperty propertyName="GeometryStream" typeName="binary" extendedTypeName="GeometryStream" />
+            <ECProperty propertyName="Label" typeName="string" />
+        </ECEntityClass>
+    </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    const bvector<Byte> first = {0, 1, 2, 3, 0, 255, 128, 42};
+    const bvector<Byte> second = {42, 42, 42, 42, 42, 0, 17};
+    BeJsDocument doc;
+    doc["className"] = "TestSchema.P";
+    doc["geometryStream"].SetBinary(first);
+    ECInstanceKey key;
+    InstanceWriter::InsertOptions insertOptions;
+    insertOptions.UseJsNames(true);
+    ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, insertOptions, key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+
+    const auto checkStream = [&](bvector<Byte> const& expected) {
+        m_ecdb.GetInstanceReader().Reset();
+        auto json = ReadInstance(m_ecdb, key, true);
+        ASSERT_TRUE(json.has_value());
+        BeJsDocument result;
+        result.Parse(*json);
+        bvector<Byte> actual;
+        ASSERT_EQ(SUCCESS, result["geometryStream"].GetBinary(actual));
+        EXPECT_EQ(expected, actual);
+    };
+    checkStream(first);
+
+    doc["id"] = key.GetInstanceId().ToHexStr().c_str();
+    doc["geometryStream"].SetBinary(second);
+    InstanceWriter::UpdateOptions updateOptions;
+    updateOptions.UseJsNames(true);
+    ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, doc, updateOptions)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    checkStream(second);
+
+    BeJsDocument incremental;
+    incremental["className"] = "TestSchema.P";
+    incremental["id"] = key.GetInstanceId().ToHexStr().c_str();
+    incremental["label"] = "updated";
+    updateOptions.UseIncrementalUpdate(true);
+    ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, incremental, updateOptions)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    checkStream(second);
+    m_ecdb.GetInstanceReader().Reset();
+    auto updated = ReadInstance(m_ecdb, key, true);
+    ASSERT_TRUE(updated.has_value());
+    BeJsDocument updatedDoc;
+    updatedDoc.Parse(*updated);
+    EXPECT_STREQ("updated", updatedDoc["label"].asCString());
+
+    doc["geometryStream"] = "not binary";
+    EXPECT_EQ(BE_SQLITE_ERROR, UpdateInstance(m_ecdb, doc, updateOptions));
+    EXPECT_NE(Utf8String::npos, m_ecdb.GetInstanceWriter().GetLastError().find("Expected binary/base64 for geomstream property"));
+    checkStream(second);
+}
+
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
