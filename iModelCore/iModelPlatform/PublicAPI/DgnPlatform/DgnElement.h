@@ -138,10 +138,10 @@ enum class BulkCloneDeferReason : int
     ReferenceNotMapped     = 5,  //!< A navigation property (other than Model and CodeSpec), such as Parent, CodeScope or Category, refers to an unmapped element.
     DeferredClass          = 6,  //!< The source element's class is, or derives from, a class in BulkCloneElementsOptions::deferredClassIds.
     FederationGuidInTarget = 7,  //!< The target already has an element with the source element's FederationGuid.
-    CodeInTarget           = 8,  //!< The insert failed because the target already has an element with the cloned element's code.
+    CodeInTarget           = 8,  //!< The target already has an element with the cloned element's code. This is checked before inserting, so no element id is used up.
     HasAspects             = 9,  //!< The source element owns aspects and BulkCloneElementsOptions::aspects is Defer.
     CloneFailed            = 10, //!< The source element could not be cloned, e.g. because its class is not in the target.
-    InsertFailed           = 11, //!< The insert failed without writing anything.
+    InsertFailed           = 11, //!< The insert failed without writing anything. The element id the insert took is not reused.
     };
 
 //=======================================================================================

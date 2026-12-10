@@ -336,6 +336,13 @@ public:
                 continue;
                 }
 
+            // Insert takes an element id before the code's uniqueness is enforced, so check the code first to avoid using up an id.
+            if (m_targetDb.Elements().QueryElementIdByCode(clone->GetCode()).IsValid())
+                {
+                defer(sourceId, BulkCloneDeferReason::CodeInTarget, DgnDbStatus::DuplicateCode);
+                continue;
+                }
+
             // DgnElement::_CopyFrom does not copy the FederationGuid. Like IModelDb.Elements.insertElement, give the clone a new one if the source has none.
             BeGuid federationGuid = source->GetFederationGuid();
             clone->SetFederationGuid(federationGuid.IsValid() ? federationGuid : BeGuid(true));

@@ -1903,10 +1903,11 @@ export declare namespace IModelJsNative {
    *   refers to an element that is not mapped. This includes a child of a deferred parent.
    * - `deferredClass`: the source element's class is, or derives from, one of [[BulkCloneElementsOptions.deferredClassIds]].
    * - `federationGuidInTarget`: the target already has an element with the source element's FederationGuid.
-   * - `codeInTarget`: the target already has an element with the cloned element's code.
+   * - `codeInTarget`: the target already has an element with the cloned element's code. This is checked before inserting, so no
+   *   element id is used up.
    * - `hasAspects`: the source element owns aspects and [[BulkCloneElementsOptions.aspects]] is `"defer"`.
    * - `cloneFailed`: the source element could not be cloned, for example because its class is not in the target.
-   * - `insertFailed`: inserting the clone failed without changing the target.
+   * - `insertFailed`: inserting the clone failed without changing the target, other than using up the element id the insert took.
    */
   type BulkCloneDeferReason = "notFound" | "alreadyMapped" | "repositoryModel" | "modelNotMapped" | "codeSpecNotMapped" | "referenceNotMapped"
     | "deferredClass" | "federationGuidInTarget" | "codeInTarget" | "hasAspects" | "cloneFailed" | "insertFailed";
