@@ -859,8 +859,17 @@ TEST_F(BulkCloneTest, DefersElementsItCannotCopy)
     for (DgnElementId id : sourceIds)
         ASSERT_TRUE(id.IsValid());
 
-    BulkCloneElementsResult result = m_context->BulkCloneElements(sourceIds, BulkCloneElementsOptions());
+    // Only okId is inserted. Attempting to insert the others, even ones that then fail, would use up target element ids.
+    int insertCount = 0;
+    BulkCloneElementsOptions opts;
+    opts.insertElement = [&insertCount](DgnElementR clone, DgnDbStatus& status)
+        {
+        ++insertCount;
+        return clone.Insert(&status);
+        };
+    BulkCloneElementsResult result = m_context->BulkCloneElements(sourceIds, opts);
     ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(1, insertCount);
     ASSERT_EQ(1u, result.inserted.size());
     EXPECT_EQ(okId, result.inserted[0].first);
     EXPECT_EQ(sourceIds.size() - 1, result.deferred.size());
