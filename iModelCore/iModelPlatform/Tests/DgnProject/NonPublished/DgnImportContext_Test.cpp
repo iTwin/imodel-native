@@ -690,3 +690,280 @@ TEST_F(ImportTest, ImportMaterialCopiesTextureWhenNoTextureRemappingIsSeeded)
     destDb->SaveChanges();
 }
 
+
+//=======================================================================================
+// Source and target DgnDbs for the DgnImportContext::BulkCloneElements tests. The source model, the first spatial
+// category and the null CodeSpec are mapped, so a plain TestElement in the source model can be cloned.
+// @bsiclass
+//=======================================================================================
+struct BulkCloneTest : ImportTest
+{
+    DgnDbPtr m_targetDb;
+    PhysicalModelPtr m_sourceModel;
+    PhysicalModelPtr m_targetModel;
+    DgnCategoryId m_sourceCategoryId;
+    std::unique_ptr<DgnImportContext> m_context;
+
+    void SetUpDbs()
+        {
+        SetupSeedProject();
+        m_sourceModel = DgnDbTestUtils::InsertPhysicalModel(*m_db, "SourceModel");
+        m_sourceCategoryId = DgnDbTestUtils::GetFirstSpatialCategoryId(*m_db);
+
+        m_targetDb = openCopyOfDb(L"BulkCloneTarget.bim");
+        ASSERT_TRUE(m_targetDb.IsValid());
+        // Make the target's new element ids differ from the source's.
+        for (int i = 0; i < 8; ++i)
+            ASSERT_TRUE(DgnDbTestUtils::InsertSpatialCategory(*m_targetDb, Utf8PrintfString("Unrelated%d", i).c_str(), ColorDef(7, 8, 9, 10)).IsValid());
+        m_targetModel = DgnDbTestUtils::InsertPhysicalModel(*m_targetDb, "TargetModel");
+
+        m_context = std::make_unique<DgnImportContext>(*m_db, *m_targetDb);
+        m_context->AddModelId(m_sourceModel->GetModelId(), m_targetModel->GetModelId());
+        m_context->AddElementId(m_sourceCategoryId, DgnDbTestUtils::GetFirstSpatialCategoryId(*m_targetDb));
+        m_context->AddCodeSpecId(CodeSpec::GetNullCodeSpecId(), CodeSpec::GetNullCodeSpecId());
+        }
+
+    DgnElementId InsertSourceElement(DgnModelId modelId = DgnModelId(), DgnCategoryId categoryId = DgnCategoryId(), DgnCode const& code = DgnCode(), BeGuid federationGuid = BeGuid(true), DgnElementId parentId = DgnElementId(), bool withAspect = false)
+        {
+        TestElementPtr el = TestElement::Create(*m_db, modelId.IsValid() ? modelId : m_sourceModel->GetModelId(), categoryId.IsValid() ? categoryId : m_sourceCategoryId, code);
+        el->SetFederationGuid(federationGuid);
+        if (parentId.IsValid())
+            el->SetParentId(parentId, m_db->Schemas().GetClassId(BIS_ECSCHEMA_NAME, BIS_REL_ElementOwnsChildElements));
+        if (withAspect)
+            DgnElement::MultiAspect::AddAspect(*el, *TestMultiAspect::Create("aspect"));
+        DgnElementCPtr inserted = el->Insert();
+        return inserted.IsValid() ? inserted->GetElementId() : DgnElementId();
+        }
+
+    static BulkCloneDeferredElement const* FindDeferred(BulkCloneElementsResult const& result, DgnElementId sourceId)
+        {
+        for (auto const& deferred : result.deferred)
+            {
+            if (deferred.sourceId == sourceId)
+                return &deferred;
+            }
+        return nullptr;
+        }
+
+    static void ExpectDeferred(BulkCloneElementsResult const& result, DgnElementId sourceId, BulkCloneDeferReason reason)
+        {
+        BulkCloneDeferredElement const* deferred = FindDeferred(result, sourceId);
+        ASSERT_TRUE(nullptr != deferred) << sourceId.ToHexStr().c_str() << " should be deferred";
+        EXPECT_EQ((int) reason, (int) deferred->reason) << sourceId.ToHexStr().c_str();
+        }
+
+    int CountTargetAspects(DgnElementId targetId)
+        {
+        CachedStatementPtr stmt = m_targetDb->GetCachedStatement("SELECT COUNT(*) FROM " BIS_TABLE(BIS_CLASS_ElementMultiAspect) " WHERE ElementId=?");
+        stmt->BindId(1, targetId);
+        return BE_SQLITE_ROW == stmt->Step() ? stmt->GetValueInt(0) : -1;
+        }
+};
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, InsertsAndMapsElements)
+    {
+    SetUpDbs();
+    CodeSpecPtr codeSpec = CodeSpec::CreateRepositorySpec(*m_db, "BulkCloneSpec");
+    ASSERT_EQ(DgnDbStatus::Success, codeSpec->Insert());
+    m_context->RemapCodeSpecId(codeSpec->GetCodeSpecId());
+
+    BeGuid guid(true);
+    DgnElementId parentId = InsertSourceElement(DgnModelId(), DgnCategoryId(), codeSpec->CreateRepositoryScopedCode("Parent", m_db->m_codeValueBehavior), guid);
+    DgnElementId childId = InsertSourceElement(DgnModelId(), DgnCategoryId(), DgnCode(), BeGuid(true), parentId);
+    DgnElementId noGuidId = InsertSourceElement(DgnModelId(), DgnCategoryId(), DgnCode(), BeGuid());
+    ASSERT_TRUE(parentId.IsValid() && childId.IsValid() && noGuidId.IsValid());
+
+    int insertCount = 0;
+    BulkCloneElementsOptions opts;
+    opts.insertElement = [&insertCount](DgnElementR clone, DgnDbStatus& status)
+        {
+        ++insertCount;
+        return clone.Insert(&status);
+        };
+    BulkCloneElementsResult result = m_context->BulkCloneElements({parentId, childId, noGuidId}, opts);
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(0u, result.deferred.size());
+    EXPECT_EQ(3, insertCount);
+    ASSERT_EQ(3u, result.inserted.size());
+    EXPECT_EQ(parentId, result.inserted[0].first);
+    EXPECT_EQ(childId, result.inserted[1].first);
+    EXPECT_EQ(noGuidId, result.inserted[2].first);
+    for (auto const& pair : result.inserted)
+        EXPECT_EQ(pair.second, m_context->FindElementId(pair.first));
+
+    DgnElementCPtr targetParent = m_targetDb->Elements().GetElement(result.inserted[0].second);
+    ASSERT_TRUE(targetParent.IsValid());
+    EXPECT_EQ(m_targetModel->GetModelId(), targetParent->GetModelId());
+    EXPECT_TRUE(guid == targetParent->GetFederationGuid());
+    EXPECT_STREQ("Parent", targetParent->GetCode().GetValueUtf8CP());
+    EXPECT_EQ(m_context->FindCodeSpecId(codeSpec->GetCodeSpecId()), targetParent->GetCode().GetCodeSpecId());
+
+    DgnElementCPtr targetChild = m_targetDb->Elements().GetElement(result.inserted[1].second);
+    ASSERT_TRUE(targetChild.IsValid());
+    EXPECT_EQ(targetParent->GetElementId(), targetChild->GetParentId());
+
+    // Like IModelDb.Elements.insertElement, a clone of an element without a FederationGuid gets a new one.
+    DgnElementCPtr targetNoGuid = m_targetDb->Elements().GetElement(result.inserted[2].second);
+    ASSERT_TRUE(targetNoGuid.IsValid());
+    EXPECT_TRUE(targetNoGuid->GetFederationGuid().IsValid());
+
+    // Cloning again defers every element as already mapped.
+    BulkCloneElementsResult again = m_context->BulkCloneElements({parentId, childId}, BulkCloneElementsOptions());
+    ASSERT_EQ(DgnDbStatus::Success, again.status);
+    EXPECT_EQ(0u, again.inserted.size());
+    ExpectDeferred(again, parentId, BulkCloneDeferReason::AlreadyMapped);
+    ExpectDeferred(again, childId, BulkCloneDeferReason::AlreadyMapped);
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, DefersElementsItCannotCopy)
+    {
+    SetUpDbs();
+
+    DgnElementId missingId((uint64_t) 0xffffff);
+    DgnElementId partitionId = PhysicalPartition::CreateAndInsert(*m_db->Elements().GetRootSubject(), "UnmappedPartition")->GetElementId();
+    PhysicalModelPtr unmappedModel = DgnDbTestUtils::InsertPhysicalModel(*m_db, "UnmappedModel");
+    DgnElementId inUnmappedModelId = InsertSourceElement(unmappedModel->GetModelId());
+
+    CodeSpecPtr unmappedSpec = CodeSpec::CreateRepositorySpec(*m_db, "UnmappedSpec");
+    ASSERT_EQ(DgnDbStatus::Success, unmappedSpec->Insert());
+    DgnElementId unmappedCodeSpecId = InsertSourceElement(DgnModelId(), DgnCategoryId(), unmappedSpec->CreateRepositoryScopedCode("A", m_db->m_codeValueBehavior));
+
+    DgnCategoryId unmappedCategoryId = DgnDbTestUtils::InsertSpatialCategory(*m_db, "UnmappedCategory");
+    DgnElementId unmappedCategoryElementId = InsertSourceElement(DgnModelId(), unmappedCategoryId);
+
+    BeGuid sharedGuid(true);
+    DgnElementId guidInTargetId = InsertSourceElement(DgnModelId(), DgnCategoryId(), DgnCode(), sharedGuid);
+    TestElementPtr targetWithGuid = TestElement::Create(*m_targetDb, m_targetModel->GetModelId(), DgnDbTestUtils::GetFirstSpatialCategoryId(*m_targetDb));
+    targetWithGuid->SetFederationGuid(sharedGuid);
+    ASSERT_TRUE(targetWithGuid->Insert().IsValid());
+
+    CodeSpecPtr mappedSpec = CodeSpec::CreateRepositorySpec(*m_db, "MappedSpec");
+    ASSERT_EQ(DgnDbStatus::Success, mappedSpec->Insert());
+    CodeSpecCPtr targetSpec = m_targetDb->CodeSpecs().GetCodeSpec(m_context->RemapCodeSpecId(mappedSpec->GetCodeSpecId()));
+    ASSERT_TRUE(targetSpec.IsValid());
+    DgnElementId codeInTargetId = InsertSourceElement(DgnModelId(), DgnCategoryId(), mappedSpec->CreateRepositoryScopedCode("Taken", m_db->m_codeValueBehavior));
+    ASSERT_TRUE(TestElement::Create(*m_targetDb, m_targetModel->GetModelId(), DgnDbTestUtils::GetFirstSpatialCategoryId(*m_targetDb),
+        targetSpec->CreateRepositoryScopedCode("Taken", m_targetDb->m_codeValueBehavior))->Insert().IsValid());
+
+    DgnElementId withAspectId = InsertSourceElement(DgnModelId(), DgnCategoryId(), DgnCode(), BeGuid(true), DgnElementId(), true);
+    DgnElementId childOfDeferredId = InsertSourceElement(DgnModelId(), DgnCategoryId(), DgnCode(), BeGuid(true), withAspectId);
+    DgnElementId okId = InsertSourceElement();
+
+    bvector<DgnElementId> sourceIds = {missingId, partitionId, inUnmappedModelId, unmappedCodeSpecId, unmappedCategoryElementId, guidInTargetId, codeInTargetId, withAspectId, childOfDeferredId, okId};
+    for (DgnElementId id : sourceIds)
+        ASSERT_TRUE(id.IsValid());
+
+    BulkCloneElementsResult result = m_context->BulkCloneElements(sourceIds, BulkCloneElementsOptions());
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    ASSERT_EQ(1u, result.inserted.size());
+    EXPECT_EQ(okId, result.inserted[0].first);
+    EXPECT_EQ(sourceIds.size() - 1, result.deferred.size());
+    ExpectDeferred(result, missingId, BulkCloneDeferReason::NotFound);
+    ExpectDeferred(result, partitionId, BulkCloneDeferReason::RepositoryModel);
+    ExpectDeferred(result, inUnmappedModelId, BulkCloneDeferReason::ModelNotMapped);
+    ExpectDeferred(result, unmappedCodeSpecId, BulkCloneDeferReason::CodeSpecNotMapped);
+    ExpectDeferred(result, unmappedCategoryElementId, BulkCloneDeferReason::ReferenceNotMapped);
+    ExpectDeferred(result, guidInTargetId, BulkCloneDeferReason::FederationGuidInTarget);
+    ExpectDeferred(result, codeInTargetId, BulkCloneDeferReason::CodeInTarget);
+    ExpectDeferred(result, withAspectId, BulkCloneDeferReason::HasAspects);
+    ExpectDeferred(result, childOfDeferredId, BulkCloneDeferReason::ReferenceNotMapped);
+
+    // Deferred elements are not mapped, and the unmapped CodeSpec was not imported.
+    for (auto const& deferred : result.deferred)
+        EXPECT_FALSE(m_context->FindElementId(deferred.sourceId).IsValid());
+    EXPECT_FALSE(m_context->FindCodeSpecId(unmappedSpec->GetCodeSpecId()).IsValid());
+    EXPECT_FALSE(m_targetDb->CodeSpecs().QueryCodeSpecId("UnmappedSpec").IsValid());
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, DeferredClassesIncludeSubclasses)
+    {
+    SetUpDbs();
+    DgnElementId elementId = InsertSourceElement();
+
+    BulkCloneElementsOptions opts;
+    opts.deferredClassIds.insert(DgnClassId(m_db->Schemas().GetClassId(BIS_ECSCHEMA_NAME, BIS_CLASS_PhysicalElement)));
+    BulkCloneElementsResult result = m_context->BulkCloneElements({elementId}, opts);
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(0u, result.inserted.size());
+    ExpectDeferred(result, elementId, BulkCloneDeferReason::DeferredClass);
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, InsertElementOnlyReportsAspectOwners)
+    {
+    SetUpDbs();
+    DgnElementId withAspectId = InsertSourceElement(DgnModelId(), DgnCategoryId(), DgnCode(), BeGuid(true), DgnElementId(), true);
+    DgnElementId withoutAspectId = InsertSourceElement();
+
+    BulkCloneElementsOptions opts;
+    opts.aspects = BulkCloneAspects::InsertElementOnly;
+    BulkCloneElementsResult result = m_context->BulkCloneElements({withAspectId, withoutAspectId}, opts);
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(0u, result.deferred.size());
+    ASSERT_EQ(2u, result.inserted.size());
+    ASSERT_EQ(1u, result.aspectOwnerIds.size());
+    EXPECT_EQ(withAspectId, result.aspectOwnerIds[0]);
+    EXPECT_EQ(0, CountTargetAspects(m_context->FindElementId(withAspectId)));
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, InsertFailures)
+    {
+    SetUpDbs();
+    DgnElementId firstId = InsertSourceElement();
+    DgnElementId secondId = InsertSourceElement();
+    DgnElementId thirdId = InsertSourceElement();
+
+    // A failure that leaves the target unchanged defers the element.
+    BulkCloneElementsOptions opts;
+    opts.insertElement = [](DgnElementR, DgnDbStatus& status)
+        {
+        status = DgnDbStatus::ValidationFailed;
+        return DgnElementCPtr();
+        };
+    BulkCloneElementsResult result = m_context->BulkCloneElements({firstId}, opts);
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    ExpectDeferred(result, firstId, BulkCloneDeferReason::InsertFailed);
+    EXPECT_EQ(DgnDbStatus::ValidationFailed, result.deferred[0].status);
+
+    // A failure after changing the target stops the call.
+    opts.insertElement = [](DgnElementR clone, DgnDbStatus& status)
+        {
+        if (!clone.Insert(&status).IsValid())
+            return DgnElementCPtr();
+        status = DgnDbStatus::WriteError;
+        return DgnElementCPtr();
+        };
+    result = m_context->BulkCloneElements({secondId, thirdId}, opts);
+    EXPECT_EQ(DgnDbStatus::WriteError, result.status);
+    EXPECT_EQ(secondId, result.failedSourceId);
+    EXPECT_EQ(0u, result.inserted.size());
+    EXPECT_EQ(0u, result.deferred.size());
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, RequiresDifferentDbs)
+    {
+    SetUpDbs();
+    DgnElementId elementId = InsertSourceElement();
+    DgnImportContext sameDb(*m_db, *m_db);
+    BulkCloneElementsResult result = sameDb.BulkCloneElements({elementId}, BulkCloneElementsOptions());
+    EXPECT_EQ(DgnDbStatus::BadArg, result.status);
+    EXPECT_EQ(0u, result.inserted.size());
+    EXPECT_EQ(0u, result.deferred.size());
+    }

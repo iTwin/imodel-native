@@ -7747,6 +7747,7 @@ public:
             InstanceMethod("addClass", &NativeImportContext::AddClass),
             InstanceMethod("addCodeSpecId", &NativeImportContext::AddCodeSpecId),
             InstanceMethod("addElementId", &NativeImportContext::AddElementId),
+            InstanceMethod("bulkCloneElements", &NativeImportContext::BulkCloneElements),
             InstanceMethod("cloneElement", &NativeImportContext::CloneElement),
             InstanceMethod("dispose", &NativeImportContext::Dispose),
             InstanceMethod("dump", &NativeImportContext::Dump),
@@ -8019,6 +8020,247 @@ public:
             AddExplicitClears(Env(), val, *targetElement);
 
         return val;
+        }
+
+    // Parses an array of hex id strings, throwing if any is not a valid id.
+    static bvector<BeInt64Id> ParseIdArray(Napi::Env env, Napi::Value value, Utf8CP what)
+        {
+        if (!value.IsArray())
+            THROW_JS_IMODEL_NATIVE_EXCEPTION(env, Utf8PrintfString("%s must be an array of ids", what).c_str(), IModelJsNativeErrorKey::BadArg);
+
+        Napi::Array array = value.As<Napi::Array>();
+        bvector<BeInt64Id> ids;
+        ids.reserve(array.Length());
+        for (uint32_t i = 0; i < array.Length(); ++i)
+            {
+            Napi::Value item = array.Get(i);
+            BeInt64Id id;
+            if (!item.IsString() || SUCCESS != BeInt64Id::FromString(id, item.As<Napi::String>().Utf8Value().c_str()) || !id.IsValid())
+                THROW_JS_IMODEL_NATIVE_EXCEPTION(env, Utf8PrintfString("%s must be an array of ids", what).c_str(), IModelJsNativeErrorKey::BadArg);
+            ids.push_back(id);
+            }
+        return ids;
+        }
+
+    static Utf8CP ToJsName(BulkCloneDeferReason reason)
+        {
+        switch (reason)
+            {
+            case BulkCloneDeferReason::NotFound: return "notFound";
+            case BulkCloneDeferReason::AlreadyMapped: return "alreadyMapped";
+            case BulkCloneDeferReason::RepositoryModel: return "repositoryModel";
+            case BulkCloneDeferReason::ModelNotMapped: return "modelNotMapped";
+            case BulkCloneDeferReason::CodeSpecNotMapped: return "codeSpecNotMapped";
+            case BulkCloneDeferReason::ReferenceNotMapped: return "referenceNotMapped";
+            case BulkCloneDeferReason::DeferredClass: return "deferredClass";
+            case BulkCloneDeferReason::FederationGuidInTarget: return "federationGuidInTarget";
+            case BulkCloneDeferReason::CodeInTarget: return "codeInTarget";
+            case BulkCloneDeferReason::HasAspects: return "hasAspects";
+            case BulkCloneDeferReason::CloneFailed: return "cloneFailed";
+            case BulkCloneDeferReason::InsertFailed: return "insertFailed";
+            }
+        return "unknown";
+        }
+
+    //=======================================================================================
+    // Inserts the elements cloned by bulkCloneElements, calling the same JavaScript pre-insert handlers as IModelDb.Elements.insertElement:
+    // the element class's onInsert, the model class's onInsertElement and the parent class's onChildInsert. (DgnElement::Insert calls
+    // the post-insert handlers.) Converting an element to JSON is most of the cost, so the full element props are built only if one of
+    // those classes overrides its handler. Otherwise only the base Element.onInsert is called, with the props it uses.
+    //=======================================================================================
+    struct BulkCloneInsertHandler
+        {
+    private:
+        Napi::Env m_env;
+        DgnDbR m_db;
+        Napi::Object m_jsDb;
+        Napi::Function m_getJsClass;
+        Napi::Value m_baseOnInsert;
+        Napi::Value m_baseOnInsertElement;
+        Napi::Value m_baseOnChildInsert;
+        bmap<DgnClassId, bool> m_elementOverrides;
+        bmap<DgnModelId, bool> m_modelOverrides;
+        bmap<DgnClassId, bool> m_parentOverrides;
+
+        Napi::Object GetJsClass(Utf8StringCR classFullName)
+            {
+            Napi::Value jsClass = m_getJsClass.Call(m_jsDb, {Napi::String::New(m_env, classFullName.c_str())});
+            if (!jsClass.IsObject() && !jsClass.IsFunction())
+                THROW_JS_IMODEL_NATIVE_EXCEPTION(m_env, "getJsClass did not return an object", IModelJsNativeErrorKey::BadArg);
+            return jsClass.As<Napi::Object>();
+            }
+
+        bool Overrides(DgnClassId classId, Utf8CP method, Napi::Value base)
+            {
+            ECN::ECClassCP ecClass = m_db.Schemas().GetClass(classId);
+            if (nullptr == ecClass)
+                return true; // let CallJsHandlerMethod report the error
+            return !GetJsClass(ecClass->GetFullName()).Get(method).StrictEquals(base);
+            }
+
+        bool ElementOverrides(DgnElementCR element)
+            {
+            auto found = m_elementOverrides.find(element.GetElementClassId());
+            if (found != m_elementOverrides.end())
+                return found->second;
+            return m_elementOverrides[element.GetElementClassId()] = Overrides(element.GetElementClassId(), "onInsert", m_baseOnInsert);
+            }
+
+        bool ModelOverrides(DgnElementCR element)
+            {
+            auto found = m_modelOverrides.find(element.GetModelId());
+            if (found != m_modelOverrides.end())
+                return found->second;
+            DgnModelPtr model = element.GetModel();
+            bool overrides = !model.IsValid() || Overrides(model->GetClassId(), "onInsertElement", m_baseOnInsertElement);
+            return m_modelOverrides[element.GetModelId()] = overrides;
+            }
+
+        bool ParentOverrides(DgnElementCR element)
+            {
+            if (!element.GetParentId().IsValid())
+                return false;
+            DgnElementCPtr parent = m_db.Elements().GetElement(element.GetParentId());
+            if (!parent.IsValid())
+                return false; // the insert fails
+            auto found = m_parentOverrides.find(parent->GetElementClassId());
+            if (found != m_parentOverrides.end())
+                return found->second;
+            return m_parentOverrides[parent->GetElementClassId()] = Overrides(parent->GetElementClassId(), "onChildInsert", m_baseOnChildInsert);
+            }
+
+        struct SetNapiObj
+            {
+            DgnElementR m_element;
+            SetNapiObj(DgnElementR element, NapiObjectCP obj) : m_element(element) {m_element.m_napiObj = obj;}
+            ~SetNapiObj() {m_element.m_napiObj = nullptr;}
+            };
+
+    public:
+        BulkCloneInsertHandler(Napi::Env env, DgnDbR db, Napi::Object jsDb, Napi::Function getJsClass) : m_env(env), m_db(db), m_jsDb(jsDb), m_getJsClass(getJsClass)
+            {
+            m_baseOnInsert = GetJsClass("BisCore:Element").Get("onInsert");
+            m_baseOnChildInsert = GetJsClass("BisCore:Element").Get("onChildInsert");
+            m_baseOnInsertElement = GetJsClass("BisCore:Model").Get("onInsertElement");
+            }
+
+        DgnElementCPtr Insert(DgnElementR clone, DgnDbStatus& status)
+            {
+            Napi::HandleScope scope(m_env);
+            bool fullProps = ElementOverrides(clone) || ModelOverrides(clone) || ParentOverrides(clone);
+
+            BeJsNapiObject props(m_env);
+            if (fullProps)
+                {
+                clone.ToJson(props); // without geometry: FromJson keeps the element's geometry when props has none
+                props.removeMember(DgnElement::json_id());
+                }
+            else
+                {
+                props[DgnElement::json_classFullName()] = clone.GetElementClass()->GetFullName();
+                props[DgnElement::json_model()] = clone.GetModelId();
+                clone.GetCode().ToJson(props[DgnElement::json_code()]);
+                if (clone.GetParentId().IsValid())
+                    DgnElement::RelatedElement(clone.GetParentId(), clone.GetParentRelClassId()).ToJson(m_db, props[DgnElement::json_parent()]);
+                if (clone.GetFederationGuid().IsValid())
+                    props[DgnElement::json_federationGuid()] = clone.GetFederationGuid().ToString();
+                }
+
+            Napi::Object propsObj = props;
+            Napi::Object arg = Napi::Object::New(m_env);
+            arg.Set("props", propsObj);
+            m_db.CallJsHandlerMethod(clone.GetElementClassId(), "onInsert", arg);
+            if (!fullProps)
+                return clone.Insert(&status);
+
+            // Apply any changes the handler made to the props, then let the model and parent pre-insert handlers see them.
+            clone.FromJson(BeJsConst(propsObj));
+            SetNapiObj setNapiObj(clone, &propsObj);
+            return clone.Insert(&status);
+            }
+        };
+
+    Napi::Value BulkCloneElements(NapiInfoCR info)
+        {
+        if (nullptr == m_importContext)
+            THROW_JS_IMODEL_NATIVE_EXCEPTION(info.Env(), "Invalid NativeImportContext", IModelJsNativeErrorKey::BadArg);
+
+        bvector<DgnElementId> sourceIds;
+        for (BeInt64Id id : ParseIdArray(Env(), info[0], "sourceIds"))
+            sourceIds.push_back(DgnElementId(id.GetValue()));
+
+        BulkCloneElementsOptions opts;
+        if (!ARGUMENT_IS_EMPTY(1))
+            {
+            if (!info[1].IsObject())
+                THROW_JS_IMODEL_NATIVE_EXCEPTION(Env(), "options must be an object", IModelJsNativeErrorKey::BadArg);
+
+            Napi::Object jsOpts = info[1].As<Napi::Object>();
+            Napi::Value aspects = jsOpts.Get("aspects");
+            if (aspects.IsString() && aspects.As<Napi::String>().Utf8Value() == "insertElementOnly")
+                opts.aspects = BulkCloneAspects::InsertElementOnly;
+            else if (!aspects.IsUndefined() && !(aspects.IsString() && aspects.As<Napi::String>().Utf8Value() == "defer"))
+                THROW_JS_IMODEL_NATIVE_EXCEPTION(Env(), "options.aspects must be \"defer\" or \"insertElementOnly\"", IModelJsNativeErrorKey::BadArg);
+
+            Napi::Value deferredClassIds = jsOpts.Get("deferredClassIds");
+            if (!deferredClassIds.IsUndefined())
+                {
+                for (BeInt64Id id : ParseIdArray(Env(), deferredClassIds, "options.deferredClassIds"))
+                    opts.deferredClassIds.insert(DgnClassId(id.GetValue()));
+                }
+
+            Napi::Value dropFromPool = jsOpts.Get("dropFromPool");
+            if (!dropFromPool.IsUndefined())
+                opts.dropFromPool = dropFromPool.ToBoolean();
+            }
+
+        DgnDbR targetDb = m_importContext->GetDestinationDb();
+        std::unique_ptr<BulkCloneInsertHandler> insertHandler;
+        if (auto jsDb = targetDb.GetJsIModelDb())
+            {
+            Napi::Object jsDbObj = jsDb->Value();
+            Napi::Value getJsClass = jsDbObj.Get("getJsClass");
+            if (getJsClass.IsFunction())
+                {
+                insertHandler = std::make_unique<BulkCloneInsertHandler>(Env(), targetDb, jsDbObj, getJsClass.As<Napi::Function>());
+                opts.insertElement = [&insertHandler](DgnElementR clone, DgnDbStatus& status) {return insertHandler->Insert(clone, status);};
+                }
+            }
+
+        BulkCloneElementsResult result = m_importContext->BulkCloneElements(sourceIds, opts);
+        if (DgnDbStatus::Success != result.status)
+            {
+            Utf8String message = result.failedSourceId.IsValid() ? Utf8PrintfString("Failed to insert a clone of element %s", result.failedSourceId.ToHexStr().c_str()) : Utf8String("Failed to bulk clone elements");
+            THROW_JS_DGN_DB_EXCEPTION(Env(), message.c_str(), result.status);
+            }
+
+        Napi::Array jsSourceIds = Napi::Array::New(Env(), result.inserted.size());
+        Napi::Array jsTargetIds = Napi::Array::New(Env(), result.inserted.size());
+        for (uint32_t i = 0; i < result.inserted.size(); ++i)
+            {
+            jsSourceIds.Set(i, toJsString(Env(), result.inserted[i].first));
+            jsTargetIds.Set(i, toJsString(Env(), result.inserted[i].second));
+            }
+
+        Napi::Array deferredIds = Napi::Array::New(Env(), result.deferred.size());
+        Napi::Array deferredReasons = Napi::Array::New(Env(), result.deferred.size());
+        for (uint32_t i = 0; i < result.deferred.size(); ++i)
+            {
+            deferredIds.Set(i, toJsString(Env(), result.deferred[i].sourceId));
+            deferredReasons.Set(i, Napi::String::New(Env(), ToJsName(result.deferred[i].reason)));
+            }
+
+        Napi::Array aspectOwnerIds = Napi::Array::New(Env(), result.aspectOwnerIds.size());
+        for (uint32_t i = 0; i < result.aspectOwnerIds.size(); ++i)
+            aspectOwnerIds.Set(i, toJsString(Env(), result.aspectOwnerIds[i]));
+
+        Napi::Object jsResult = Napi::Object::New(Env());
+        jsResult.Set("sourceIds", jsSourceIds);
+        jsResult.Set("targetIds", jsTargetIds);
+        jsResult.Set("deferredIds", deferredIds);
+        jsResult.Set("deferredReasons", deferredReasons);
+        jsResult.Set("aspectOwnerIds", aspectOwnerIds);
+        return jsResult;
         }
 
     Napi::Value ImportCodeSpec(NapiInfoCR info)
