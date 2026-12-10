@@ -152,6 +152,15 @@ enum class BulkCloneAspects : int
     {
     Defer             = 0, //!< Defer the element with BulkCloneDeferReason::HasAspects.
     InsertElementOnly = 1, //!< Insert the element without its aspects and list it in BulkCloneElementsResult::aspectOwnerIds.
+    //! Copy the element's aspects after inserting it. Either all of an element's aspects (other than those of
+    //! BulkCloneElementsOptions::excludedAspectClassIds) are copied, or none are and the element is listed in
+    //! BulkCloneElementsResult::aspectOwnerIds, as with InsertElementOnly. An element's aspects are not copied if any of them:
+    //!     * has a class that is not in the target, or that has a domain handler other than the default one;
+    //!     * has a class with a primitive property whose extended type is "Id" (such ids are not remapped);
+    //!     * has a class that BulkCloneElementsOptions::allowNativeAspectClass rejects;
+    //!     * has a navigation property, other than Element, that refers to an element (other than the owner) that is not mapped.
+    //! Unlike adding aspects to an element and updating it, this does not update the owner element.
+    Native            = 2,
     };
 
 //=======================================================================================
@@ -169,6 +178,15 @@ struct BulkCloneElementsOptions
     //! handlers, around each insert. If it returns an invalid pointer after changing the target, BulkCloneElements stops and
     //! returns its status.
     std::function<DgnElementCPtr(DgnElementR clone, DgnDbStatus& status)> insertElement;
+    //! Source ECClassIds of aspects, including aspects of derived classes, that BulkCloneAspects::Native does not copy.
+    bset<DgnClassId> excludedAspectClassIds;
+    //! Called once for each target aspect class that BulkCloneAspects::Native would otherwise copy. If it returns false,
+    //! elements that own aspects of the class are listed in BulkCloneElementsResult::aspectOwnerIds instead.
+    std::function<bool(ECN::ECClassCR targetAspectClass)> allowNativeAspectClass;
+    //! Writes an aspect copied by BulkCloneAspects::Native, by calling @a write, after its owner has been inserted. Lets a
+    //! caller run extra logic, such as script handlers, around each aspect insert. If it returns an error, BulkCloneElements
+    //! stops and returns it, as when an element insert fails after changing the target.
+    std::function<DgnDbStatus(DgnElementCR owner, ECN::ECClassCR aspectClass, std::function<DgnDbStatus()> const& write)> insertAspect;
     };
 
 //=======================================================================================
@@ -196,7 +214,8 @@ struct BulkCloneElementsResult
     DgnElementId failedSourceId;
     bvector<bpair<DgnElementId, DgnElementId>> inserted; //!< (source, target) pairs, in insert order.
     bvector<BulkCloneDeferredElement> deferred;
-    bvector<DgnElementId> aspectOwnerIds; //!< Inserted source elements whose aspects were not copied (BulkCloneAspects::InsertElementOnly).
+    bvector<DgnElementId> aspectOwnerIds; //!< Inserted source elements whose aspects were not copied (see BulkCloneAspects).
+    size_t aspectCount = 0; //!< The number of aspects copied by BulkCloneAspects::Native.
     };
 
 //=======================================================================================
@@ -1000,6 +1019,7 @@ public:
         DGNPLATFORM_EXPORT DropMe _OnInserted(DgnElementCR el) override final;
         DGNPLATFORM_EXPORT DropMe _OnUpdated(DgnElementCR modified, DgnElementCR original, bool isOriginal) override final;
         friend struct MultiAspectMux;
+        friend struct BulkElementCloner;
 
     protected:
         BeSQLite::EC::ECInstanceId m_instanceId;
