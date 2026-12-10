@@ -1144,6 +1144,63 @@ TEST_F(InstanceWriterFixture, UpdateInstanceErrorHandlingUseJsNames) {
     }
 }
 
+TEST_F(InstanceWriterFixture, IncrementalRelationshipUpdatePreservesKeys) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECEntityClass typeName="P">
+            <ECCustomAttributes>
+                <ClassMap xmlns="ECDbMap.02.00.04"><MapStrategy>TablePerHierarchy</MapStrategy></ClassMap>
+            </ECCustomAttributes>
+            <ECProperty propertyName="S" typeName="string"/>
+        </ECEntityClass>
+        <ECRelationshipClass typeName="PRefersToPs" strength="referencing" modifier="Sealed">
+            <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="P"/></Source>
+            <Target multiplicity="(0..*)" roleLabel="is referred to by" polymorphic="true"><Class class="P"/></Target>
+            <ECProperty propertyName="Priority" typeName="int"/>
+            <ECProperty propertyName="Label" typeName="string"/>
+        </ECRelationshipClass>
+    </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    BeJsDocument doc;
+    doc.Parse(R"json({"className":"TestSchema.P"})json");
+    InstanceWriter::InsertOptions insertOptions;
+    insertOptions.UseJsNames(true);
+    ECInstanceKey source, target;
+    ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, insertOptions, source));
+    ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, insertOptions, target));
+
+    doc.Parse(R"json({"classFullName":"TestSchema:PRefersToPs","priority":1,"label":"preserved"})json");
+    doc["sourceId"] = source.GetInstanceId().ToHexStr().c_str();
+    doc["sourceClassName"] = "TestSchema:P";
+    doc["targetId"] = target.GetInstanceId().ToHexStr().c_str();
+    doc["targetClassName"] = "TestSchema:P";
+    ECInstanceKey relationship;
+    ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, insertOptions, relationship));
+    doc["id"] = relationship.GetInstanceId().ToHexStr().c_str();
+    doc["priority"] = 2;
+    auto& repo = m_ecdb.GetInstanceRepository();
+    BeJsDocument options;
+    ASSERT_EQ(BE_SQLITE_DONE, repo.Update(doc, options, JsFormat::JsName)) << repo.GetLastError();
+
+    BeJsDocument partial;
+    partial["id"] = relationship.GetInstanceId().ToHexStr().c_str();
+    partial["classFullName"] = "TestSchema:PRefersToPs";
+    partial["priority"] = 3;
+    ASSERT_EQ(BE_SQLITE_DONE, repo.Update(partial, options, JsFormat::JsName)) << repo.GetLastError();
+
+    m_ecdb.GetInstanceReader().Reset();
+    auto stored = ReadInstance(m_ecdb, relationship, true);
+    ASSERT_TRUE(stored.has_value());
+    BeJsDocument result;
+    result.Parse(*stored);
+    EXPECT_EQ(3, result["priority"].asInt());
+    EXPECT_STREQ("preserved", result["label"].asCString());
+    EXPECT_STREQ(source.GetInstanceId().ToHexStr().c_str(), result["sourceId"].asCString());
+    EXPECT_STREQ(target.GetInstanceId().ToHexStr().c_str(), result["targetId"].asCString());
+    EXPECT_STREQ("TestSchema.P", result["sourceClassName"].asCString());
+    EXPECT_STREQ("TestSchema.P", result["targetClassName"].asCString());
+}
+
 TEST_F(InstanceWriterFixture, UpdateDoesNotReportPreviousError) {
     const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
         <ECEntityClass typeName="P">

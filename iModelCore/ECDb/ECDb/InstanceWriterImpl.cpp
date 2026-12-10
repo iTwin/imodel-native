@@ -312,7 +312,7 @@ ECSqlStatus MruStatementCache::PrepareUpdate(CachedWriteStatement& cachedStmt) {
     ecsql.append("UPDATE ").append(cachedStmt.GetClass().GetECSqlName()).append(" SET ");
     bool isFirst = true;
     for (auto prop : classMap.GetPropertyMaps()) {
-        if (prop->GetType() == PropertyMap::Type::ECClassId || prop->GetType() == PropertyMap::Type::ECInstanceId) {
+        if (prop->IsSystem()) {
             continue;
         }
         if (prop->GetProperty().GetIsReadOnly()) {
