@@ -26,6 +26,11 @@
 #define SQLITE_OMIT_DEPRECATED          1
 #define SQLITE_USE_URI                  1
 
+// Keep statement journals in memory up to 256 KiB (SQLite default is 64 KiB). Once a statement journal spills
+// to a temp file, it stays a file until the transaction ends, and BeSQLite keeps write transactions open until
+// saveChanges, so long write workloads otherwise pay for temp-file I/O for most of their run.
+#define SQLITE_STMTJRNL_SPILL           (256*1024)
+
 #define HAVE_STDINT_H
 
 #if defined (__BE_SQLITE_WINRT__)
