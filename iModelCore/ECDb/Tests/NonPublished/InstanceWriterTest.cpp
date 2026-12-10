@@ -1144,6 +1144,43 @@ TEST_F(InstanceWriterFixture, UpdateInstanceErrorHandlingUseJsNames) {
     }
 }
 
+TEST_F(InstanceWriterFixture, UpdateDoesNotReportPreviousError) {
+    const auto schemaXml = R"xml(<ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECEntityClass typeName="P">
+            <ECProperty propertyName="S" typeName="string"/>
+        </ECEntityClass>
+        <ECRelationshipClass typeName="PRefersToPs" strength="referencing" modifier="Sealed">
+            <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="P"/></Source>
+            <Target multiplicity="(0..*)" roleLabel="is referred to by" polymorphic="true"><Class class="P"/></Target>
+        </ECRelationshipClass>
+    </ECSchema>)xml";
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    BeJsDocument doc;
+    doc.Parse(R"json({"className":"TestSchema.P","S":"initial"})json");
+    InstanceWriter::InsertOptions insertOptions;
+    insertOptions.UseJsNames(true);
+    ECInstanceKey key;
+    ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, insertOptions, key));
+
+    InstanceWriter::UpdateOptions updateOptions;
+    updateOptions.UseJsNames(true);
+    BeJsDocument invalid;
+    ASSERT_EQ(BE_SQLITE_ERROR, UpdateInstance(m_ecdb, invalid, updateOptions));
+    EXPECT_STREQ("Expected instance to be of type object", m_ecdb.GetInstanceWriter().GetLastError().c_str());
+
+    doc["id"] = key.GetInstanceId().ToHexStr().c_str();
+    doc["S"] = "updated";
+    ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, doc, updateOptions));
+    EXPECT_TRUE(m_ecdb.GetInstanceWriter().GetLastError().empty());
+
+    ASSERT_EQ(BE_SQLITE_ERROR, UpdateInstance(m_ecdb, invalid, updateOptions));
+    BeJsDocument relationship;
+    relationship.Parse(R"json({"className":"TestSchema.PRefersToPs","id":"0x1"})json");
+    ASSERT_EQ(BE_SQLITE_ERROR, UpdateInstance(m_ecdb, relationship, updateOptions));
+    EXPECT_STREQ("Failed to update instance", m_ecdb.GetInstanceWriter().GetLastError().c_str());
+}
+
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------

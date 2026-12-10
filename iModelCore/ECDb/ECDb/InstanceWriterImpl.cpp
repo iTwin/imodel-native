@@ -1187,6 +1187,7 @@ DbResult Impl::Insert(BeJsConst inst, InstanceWriter::InsertOptions const& optio
 
 //----------------------------------------------------------------------------------
 DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& options) {
+    m_error.clear();
     BindContext ctx = BindContext(*this, inst, options);
     if (!inst.isObject()) {
         ctx.SetError("Expected instance to be of type object");
@@ -1301,6 +1302,8 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
         m_cache.GetECDb().GetInstanceReader().InvalidateSeekPos(ECInstanceKey(classId, id));
         return rc;
     });
+    if (rc != BE_SQLITE_DONE && !ctx.HasError())
+        ctx.SetError("Failed to update instance");
     return rc;
 }
 //----------------------------------------------------------------------------------
