@@ -993,7 +993,7 @@ Napi::Value JsInterop::InsertInstance(ECDbR db, NapiInfoCR info) {
     auto args = BeJsValue(argsObj);
 
     auto fmt = JsFormat::Standard;
-    if (args.isBoolMember("useJsNames") && args.asBool(false)){
+    if (args.isBoolMember("useJsNames") && args["useJsNames"].asBool(false)){
         fmt = JsFormat::JsName;
     }
 
@@ -1021,7 +1021,7 @@ Napi::Value JsInterop::UpdateInstance(ECDbR db, NapiInfoCR info) {
     auto args = BeJsValue(argsObj);
 
     auto fmt = JsFormat::Standard;
-    if (args.isBoolMember("useJsNames") && args.asBool(false)){
+    if (args.isBoolMember("useJsNames") && args["useJsNames"].asBool(false)){
         fmt = JsFormat::JsName;
     }
 
@@ -1047,7 +1047,7 @@ Napi::Value JsInterop::DeleteInstance(ECDbR db, NapiInfoCR info) {
     auto args = BeJsValue(argsObj);
 
     auto fmt = JsFormat::Standard;
-    if (args.isBoolMember("useJsNames") && args.asBool(false)){
+    if (args.isBoolMember("useJsNames") && args["useJsNames"].asBool(false)){
         fmt = JsFormat::JsName;
     }
 
@@ -1192,7 +1192,7 @@ Napi::Value JsInterop::ReadInstance(ECDbR db, NapiInfoCR info) {
     auto args = BeJsValue(argsObj);
 
     auto fmt = JsFormat::Standard;
-    if (args.isBoolMember("useJsNames") && args.asBool(false)){
+    if (args.isBoolMember("useJsNames") && args["useJsNames"].asBool(false)){
         fmt = JsFormat::JsName;
     }
 
