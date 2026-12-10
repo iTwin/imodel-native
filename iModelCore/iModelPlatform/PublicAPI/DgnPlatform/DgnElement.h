@@ -10,6 +10,7 @@
 #include <DgnPlatform/CodeSpec.h>
 #include <Napi/napi.h>
 #include <map>
+#include <functional>
 #include <optional>
 #include <BeRapidJson/BeJsValue.h>
 
@@ -121,6 +122,82 @@ struct ECInstanceUpdaterCache
         BeSQLite::EC::ECInstanceUpdater* GetUpdater(DgnDbR, ECN::ECClassCR);
     };
 #endif
+
+//=======================================================================================
+//! Why DgnImportContext::BulkCloneElements did not insert a source element. A deferred element leaves the target unchanged,
+//! and the caller is expected to copy it some other way (e.g. one element at a time).
+// @bsiclass
+//=======================================================================================
+enum class BulkCloneDeferReason : int
+    {
+    NotFound               = 0,  //!< The source element does not exist.
+    AlreadyMapped          = 1,  //!< The source element is already mapped to a target element.
+    RepositoryModel        = 2,  //!< The source element is in the RepositoryModel.
+    ModelNotMapped         = 3,  //!< The source element's model is not mapped.
+    CodeSpecNotMapped      = 4,  //!< The CodeSpec of the source element's code is not mapped.
+    ReferenceNotMapped     = 5,  //!< A navigation property (other than Model and CodeSpec), such as Parent, CodeScope or Category, refers to an unmapped element.
+    DeferredClass          = 6,  //!< The source element's class is, or derives from, a class in BulkCloneElementsOptions::deferredClassIds.
+    FederationGuidInTarget = 7,  //!< The target already has an element with the source element's FederationGuid.
+    CodeInTarget           = 8,  //!< The insert failed because the target already has an element with the cloned element's code.
+    HasAspects             = 9,  //!< The source element owns aspects and BulkCloneElementsOptions::aspects is Defer.
+    CloneFailed            = 10, //!< The source element could not be cloned, e.g. because its class is not in the target.
+    InsertFailed           = 11, //!< The insert failed without writing anything.
+    };
+
+//=======================================================================================
+//! How DgnImportContext::BulkCloneElements treats source elements that own aspects.
+// @bsiclass
+//=======================================================================================
+enum class BulkCloneAspects : int
+    {
+    Defer             = 0, //!< Defer the element with BulkCloneDeferReason::HasAspects.
+    InsertElementOnly = 1, //!< Insert the element without its aspects and list it in BulkCloneElementsResult::aspectOwnerIds.
+    };
+
+//=======================================================================================
+//! Options for DgnImportContext::BulkCloneElements.
+// @bsiclass
+//=======================================================================================
+struct BulkCloneElementsOptions
+    {
+    BulkCloneAspects aspects = BulkCloneAspects::Defer;
+    //! Source ECClassIds whose elements, including elements of derived classes, are always deferred.
+    bset<DgnClassId> deferredClassIds;
+    //! Drop each source element and inserted target element from its element pool, to bound memory use.
+    bool dropFromPool = true;
+    //! Inserts a cloned element. If not set, DgnElement::Insert is used. Lets a caller run extra logic, such as script
+    //! handlers, around each insert. If it returns an invalid pointer after changing the target, BulkCloneElements stops and
+    //! returns its status.
+    std::function<DgnElementCPtr(DgnElementR clone, DgnDbStatus& status)> insertElement;
+    };
+
+//=======================================================================================
+//! A source element that DgnImportContext::BulkCloneElements did not insert.
+// @bsiclass
+//=======================================================================================
+struct BulkCloneDeferredElement
+    {
+    DgnElementId sourceId;
+    BulkCloneDeferReason reason = BulkCloneDeferReason::NotFound;
+    DgnDbStatus status = DgnDbStatus::Success; //!< The clone or insert status, for CloneFailed, CodeInTarget and InsertFailed.
+    };
+
+//=======================================================================================
+//! Result of DgnImportContext::BulkCloneElements.
+//! On Success, every source id is either in inserted or in deferred.
+//! On BadArg, nothing was done.
+//! On any other status, an insert failed after writing to the target. The elements before failedSourceId were processed,
+//!     the iModel may contain a partial insert of failedSourceId, and the caller must abandon the current transaction.
+// @bsiclass
+//=======================================================================================
+struct BulkCloneElementsResult
+    {
+    DgnDbStatus status = DgnDbStatus::Success;
+    DgnElementId failedSourceId;
+    bvector<bpair<DgnElementId, DgnElementId>> inserted; //!< (source, target) pairs, in insert order.
+    bvector<BulkCloneDeferredElement> deferred;
+    bvector<DgnElementId> aspectOwnerIds; //!< Inserted source elements whose aspects were not copied (BulkCloneAspects::InsertElementOnly).
+    };
 
 //=======================================================================================
 //! Helps models, elements, aspects and other data structures copy themselves between DgnDbs
@@ -250,6 +327,17 @@ public:
     //! When copying between different DgnDbs, the Yaw angle may need to be adjusted.
     AngleInDegrees GetYawAdjustment() const {return m_yawAdj;}
     //! @}
+
+    //! Clone source elements into the destination DgnDb and record each one's mapping, as cloning and inserting them one at a
+    //! time would, but only for elements that can be copied without further help from the caller. Every other element is
+    //! deferred with a reason and left unchanged. Only inserts are done; existing target elements are never updated.
+    //! Elements are processed in the order given, so parents must come before their children. A child of a deferred parent
+    //! is deferred with ReferenceNotMapped. The source element's FederationGuid is copied to the clone; a clone of an element
+    //! without a FederationGuid gets a new one.
+    //! @param[in] sourceIds The source elements to clone.
+    //! @param[in] opts Options.
+    //! @return BadArg if this context is not between two different DgnDbs. See BulkCloneElementsResult.
+    DGNPLATFORM_EXPORT BulkCloneElementsResult BulkCloneElements(bvector<DgnElementId> const& sourceIds, BulkCloneElementsOptions const& opts);
 
     //! write some tables with this instances state to a sqlite db
     //! @param db the sqlitedb to write to
