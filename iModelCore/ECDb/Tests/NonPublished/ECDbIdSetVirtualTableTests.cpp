@@ -1787,4 +1787,41 @@ TEST_F(ECDbIdSetVirtualTableTestFixture, HighBitIds) {
         }
 }
 
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ECDbIdSetVirtualTableTestFixture, SelectAndIdSetNamedParameters) {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("idset_select_named_params.ecdb", SchemaItem(R"xml(<?xml version='1.0' encoding='utf-8'?>
+    <ECSchema schemaName='TestSchema' alias='ts' version='01.00.00' xmlns='http://www.bentley.com/schemas/Bentley.ECXML.3.2'>
+        <ECEntityClass typeName='Element'>
+            <ECProperty propertyName="d" typeName="double" />
+        </ECEntityClass>
+    </ECSchema>)xml")));
+
+    ECInstanceKey key1, key2;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(key1, "INSERT INTO ts.Element(d) VALUES(2.1)"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(key2, "INSERT INTO ts.Element(d) VALUES(5.5)"));
+    m_ecdb.SaveChanges();
+
+    Utf8CP ecsql = "SELECT e.d * :factor AS Scaled FROM IdSet(:ids) v JOIN ts.Element e ON e.ECInstanceId = v.id";
+    BeIdSet idSet;
+    idSet.insert(key1.GetInstanceId());
+
+    ConcurrentQueryMgr::WithInstance(m_ecdb, [&](auto& mgr) {
+        {
+        ECSqlReader reader(mgr, ecsql, ECSqlParams().BindDouble("factor", 10.0).BindIdSet("ids", idSet));
+        ASSERT_TRUE(reader.Next());
+        EXPECT_DOUBLE_EQ(21.0, reader.GetRow()[0].asDouble());
+        EXPECT_FALSE(reader.Next());
+        }
+
+        {
+        ECSqlReader reader(mgr, ecsql, ECSqlParams().BindDouble(1, 10.0).BindIdSet(2, idSet));
+        ASSERT_TRUE(reader.Next());
+        EXPECT_DOUBLE_EQ(21.0, reader.GetRow()[0].asDouble());
+        EXPECT_FALSE(reader.Next());
+        }
+    });
+}
+
 END_ECDBUNITTESTS_NAMESPACE

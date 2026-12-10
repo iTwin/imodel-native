@@ -507,8 +507,11 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
         const bool isBinary = val.isBinary() || (val.isString() && 0 == strncmp(val.asCString(), JsValueRef::base64Header, JsValueRef::base64HeaderLen));
         // GetBinary() decodes a base64 string only up to its first invalid character, so check the whole string first.
         const auto getBinary = [&](ByteStream& bs) {
-            if (val.isMalformedBase64String() || SUCCESS != val.GetBinary(bs)) {
+            if (val.isMalformedBase64String()) {
                 ctx.SetError("Invalid base64 string for property %s", propertyName);
+                return false;
+            } else if (!isBinary || SUCCESS != val.GetBinary(bs)) {
+                ctx.SetError("Expected binary/base64 for geomstream property %s", propertyName);
                 return false;
             }
             return true;
@@ -523,16 +526,17 @@ ECSqlStatus Impl::BindPrimitive(BindContext& ctx, PrimitiveType type, IECSqlBind
             return binder.BindGuid(guid, IECSqlBinder::MakeCopy::Yes);
         }
 
-        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream && val.isString() && !val.isBinary()) {
+        if (ExtendedTypeHelper::GetExtendedType(extendType) == ExtendedTypeHelper::ExtendedType::GeometryStream) {
             return ctx.GetECDb().GetImpl().WithSnappyWriter<ECSqlStatus>([&](SnappyToBlob& writer) {
                 ByteStream bs;
-                if (isBinary && !getBinary(bs))
+                if (!getBinary(bs))
                     return ECSqlStatus(BE_SQLITE_ERROR);
-                if (SUCCESS != GeomBlobHeader::Compress(bs, writer, bs)) {
+                ByteStream compressed;
+                if (SUCCESS != GeomBlobHeader::Compress(bs, writer, compressed)) {
                     ctx.SetError("Failed to compress geomstream property (%s)", propertyName);
                     return ECSqlStatus(BE_SQLITE_ERROR);
                 }
-                return binder.BindBlob(bs.GetData(), bs.GetSize(), IECSqlBinder::MakeCopy::Yes);
+                return binder.BindBlob(compressed.GetData(), compressed.GetSize(), IECSqlBinder::MakeCopy::Yes);
             });
         }
 

@@ -129,17 +129,17 @@ int             closed
 
     if (dCoefs) dCoefs[0] = 0.0;
     coefs [0] = 1.0;
-    for (s=0, dPlusS=dPlus, dMinusS=dMinus, coefsS=coefs+1, dCoefsS=dCoefs+1,
+    for (s=0, dPlusS=dPlus, dMinusS=dMinus, coefsS=coefs+1, dCoefsS=dCoefs ? dCoefs+1 : NULL,
          rghtKnot=knots+iLeft, leftKnot = rghtKnot-1;
          s < order-1;
-         dPlusS++, dMinusS++, coefsS++, dCoefsS++, leftKnot--, rghtKnot++, s++)
+         dPlusS++, dMinusS++, coefsS++, leftKnot--, rghtKnot++, s++)
         {
         *dPlusS = *rghtKnot - u;
         *dMinusS = u - *leftKnot;
         nextC = nextDc = 0.0;
         for(coefsEnd=coefs+s, coefsR=coefs, dCoefsR=dCoefs, dPlusR=dPlus, dMinusR=dMinus+s;
             coefsR <= coefsEnd;
-            coefsR++, dCoefsR++, dPlusR++, dMinusR--)
+            coefsR++, dPlusR++, dMinusR--)
             {
             denom = *dPlusR + *dMinusR;
             m = denom == 0.0 ? *coefsR : (*coefsR / denom);
@@ -150,10 +150,11 @@ int             closed
                 n = denom == 0.0 ? *dCoefsR : (*dCoefsR / denom);
                 *dCoefsR = nextDc + *dPlusR * n - m;
                 nextDc = *dMinusR * n + m;
+                dCoefsR++;
                 }
             }
         *coefsS = nextC;
-        if (dCoefs) *dCoefsS = nextDc;
+        if (dCoefs) *dCoefsS++ = nextDc;
         }
     }
 
@@ -239,10 +240,11 @@ int             closed
     if (ddCoefs) ddCoefs[0] = 0.0;
 
     coefs [0] = 1.0;
-    for (s=0, dPlusS=dPlus, dMinusS=dMinus, coefsS=coefs+1, dCoefsS=dCoefs+1,
-         ddCoefsS=ddCoefs+1, rghtKnot=knots+iLeft, leftKnot = rghtKnot-1;
+    for (s=0, dPlusS=dPlus, dMinusS=dMinus, coefsS=coefs+1,
+         dCoefsS=dCoefs ? dCoefs+1 : NULL,
+         ddCoefsS=ddCoefs ? ddCoefs+1 : NULL, rghtKnot=knots+iLeft, leftKnot = rghtKnot-1;
          s < order-1;
-         dPlusS++, dMinusS++, coefsS++, dCoefsS++, ddCoefsS++,
+         dPlusS++, dMinusS++, coefsS++,
          leftKnot--, rghtKnot++, s++)
         {
         *dPlusS = *rghtKnot - u;
@@ -251,7 +253,7 @@ int             closed
         for(coefsEnd=coefs+s, coefsR=coefs, dCoefsR=dCoefs, ddCoefsR=ddCoefs,
             dPlusR=dPlus, dMinusR=dMinus+s;
             coefsR <= coefsEnd;
-            coefsR++, dCoefsR++, ddCoefsR++, dPlusR++, dMinusR--)
+            coefsR++, dPlusR++, dMinusR--)
             {
             denom = *dPlusR + *dMinusR;
             m = *coefsR / denom;
@@ -263,17 +265,19 @@ int             closed
                 n = *dCoefsR / denom;
                 *dCoefsR = nextDc + *dPlusR * n - m;
                 nextDc = *dMinusR * n + m;
+                dCoefsR++;
                 }
             if (ddCoefs)
                 {
                 l = *ddCoefsR / denom;
                 *ddCoefsR = nextDDc + *dPlusR * l - 2.0 * n;
                 nextDDc = *dMinusR * l + 2.0 * n;
+                ddCoefsR++;
                 }
             }
         *coefsS = nextC;
-        if (dCoefs) *dCoefsS = nextDc;
-        if (ddCoefs) *ddCoefsS = nextDDc;
+        if (dCoefs) *dCoefsS++ = nextDc;
+        if (ddCoefs) *ddCoefsS++ = nextDDc;
         }
     }
 

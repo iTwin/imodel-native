@@ -530,6 +530,7 @@ struct ParameterExp final : ValueExp
         bool IsNamedParameter() const { return !m_parameterName.empty(); }
         Utf8StringCR GetParameterName() const { return m_parameterName; }
         int GetParameterIndex() const { return m_parameterIndex; }
+        void SetParameterIndex(int index) { m_parameterIndex = index; }
     };
 
 //=======================================================================================
