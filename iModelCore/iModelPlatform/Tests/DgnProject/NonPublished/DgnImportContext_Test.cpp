@@ -758,6 +758,80 @@ struct BulkCloneTest : ImportTest
         stmt->BindId(1, targetId);
         return BE_SQLITE_ROW == stmt->Step() ? stmt->GetValueInt(0) : -1;
         }
+
+    ECN::IECInstancePtr CreateAspectInstance(DgnDbR db, Utf8CP schemaName, Utf8CP className)
+        {
+        ECN::ECClassCP aspectClass = db.Schemas().GetClass(schemaName, className);
+        EXPECT_TRUE(nullptr != aspectClass) << className;
+        return nullptr != aspectClass ? aspectClass->GetDefaultStandaloneEnabler()->CreateInstance() : nullptr;
+        }
+
+    void AddGenericMultiAspect(DgnElementR el, Utf8CP className, Utf8CP value)
+        {
+        ECN::IECInstancePtr instance = CreateAspectInstance(*m_db, DPTEST_SCHEMA_NAME, className);
+        instance->SetValue(DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty, ECN::ECValue(value));
+        DgnElement::GenericMultiAspect::AddAspect(el, *instance);
+        }
+
+    // Inserts a source element, calling addAspects to add aspects to it before it is inserted.
+    DgnElementId InsertSourceElementWithAspects(std::function<void(DgnElementR)> const& addAspects)
+        {
+        TestElementPtr el = TestElement::Create(*m_db, m_sourceModel->GetModelId(), m_sourceCategoryId);
+        addAspects(*el);
+        DgnElementCPtr inserted = el->Insert();
+        return inserted.IsValid() ? inserted->GetElementId() : DgnElementId();
+        }
+
+    static void ImportAspectTestSchema(DgnDbR db)
+        {
+        ECN::ECSchemaReadContextPtr context = ECN::ECSchemaReadContext::CreateContext();
+        context->AddSchemaLocater(db.GetSchemaLocater());
+        ECN::ECSchemaPtr schema;
+        ASSERT_EQ(ECN::SchemaReadStatus::Success, ECN::ECSchema::ReadFromXmlString(schema, R"xml(
+            <ECSchema schemaName="BulkCloneAspects" alias="bca" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+                <ECSchemaReference name="BisCore" version="1.0.0" alias="bis"/>
+                <ECEntityClass typeName="RefAspect" modifier="Sealed">
+                    <BaseClass>bis:ElementMultiAspect</BaseClass>
+                    <ECNavigationProperty propertyName="Target" relationshipName="ElementIsReferencedByRefAspect" direction="Backward"/>
+                </ECEntityClass>
+                <ECEntityClass typeName="IdAspect" modifier="Sealed">
+                    <BaseClass>bis:ElementMultiAspect</BaseClass>
+                    <ECProperty propertyName="Ref" typeName="long" extendedTypeName="Id"/>
+                </ECEntityClass>
+                <ECRelationshipClass typeName="ElementIsReferencedByRefAspect" strength="referencing" modifier="None">
+                    <Source multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="true"><Class class="bis:Element"/></Source>
+                    <Target multiplicity="(0..*)" roleLabel="refers to" polymorphic="true"><Class class="RefAspect"/></Target>
+                </ECRelationshipClass>
+                <ECRelationshipClass typeName="ElementOwnsRefAspects" strength="embedding" modifier="None">
+                    <BaseClass>bis:ElementOwnsMultiAspects</BaseClass>
+                    <Source multiplicity="(1..1)" roleLabel="owns" polymorphic="true"><Class class="bis:Element"/></Source>
+                    <Target multiplicity="(0..*)" roleLabel="is owned by" polymorphic="false"><Class class="RefAspect"/></Target>
+                </ECRelationshipClass>
+            </ECSchema>)xml", *context));
+        ASSERT_EQ(SchemaStatus::Success, db.ImportSchemas(bvector<ECN::ECSchemaCP>{schema.get()}));
+        }
+
+    // Inserts a source element with a RefAspect, owned through ElementOwnsRefAspects, that refers to referencedId, or to its owner if referencedId is invalid.
+    DgnElementId InsertSourceElementWithRefAspect(DgnElementId referencedId)
+        {
+        DgnElementId ownerId = InsertSourceElement();
+        DgnElementPtr owner = m_db->Elements().GetForEdit<DgnElement>(ownerId);
+        ECN::IECInstancePtr instance = CreateAspectInstance(*m_db, "BulkCloneAspects", "RefAspect");
+        instance->SetValue("Element", ECN::ECValue(ownerId, m_db->Schemas().GetClassId("BulkCloneAspects", "ElementOwnsRefAspects")));
+        instance->SetValue("Target", ECN::ECValue(referencedId.IsValid() ? referencedId : ownerId, m_db->Schemas().GetClassId("BulkCloneAspects", "ElementIsReferencedByRefAspect")));
+        DgnElement::GenericMultiAspect::AddAspect(*owner, *instance);
+        EXPECT_EQ(DgnDbStatus::Success, owner->Update());
+        return ownerId;
+        }
+
+    static bool Contains(bvector<DgnElementId> const& ids, DgnElementId id) {return ids.end() != std::find(ids.begin(), ids.end(), id);}
+
+    static BulkCloneElementsOptions NativeAspectOptions()
+        {
+        BulkCloneElementsOptions opts;
+        opts.aspects = BulkCloneAspects::Native;
+        return opts;
+        }
 };
 
 //---------------------------------------------------------------------------------------
@@ -966,4 +1040,194 @@ TEST_F(BulkCloneTest, RequiresDifferentDbs)
     EXPECT_EQ(DgnDbStatus::BadArg, result.status);
     EXPECT_EQ(0u, result.inserted.size());
     EXPECT_EQ(0u, result.deferred.size());
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, NativeCopiesGenericAspects)
+    {
+    SetUpDbs();
+    DgnElementId ownerId = InsertSourceElementWithAspects([this](DgnElementR el)
+        {
+        ECN::IECInstancePtr unique = CreateAspectInstance(*m_db, DPTEST_SCHEMA_NAME, DPTEST_CLASS_TestUniqueAspectNoHandler);
+        unique->SetValue(DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty, ECN::ECValue("U"));
+        DgnElement::GenericUniqueAspect::SetAspect(el, *unique);
+        AddGenericMultiAspect(el, DPTEST_CLASS_TestMultiAspectNoHandler, "M1");
+        AddGenericMultiAspect(el, DPTEST_CLASS_TestMultiAspectNoHandler, "M2");
+        });
+    ASSERT_TRUE(ownerId.IsValid());
+    DgnElementId plainId = InsertSourceElement();
+
+    bvector<Utf8String> hookClasses;
+    BulkCloneElementsOptions opts = NativeAspectOptions();
+    opts.insertAspect = [&hookClasses, this](DgnElementCR owner, ECN::ECClassCR aspectClass, std::function<DgnDbStatus()> const& write)
+        {
+        EXPECT_EQ(&owner.GetDgnDb(), m_targetDb.get());
+        EXPECT_EQ(&aspectClass.GetSchema(), m_targetDb->Schemas().GetSchema(DPTEST_SCHEMA_NAME));
+        hookClasses.push_back(aspectClass.GetName());
+        return write();
+        };
+    BulkCloneElementsResult result = m_context->BulkCloneElements({ownerId, plainId}, opts);
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(0u, result.deferred.size());
+    EXPECT_EQ(2u, result.inserted.size());
+    EXPECT_EQ(0u, result.aspectOwnerIds.size());
+    EXPECT_EQ(3u, result.aspectCount);
+    EXPECT_EQ(3u, hookClasses.size());
+
+    DgnElementId targetOwnerId = m_context->FindElementId(ownerId);
+    ASSERT_TRUE(targetOwnerId.IsValid());
+    CachedECSqlStatementPtr stmt = m_targetDb->GetPreparedECSqlStatement("SELECT " DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty ", Element.RelECClassId FROM " DPTEST_SCHEMA(DPTEST_CLASS_TestMultiAspectNoHandler) " WHERE Element.Id=? ORDER BY 1");
+    ASSERT_TRUE(stmt.IsValid());
+    stmt->BindId(1, targetOwnerId);
+    ECN::ECClassId ownsMultiAspects = m_targetDb->Schemas().GetClassId(BIS_ECSCHEMA_NAME, BIS_REL_ElementOwnsMultiAspects);
+    for (Utf8CP expected : {"M1", "M2"})
+        {
+        ASSERT_EQ(BE_SQLITE_ROW, stmt->Step());
+        EXPECT_STREQ(expected, stmt->GetValueText(0));
+        EXPECT_EQ(ownsMultiAspects, stmt->GetValueId<ECN::ECClassId>(1));
+        }
+    EXPECT_EQ(BE_SQLITE_DONE, stmt->Step());
+
+    stmt = m_targetDb->GetPreparedECSqlStatement("SELECT " DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty " FROM " DPTEST_SCHEMA(DPTEST_CLASS_TestUniqueAspectNoHandler) " WHERE Element.Id=?");
+    ASSERT_TRUE(stmt.IsValid());
+    stmt->BindId(1, targetOwnerId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt->Step());
+    EXPECT_STREQ("U", stmt->GetValueText(0));
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, NativeAspectFallbacks)
+    {
+    SetUpDbs();
+    // An aspect class with a handler makes the element fall back, and none of its aspects are copied.
+    DgnElementId withHandlerId = InsertSourceElementWithAspects([this](DgnElementR el)
+        {
+        AddGenericMultiAspect(el, DPTEST_CLASS_TestMultiAspectNoHandler, "generic");
+        DgnElement::MultiAspect::AddAspect(el, *TestMultiAspect::Create("handled"));
+        });
+    DgnElementId genericId = InsertSourceElementWithAspects([this](DgnElementR el) {AddGenericMultiAspect(el, DPTEST_CLASS_TestMultiAspectNoHandler, "generic");});
+
+    BulkCloneElementsResult result = m_context->BulkCloneElements({withHandlerId, genericId}, NativeAspectOptions());
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(2u, result.inserted.size());
+    ASSERT_EQ(1u, result.aspectOwnerIds.size());
+    EXPECT_EQ(withHandlerId, result.aspectOwnerIds[0]);
+    EXPECT_EQ(1u, result.aspectCount);
+    EXPECT_EQ(0, CountTargetAspects(m_context->FindElementId(withHandlerId)));
+    EXPECT_EQ(1, CountTargetAspects(m_context->FindElementId(genericId)));
+
+    // allowNativeAspectClass can reject a class.
+    DgnElementId rejectedId = InsertSourceElementWithAspects([this](DgnElementR el) {AddGenericMultiAspect(el, DPTEST_CLASS_TestMultiAspectNoHandler, "rejected");});
+    BulkCloneElementsOptions opts = NativeAspectOptions();
+    opts.allowNativeAspectClass = [](ECN::ECClassCR aspectClass) {return !aspectClass.GetName().Equals(DPTEST_CLASS_TestMultiAspectNoHandler);};
+    result = m_context->BulkCloneElements({rejectedId}, opts);
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    ASSERT_EQ(1u, result.aspectOwnerIds.size());
+    EXPECT_EQ(rejectedId, result.aspectOwnerIds[0]);
+    EXPECT_EQ(0u, result.aspectCount);
+    EXPECT_EQ(0, CountTargetAspects(m_context->FindElementId(rejectedId)));
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, NativeAspectsSkipExcludedClasses)
+    {
+    SetUpDbs();
+    // Excluding a base class excludes its subclasses, including ones that have handlers.
+    DgnElementId ownerId = InsertSourceElementWithAspects([this](DgnElementR el)
+        {
+        AddGenericMultiAspect(el, DPTEST_CLASS_TestMultiAspectNoHandler, "generic");
+        DgnElement::MultiAspect::AddAspect(el, *TestMultiAspect::Create("handled"));
+        ECN::IECInstancePtr unique = CreateAspectInstance(*m_db, DPTEST_SCHEMA_NAME, DPTEST_CLASS_TestUniqueAspectNoHandler);
+        unique->SetValue(DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty, ECN::ECValue("U"));
+        DgnElement::GenericUniqueAspect::SetAspect(el, *unique);
+        });
+
+    BulkCloneElementsOptions opts = NativeAspectOptions();
+    opts.excludedAspectClassIds.insert(DgnClassId(m_db->Schemas().GetClassId(BIS_ECSCHEMA_NAME, BIS_CLASS_ElementMultiAspect).GetValue()));
+    BulkCloneElementsResult result = m_context->BulkCloneElements({ownerId}, opts);
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(1u, result.inserted.size());
+    EXPECT_EQ(0u, result.aspectOwnerIds.size());
+    EXPECT_EQ(1u, result.aspectCount);
+    DgnElementId targetOwnerId = m_context->FindElementId(ownerId);
+    EXPECT_EQ(0, CountTargetAspects(targetOwnerId));
+    CachedStatementPtr stmt = m_targetDb->GetCachedStatement("SELECT COUNT(*) FROM " BIS_TABLE(BIS_CLASS_ElementUniqueAspect) " WHERE ElementId=?");
+    stmt->BindId(1, targetOwnerId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt->Step());
+    EXPECT_EQ(1, stmt->GetValueInt(0));
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, NativeAspectReferences)
+    {
+    SetUpDbs();
+    ImportAspectTestSchema(*m_db);
+    ImportAspectTestSchema(*m_targetDb);
+
+    DgnElementId referencedId = InsertSourceElement();
+    DgnElementId refersToUnmappedId = InsertSourceElementWithRefAspect(referencedId);
+    DgnElementId refersToSelfId = InsertSourceElementWithRefAspect(DgnElementId());
+    DgnElementId withIdPropertyId = InsertSourceElementWithAspects([this](DgnElementR el)
+        {
+        ECN::IECInstancePtr instance = CreateAspectInstance(*m_db, "BulkCloneAspects", "IdAspect");
+        instance->SetValue("Ref", ECN::ECValue((int64_t) 0x1234));
+        DgnElement::GenericMultiAspect::AddAspect(el, *instance);
+        });
+
+    // An aspect that refers to an unmapped element, or that has an Id property that would not be remapped, falls back.
+    BulkCloneElementsResult result = m_context->BulkCloneElements({refersToUnmappedId, refersToSelfId, withIdPropertyId}, NativeAspectOptions());
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(3u, result.inserted.size());
+    EXPECT_EQ(2u, result.aspectOwnerIds.size());
+    EXPECT_TRUE(Contains(result.aspectOwnerIds, refersToUnmappedId));
+    EXPECT_TRUE(Contains(result.aspectOwnerIds, withIdPropertyId));
+    EXPECT_EQ(1u, result.aspectCount);
+
+    // Once the referenced element is mapped, the aspect is copied and refers to its clone.
+    DgnElementId refersToMappedId = InsertSourceElementWithRefAspect(referencedId);
+    result = m_context->BulkCloneElements({referencedId, refersToMappedId}, NativeAspectOptions());
+    ASSERT_EQ(DgnDbStatus::Success, result.status);
+    EXPECT_EQ(2u, result.inserted.size());
+    EXPECT_EQ(0u, result.aspectOwnerIds.size());
+    EXPECT_EQ(1u, result.aspectCount);
+
+    CachedECSqlStatementPtr stmt = m_targetDb->GetPreparedECSqlStatement("SELECT Element.Id, Element.RelECClassId, Target.Id FROM bca.RefAspect ORDER BY ECInstanceId");
+    ASSERT_TRUE(stmt.IsValid());
+    ECN::ECClassId ownsRefAspects = m_targetDb->Schemas().GetClassId("BulkCloneAspects", "ElementOwnsRefAspects");
+    ASSERT_TRUE(ownsRefAspects.IsValid());
+    ASSERT_EQ(BE_SQLITE_ROW, stmt->Step());
+    EXPECT_EQ(m_context->FindElementId(refersToSelfId), stmt->GetValueId<DgnElementId>(0));
+    EXPECT_EQ(ownsRefAspects, stmt->GetValueId<ECN::ECClassId>(1));
+    EXPECT_EQ(m_context->FindElementId(refersToSelfId), stmt->GetValueId<DgnElementId>(2));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt->Step());
+    EXPECT_EQ(m_context->FindElementId(refersToMappedId), stmt->GetValueId<DgnElementId>(0));
+    EXPECT_EQ(ownsRefAspects, stmt->GetValueId<ECN::ECClassId>(1));
+    EXPECT_EQ(m_context->FindElementId(referencedId), stmt->GetValueId<DgnElementId>(2));
+    EXPECT_EQ(BE_SQLITE_DONE, stmt->Step());
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(BulkCloneTest, NativeAspectWriteFailureStopsTheCall)
+    {
+    SetUpDbs();
+    DgnElementId ownerId = InsertSourceElementWithAspects([this](DgnElementR el) {AddGenericMultiAspect(el, DPTEST_CLASS_TestMultiAspectNoHandler, "generic");});
+    DgnElementId nextId = InsertSourceElement();
+
+    BulkCloneElementsOptions opts = NativeAspectOptions();
+    opts.insertAspect = [](DgnElementCR, ECN::ECClassCR, std::function<DgnDbStatus()> const&) {return DgnDbStatus::LockNotHeld;};
+    BulkCloneElementsResult result = m_context->BulkCloneElements({ownerId, nextId}, opts);
+    EXPECT_EQ(DgnDbStatus::LockNotHeld, result.status);
+    EXPECT_EQ(ownerId, result.failedSourceId);
+    EXPECT_EQ(0u, result.inserted.size());
+    EXPECT_EQ(0u, result.aspectCount);
     }

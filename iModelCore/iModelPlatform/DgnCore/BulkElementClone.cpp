@@ -103,6 +103,160 @@ private:
         return BE_SQLITE_ROW == stmt->Step();
         }
 
+    enum class AspectClassDisposition {Exclude, Native, NotNative};
+
+    struct AspectClassInfo
+        {
+        AspectClassDisposition disposition = AspectClassDisposition::NotNative;
+        ECN::ECClassCP sourceClass = nullptr;
+        ECN::ECClassCP targetClass = nullptr;
+        bvector<Utf8String> navPropNames; //!< Navigation properties other than Element.
+        };
+
+    struct SourceAspect
+        {
+        DgnElement::Aspect const* aspect;
+        AspectClassInfo const* info;
+        };
+
+    std::map<ECN::ECClassId, AspectClassInfo> m_aspectClasses; // not bmap: SourceAspect keeps pointers to the values
+
+    static bool IsDefaultAspectHandler(DgnDbR db, DgnClassId classId)
+        {
+        dgn_AspectHandler::Aspect* handler = dgn_AspectHandler::Aspect::FindHandler(db, classId);
+        return nullptr == handler || handler == &dgn_AspectHandler::Aspect::GetHandler();
+        }
+
+    AspectClassDisposition ComputeAspectClassDisposition(AspectClassInfo& info)
+        {
+        ECN::ECClassCR sourceClass = *info.sourceClass;
+        for (DgnClassId excludedId : m_opts.excludedAspectClassIds)
+            {
+            ECN::ECClassCP excludedClass = m_sourceDb.Schemas().GetClass(excludedId);
+            if (nullptr != excludedClass && sourceClass.Is(excludedClass))
+                return AspectClassDisposition::Exclude;
+            }
+
+        // DgnElement::Aspect::_CloneForImport copies only generic aspects, remapping their navigation properties.
+        info.targetClass = m_targetDb.Schemas().GetClass(sourceClass.GetSchema().GetName(), sourceClass.GetName());
+        if (nullptr == info.targetClass ||
+            !IsDefaultAspectHandler(m_sourceDb, DgnClassId(sourceClass.GetId().GetValue())) ||
+            !IsDefaultAspectHandler(m_targetDb, DgnClassId(info.targetClass->GetId().GetValue())))
+            return AspectClassDisposition::NotNative;
+
+        for (ECN::ECPropertyCP prop : sourceClass.GetProperties(true))
+            {
+            if (ECN::PrimitiveECPropertyCP primitive = prop->GetAsPrimitiveProperty())
+                {
+                if (primitive->GetExtendedTypeName().EqualsI("Id"))
+                    return AspectClassDisposition::NotNative;
+                }
+            else if (ECN::PrimitiveArrayECPropertyCP primitiveArray = prop->GetAsPrimitiveArrayProperty())
+                {
+                if (primitiveArray->GetExtendedTypeName().EqualsI("Id"))
+                    return AspectClassDisposition::NotNative;
+                }
+            else if (nullptr != prop->GetAsNavigationProperty() && !prop->GetName().Equals("Element"))
+                {
+                info.navPropNames.push_back(prop->GetName());
+                }
+            }
+
+        if (m_opts.allowNativeAspectClass && !m_opts.allowNativeAspectClass(*info.targetClass))
+            return AspectClassDisposition::NotNative;
+
+        return AspectClassDisposition::Native;
+        }
+
+    AspectClassInfo const* GetAspectClassInfo(ECN::ECClassId sourceClassId)
+        {
+        auto found = m_aspectClasses.find(sourceClassId);
+        if (found != m_aspectClasses.end())
+            return &found->second;
+
+        AspectClassInfo info;
+        info.sourceClass = m_sourceDb.Schemas().GetClass(sourceClassId);
+        if (nullptr != info.sourceClass)
+            info.disposition = ComputeAspectClassDisposition(info);
+        return &(m_aspectClasses[sourceClassId] = info);
+        }
+
+    bool AspectRefersToUnmappedElement(SourceAspect const& sourceAspect, DgnElementId ownerId)
+        {
+        for (Utf8StringCR name : sourceAspect.info->navPropNames)
+            {
+            ECN::ECValue value;
+            if (DgnDbStatus::Success != sourceAspect.aspect->GetPropertyValue(value, name.c_str()) || value.IsNull())
+                continue;
+
+            DgnElementId referencedId = value.GetNavigationInfo().GetId<DgnElementId>();
+            if (referencedId.IsValid() && referencedId != ownerId && !m_context.FindElementId(referencedId).IsValid())
+                return true;
+            }
+        return false;
+        }
+
+    //! Loads the source element's aspects that BulkCloneAspects::Native copies. Returns false if they cannot all be copied.
+    bool GetNativeAspects(bvector<SourceAspect>& aspects, DgnElementCR source)
+        {
+        DgnElementId sourceId = source.GetElementId();
+        CachedStatementPtr stmt = m_sourceDb.GetCachedStatement(
+            "SELECT Id, ECClassId, 0 FROM " BIS_TABLE(BIS_CLASS_ElementMultiAspect) " WHERE ElementId=?1"
+            " UNION ALL SELECT Id, ECClassId, 1 FROM " BIS_TABLE(BIS_CLASS_ElementUniqueAspect) " WHERE ElementId=?1");
+        stmt->BindId(1, sourceId);
+        while (BE_SQLITE_ROW == stmt->Step())
+            {
+            AspectClassInfo const* info = GetAspectClassInfo(stmt->GetValueId<ECN::ECClassId>(1));
+            if (AspectClassDisposition::Exclude == info->disposition)
+                continue;
+            if (AspectClassDisposition::Native != info->disposition)
+                return false;
+
+            DgnElement::Aspect const* aspect = 0 != stmt->GetValueInt(2) ?
+                static_cast<DgnElement::Aspect const*>(DgnElement::UniqueAspect::GetAspect(source, *info->sourceClass)) :
+                static_cast<DgnElement::Aspect const*>(DgnElement::MultiAspect::GetAspect(source, *info->sourceClass, stmt->GetValueId<ECInstanceId>(0)));
+            if (nullptr == aspect)
+                return false;
+
+            aspects.push_back({aspect, info});
+            }
+
+        for (SourceAspect const& aspect : aspects)
+            {
+            if (AspectRefersToUnmappedElement(aspect, sourceId))
+                return false;
+            }
+        return true;
+        }
+
+    //! Copies the aspects of a source element to its inserted clone. Returns false if nothing was written because an aspect
+    //! could not be cloned, and an error if a write failed.
+    bool InsertNativeAspects(DgnDbStatus& status, bvector<SourceAspect> const& aspects, DgnElementCR source, DgnElementCR inserted)
+        {
+        status = DgnDbStatus::Success;
+
+        // Clone after the owner is inserted and mapped, so that each clone's Element property refers to it.
+        bvector<RefCountedPtr<DgnElement::Aspect>> clones;
+        clones.reserve(aspects.size());
+        for (SourceAspect const& aspect : aspects)
+            {
+            RefCountedPtr<DgnElement::Aspect> clone = aspect.aspect->_CloneForImport(source, m_context);
+            if (!clone.IsValid())
+                return false;
+            clones.push_back(clone);
+            }
+
+        for (size_t i = 0; i < clones.size(); ++i)
+            {
+            DgnElement::Aspect& clone = *clones[i];
+            auto write = [&clone, &inserted]() {return clone.InsertThis(inserted);};
+            status = m_opts.insertAspect ? m_opts.insertAspect(inserted, *aspects[i].info->targetClass, write) : write();
+            if (DgnDbStatus::Success != status)
+                return true;
+            }
+        return true;
+        }
+
     //! Returns true and sets reason if the source element must be deferred. Checks run cheapest first.
     bool MustDefer(BulkCloneDeferReason& reason, bool& hasAspects, DgnElementCR source)
         {
@@ -186,6 +340,9 @@ public:
             BeGuid federationGuid = source->GetFederationGuid();
             clone->SetFederationGuid(federationGuid.IsValid() ? federationGuid : BeGuid(true));
 
+            bvector<SourceAspect> nativeAspects;
+            bool copyAspects = hasAspects && BulkCloneAspects::Native == m_opts.aspects && GetNativeAspects(nativeAspects, *source);
+
             // Cloning may legitimately import things such as GeometryParts, so only count changes made by the insert itself.
             int64_t changesBeforeInsert = m_targetDb.GetTotalModifiedRowCount64();
             status = DgnDbStatus::Success;
@@ -208,8 +365,21 @@ public:
 
             DgnElementId targetId = inserted->GetElementId();
             m_context.AddElementId(sourceId, targetId);
+            if (copyAspects)
+                {
+                copyAspects = InsertNativeAspects(status, nativeAspects, *source, *inserted);
+                if (DgnDbStatus::Success != status)
+                    {
+                    result.status = status;
+                    result.failedSourceId = sourceId;
+                    return result;
+                    }
+                if (copyAspects)
+                    result.aspectCount += nativeAspects.size();
+                }
+
             result.inserted.push_back(make_bpair(sourceId, targetId));
-            if (hasAspects)
+            if (hasAspects && !copyAspects)
                 result.aspectOwnerIds.push_back(sourceId);
 
             if (m_opts.dropFromPool)

@@ -8081,6 +8081,8 @@ public:
         bmap<DgnClassId, bool> m_elementOverrides;
         bmap<DgnModelId, bool> m_modelOverrides;
         bmap<DgnClassId, bool> m_parentOverrides;
+        Napi::Value m_baseAspectOnInsert;
+        Napi::Value m_baseAspectOnInserted;
 
         Napi::Object GetJsClass(Utf8StringCR classFullName)
             {
@@ -8142,6 +8144,9 @@ public:
             m_baseOnInsert = GetJsClass("BisCore:Element").Get("onInsert");
             m_baseOnChildInsert = GetJsClass("BisCore:Element").Get("onChildInsert");
             m_baseOnInsertElement = GetJsClass("BisCore:Model").Get("onInsertElement");
+            Napi::Object baseAspect = GetJsClass("BisCore:ElementAspect");
+            m_baseAspectOnInsert = baseAspect.Get("onInsert");
+            m_baseAspectOnInserted = baseAspect.Get("onInserted");
             }
 
         DgnElementCPtr Insert(DgnElementR clone, DgnDbStatus& status)
@@ -8178,6 +8183,35 @@ public:
             SetNapiObj setNapiObj(clone, &propsObj);
             return clone.Insert(&status);
             }
+
+        // Aspects are copied natively only if their JavaScript class uses the base ElementAspect insert handlers.
+        bool AllowNativeAspectClass(ECN::ECClassCR aspectClass)
+            {
+            Napi::HandleScope scope(m_env);
+            Napi::Object jsClass = GetJsClass(aspectClass.GetFullName());
+            return jsClass.Get("onInsert").StrictEquals(m_baseAspectOnInsert) && jsClass.Get("onInserted").StrictEquals(m_baseAspectOnInserted);
+            }
+
+        // Calls the base ElementAspect handlers with the props they use, as IModelDb.Elements.insertAspect does.
+        DgnDbStatus InsertAspect(DgnElementCR owner, ECN::ECClassCR aspectClass, std::function<DgnDbStatus()> const& write)
+            {
+            Napi::HandleScope scope(m_env);
+            Napi::Object element = Napi::Object::New(m_env);
+            element.Set("id", Napi::String::New(m_env, owner.GetElementId().ToHexStr().c_str()));
+            Napi::Object props = Napi::Object::New(m_env);
+            props.Set(DgnElement::json_classFullName(), Napi::String::New(m_env, aspectClass.GetFullName()));
+            props.Set("element", element);
+            Napi::Object arg = Napi::Object::New(m_env);
+            arg.Set(DgnElement::json_model(), Napi::String::New(m_env, owner.GetModelId().ToHexStr().c_str()));
+            arg.Set("props", props);
+
+            DgnClassId classId(aspectClass.GetId().GetValue());
+            m_db.CallJsHandlerMethod(classId, "onInsert", arg);
+            DgnDbStatus status = write();
+            if (DgnDbStatus::Success == status)
+                m_db.CallJsHandlerMethod(classId, "onInserted", arg);
+            return status;
+            }
         };
 
     Napi::Value BulkCloneElements(NapiInfoCR info)
@@ -8197,10 +8231,20 @@ public:
 
             Napi::Object jsOpts = info[1].As<Napi::Object>();
             Napi::Value aspects = jsOpts.Get("aspects");
-            if (aspects.IsString() && aspects.As<Napi::String>().Utf8Value() == "insertElementOnly")
+            Utf8String aspectsStr = aspects.IsString() ? aspects.As<Napi::String>().Utf8Value() : "";
+            if (aspectsStr == "insertElementOnly")
                 opts.aspects = BulkCloneAspects::InsertElementOnly;
-            else if (!aspects.IsUndefined() && !(aspects.IsString() && aspects.As<Napi::String>().Utf8Value() == "defer"))
-                THROW_JS_IMODEL_NATIVE_EXCEPTION(Env(), "options.aspects must be \"defer\" or \"insertElementOnly\"", IModelJsNativeErrorKey::BadArg);
+            else if (aspectsStr == "native")
+                opts.aspects = BulkCloneAspects::Native;
+            else if (!aspects.IsUndefined() && aspectsStr != "defer")
+                THROW_JS_IMODEL_NATIVE_EXCEPTION(Env(), "options.aspects must be \"defer\", \"insertElementOnly\" or \"native\"", IModelJsNativeErrorKey::BadArg);
+
+            Napi::Value excludedAspectClassIds = jsOpts.Get("excludedAspectClassIds");
+            if (!excludedAspectClassIds.IsUndefined())
+                {
+                for (BeInt64Id id : ParseIdArray(Env(), excludedAspectClassIds, "options.excludedAspectClassIds"))
+                    opts.excludedAspectClassIds.insert(DgnClassId(id.GetValue()));
+                }
 
             Napi::Value deferredClassIds = jsOpts.Get("deferredClassIds");
             if (!deferredClassIds.IsUndefined())
@@ -8224,6 +8268,8 @@ public:
                 {
                 insertHandler = std::make_unique<BulkCloneInsertHandler>(Env(), targetDb, jsDbObj, getJsClass.As<Napi::Function>());
                 opts.insertElement = [&insertHandler](DgnElementR clone, DgnDbStatus& status) {return insertHandler->Insert(clone, status);};
+                opts.allowNativeAspectClass = [&insertHandler](ECN::ECClassCR aspectClass) {return insertHandler->AllowNativeAspectClass(aspectClass);};
+                opts.insertAspect = [&insertHandler](DgnElementCR owner, ECN::ECClassCR aspectClass, std::function<DgnDbStatus()> const& write) {return insertHandler->InsertAspect(owner, aspectClass, write);};
                 }
             }
 
@@ -8260,6 +8306,7 @@ public:
         jsResult.Set("deferredIds", deferredIds);
         jsResult.Set("deferredReasons", deferredReasons);
         jsResult.Set("aspectOwnerIds", aspectOwnerIds);
+        jsResult.Set("aspectCount", Napi::Number::New(Env(), (double) result.aspectCount));
         return jsResult;
         }
 
