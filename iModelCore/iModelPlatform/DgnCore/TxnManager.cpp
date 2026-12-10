@@ -1044,9 +1044,10 @@ static void InvalidateGcsIfChanged(DgnDbR dgndb, ChangeStreamCR changeStream, bo
         Utf8CP propertyName = nameValue.IsValid() && nameValue.GetValueType() == DbValueType::TextVal ? nameValue.GetValueText() : nullptr;
         if (propertyNamespace != nullptr && propertyName != nullptr) {
             auto const& gcsProperty = DgnProjectProperty::DgnGCS();
+            auto const& horizontalProperty = DgnProjectProperty::DgnGCSHorizontalCRS();
             auto const& verticalProperty = DgnProjectProperty::DgnGCSVerticalCRS();
             if (0 == strcmp(propertyNamespace, gcsProperty.GetNamespace()) &&
-                (0 == strcmp(propertyName, gcsProperty.GetName()) || 0 == strcmp(propertyName, verticalProperty.GetName()))) {
+                (0 == strcmp(propertyName, gcsProperty.GetName()) || 0 == strcmp(propertyName, horizontalProperty.GetName()) || 0 == strcmp(propertyName, verticalProperty.GetName()))) {
                 dgndb.GeoLocation().InvalidateGCS();
                 return;
             }

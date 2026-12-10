@@ -1702,6 +1702,75 @@ TEST_F(SetAndGetDgnGeoCoord, RejectsInvalidHorizontalRecordsWithoutCachingFailur
     EXPECT_EQ(GeoCoordinates::vdcGeoid, stored->GetNetVerticalDatumCode());
     }
 
+TEST_F(SetAndGetDgnGeoCoord, RefreshesHorizontalCrsAfterUndoRedo)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject(Db::OpenMode::ReadWrite, true);
+    ASSERT_TRUE(m_db.IsValid());
+    auto& txns = m_db->Txns();
+    ASSERT_TRUE(txns.IsTracking());
+    auto const& property = DgnProjectProperty::DgnGCSHorizontalCRS();
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(property));
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCSVerticalCRS()));
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCS()));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+
+    auto verify = [&](Utf8CP expected)
+        {
+        auto gcs = m_db->GeoLocation().GetDgnGCS();
+        EXPECT_EQ(gcs, DgnGCS::FromProject(*m_db));
+        if (nullptr == expected)
+            EXPECT_EQ(nullptr, gcs);
+        else
+            {
+            ASSERT_NE(nullptr, gcs);
+            Utf8String name;
+            EXPECT_STREQ(expected, gcs->GetDisplayName(name));
+            }
+        };
+
+    for (bool withBlob : {false, true})
+        {
+        BeJsDocument horizontal;
+        horizontal["type66Hash"] = "";
+        if (withBlob)
+            {
+            auto legacy = DgnGCS::CreateGCS("UTM84-10N", *m_db);
+            ASSERT_TRUE(legacy.IsValid() && legacy->IsValid());
+            short blob[2000];
+            uint32_t size;
+            ASSERT_EQ(SUCCESS, legacy->CreateGeoCoordType66(blob, size, *m_db, true));
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SaveProperty(DgnProjectProperty::DgnGCS(), blob, size));
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+            horizontal["type66Hash"] = MD5()(blob, size);
+            }
+
+        for (Utf8CP name : {"UTM84-11N", "UTM84-12N"})
+            {
+            horizontal["horizontalCRS"]["id"] = name;
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(property, horizontal.Stringify()));
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+            }
+        ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(property));
+        ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+
+        // Warm both caches once. Only transaction replay may refresh them from here.
+        DgnGCS::InvalidateCache(*m_db);
+        Utf8CP fallback = withBlob ? "UTM84-10N" : nullptr;
+        verify(fallback);
+        for (Utf8CP expected : {"UTM84-12N", "UTM84-11N", fallback})
+            {
+            ASSERT_EQ(DgnDbStatus::Success, txns.ReverseSingleTxn());
+            verify(expected);
+            }
+        for (Utf8CP expected : {"UTM84-11N", "UTM84-12N", fallback})
+            {
+            ASSERT_EQ(DgnDbStatus::Success, txns.ReinstateTxn());
+            verify(expected);
+            }
+        }
+    }
+
 TEST_F(SetAndGetDgnGeoCoord, RefreshesVerticalCrsAfterUndoRedo)
     {
     ASSERT_TRUE(InitGeoCoord());
