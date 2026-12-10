@@ -1700,7 +1700,7 @@ Exp::FinalizeParseStatus ParameterExp::_FinalizeParsing(ECSqlParseContext& ctx, 
     {
     if (mode == Exp::FinalizeParseMode::BeforeFinalizingChildren)
         {
-        m_parameterIndex = ctx.TrackECSqlParameter(*this);
+        ctx.TrackECSqlParameter(*this);
         return FinalizeParseStatus::NotCompleted;
         }
 
