@@ -2577,9 +2577,13 @@ BentleyStatus SchemaReader::LoadCAFromDb(ECN::IECCustomAttributeContainerR caCon
             return ERROR;
 
         Utf8CP caXml = stmt->GetValueText(1);
-        ECInstanceReadContextPtr readContext = ECInstanceReadContext::CreateContext(caClass->GetSchema());
+        SchemaDbEntry* caSchemaEntry = m_cache.Find(caClass->GetSchema().GetId());
+        ECInstanceReadContextPtr fallbackContext;
+        ECInstanceReadContextR readContext = caSchemaEntry != nullptr
+            ? caSchemaEntry->GetOrCreateCAReadContext()
+            : *(fallbackContext = ECInstanceReadContext::CreateContext(caClass->GetSchema()));
         IECInstancePtr deserializedCa = nullptr;
-        if (InstanceReadStatus::Success != IECInstance::ReadFromXmlString(deserializedCa, caXml, *readContext))
+        if (InstanceReadStatus::Success != IECInstance::ReadFromXmlString(deserializedCa, caXml, readContext))
             return ERROR;
         BeAssert(deserializedCa != nullptr);
 
