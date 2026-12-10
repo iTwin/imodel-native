@@ -20123,4 +20123,178 @@ TEST_F(SchemaUpgradeTestFixture, UpdateSchemaReferencesRetainsReferenceWhenPrope
     EXPECT_FALSE(ECSchema::IsSchemaReferenced(*testSchema, *refSchema)) << "RefSchema reference should be removed once Color property is deleted";
     }
 
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, UpgradeSchemaWithMissingCustomAttributeSchemaReferenceDoesNotResurrectDeletedCA)
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("upgrade_missing_ca_ref_no_resurrect.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="CaSchema" alias="ca" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECCustomAttributeClass typeName="MyCA" appliesTo="AnyProperty">
+                <ECProperty propertyName="Tag" typeName="string" />
+            </ECCustomAttributeClass>
+            <ECCustomAttributeClass typeName="OtherCA" appliesTo="EntityClass">
+                <ECProperty propertyName="Note" typeName="string" />
+            </ECCustomAttributeClass>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CaSchema" version="01.00.00" alias="ca" />
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="Prop" typeName="string">
+                    <ECCustomAttributes>
+                        <MyCA xmlns="CaSchema.01.00.00">
+                            <Tag>v1</Tag>
+                        </MyCA>
+                    </ECCustomAttributes>
+                </ECProperty>
+            </ECEntityClass>
+            <ECEntityClass typeName="Bar">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Simulate missing ec_SchemaReference row while ec_CustomAttribute row remains persisted.
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(
+        "DELETE FROM ec_SchemaReference WHERE "
+        "SchemaId=(SELECT Id FROM ec_Schema WHERE Name='TestSchema') AND "
+        "ReferencedSchemaId=(SELECT Id FROM ec_Schema WHERE Name='CaSchema')"));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::ReadWrite)));
+
+    // Step 1: Cleanup upgrade omits CaSchema reference and MyCA.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.1" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="Prop" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Bar">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Stale ec_CustomAttribute row must have been purged during the upgrade.
+    {
+    Statement stmt;
+    ASSERT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb,
+        "SELECT COUNT(*) FROM ec_CustomAttribute ca "
+        "JOIN ec_Class cac ON cac.Id = ca.ClassId "
+        "WHERE cac.Name='MyCA'"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(0, stmt.GetValueInt(0));
+    }
+
+    // Step 2: Later upgrade re-adds CaSchema reference for an unrelated CA (OtherCA on Bar), without MyCA on Foo.Prop.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.2" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CaSchema" version="01.00.00" alias="ca" />
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="Prop" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Bar">
+                <ECCustomAttributes>
+                    <OtherCA xmlns="CaSchema.01.00.00">
+                        <Note>unrelated</Note>
+                    </OtherCA>
+                </ECCustomAttributes>
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    ECClassCP fooClass = m_ecdb.Schemas().GetClass("TestSchema", "Foo");
+    ASSERT_NE(nullptr, fooClass);
+    ECPropertyCP prop = fooClass->GetPropertyP("Prop");
+    ASSERT_NE(nullptr, prop);
+    EXPECT_TRUE(prop->GetCustomAttribute("CaSchema", "MyCA").IsNull()) << "Deleted custom attribute must not resurrect when CaSchema reference is re-added";
+
+    ECClassCP barClass = m_ecdb.Schemas().GetClass("TestSchema", "Bar");
+    ASSERT_NE(nullptr, barClass);
+    EXPECT_TRUE(barClass->GetCustomAttribute("CaSchema", "OtherCA").IsValid());
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, UpdateSchemaReferencesRetainsReferenceWhenKoQOrMixinStillPersisted)
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("retain_schema_ref_koq_mixin.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="UnitRefSchema" alias="ur" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <Phenomenon typeName="LENGTH" definition="LENGTH" />
+            <UnitSystem typeName="SI" />
+            <Unit typeName="M" phenomenon="LENGTH" unitSystem="SI" definition="M" />
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="MixinTargetSchema" alias="mt" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECEntityClass typeName="TargetBase" modifier="Abstract" />
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.00" alias="CoreCA" />
+            <ECSchemaReference name="UnitRefSchema" version="01.00.00" alias="ur" />
+            <ECSchemaReference name="MixinTargetSchema" version="01.00.00" alias="mt" />
+            <KindOfQuantity typeName="TestKoQ" persistenceUnit="ur:M" relativeError="0.001" />
+            <ECEntityClass typeName="TestMixin" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.00">
+                        <AppliesToEntityClass>mt:TargetBase</AppliesToEntityClass>
+                    </IsMixin>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="KeepClass">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    // Minor upgrade attempts to delete TestKoQ and TestMixin and drop both references,
+    // but DoNotFailForDeletionsOrModifications suppresses those deletions.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.1" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.00" alias="CoreCA" />
+            <ECEntityClass typeName="KeepClass">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::DoNotFailForDeletionsOrModifications));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    ECSchemaCP testSchema = m_ecdb.Schemas().GetSchema("TestSchema");
+    ECSchemaCP unitRefSchema = m_ecdb.Schemas().GetSchema("UnitRefSchema");
+    ECSchemaCP mixinTargetSchema = m_ecdb.Schemas().GetSchema("MixinTargetSchema");
+    ASSERT_NE(nullptr, testSchema);
+    ASSERT_NE(nullptr, unitRefSchema);
+    ASSERT_NE(nullptr, mixinTargetSchema);
+
+    EXPECT_TRUE(ECSchema::IsSchemaReferenced(*testSchema, *unitRefSchema)) << "UnitRefSchema reference must be retained while TestKoQ uses ur:M";
+    EXPECT_TRUE(ECSchema::IsSchemaReferenced(*testSchema, *mixinTargetSchema)) << "MixinTargetSchema reference must be retained while TestMixin applies to mt:TargetBase";
+
+    KindOfQuantityCP koq = testSchema->GetKindOfQuantityCP("TestKoQ");
+    ASSERT_NE(nullptr, koq);
+    ASSERT_NE(nullptr, koq->GetPersistenceUnit());
+    EXPECT_STREQ("M", koq->GetPersistenceUnit()->GetName().c_str());
+
+    ECClassCP mixinClass = m_ecdb.Schemas().GetClass("TestSchema", "TestMixin");
+    ASSERT_NE(nullptr, mixinClass);
+    ASSERT_TRUE(mixinClass->IsEntityClass());
+    ASSERT_NE(nullptr, mixinClass->GetEntityClassCP()->GetAppliesToClass());
+    EXPECT_STREQ("TargetBase", mixinClass->GetEntityClassCP()->GetAppliesToClass()->GetName().c_str());
+    }
+
 END_ECDBUNITTESTS_NAMESPACE

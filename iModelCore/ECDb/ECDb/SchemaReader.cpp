@@ -2576,6 +2576,15 @@ BentleyStatus SchemaReader::LoadCAFromDb(ECN::IECCustomAttributeContainerR caCon
         if (caClass == nullptr)
             return ERROR;
 
+        ECSchemaCP containerSchema = caConstainer.GetContainerSchema();
+        if (containerSchema != nullptr && containerSchema != &caClass->GetSchema() && !ECSchema::IsSchemaReferenced(*containerSchema, caClass->GetSchema()))
+            {
+            LOG.warningv("SchemaReader::LoadCAFromDb - Skipping custom attribute '%s' on '%s' because ECSchema '%s' does not reference ECSchema '%s'.",
+                caClass->GetFullName(), caConstainer.GetContainerName().c_str(),
+                containerSchema->GetFullSchemaName().c_str(), caClass->GetSchema().GetFullSchemaName().c_str());
+            continue;
+            }
+
         Utf8CP caXml = stmt->GetValueText(1);
         SchemaDbEntry* caSchemaEntry = m_cache.Find(caClass->GetSchema().GetId());
         ECInstanceReadContextPtr fallbackContext;
@@ -2586,15 +2595,6 @@ BentleyStatus SchemaReader::LoadCAFromDb(ECN::IECCustomAttributeContainerR caCon
         if (InstanceReadStatus::Success != IECInstance::ReadFromXmlString(deserializedCa, caXml, readContext))
             return ERROR;
         BeAssert(deserializedCa != nullptr);
-
-        ECSchemaCP containerSchema = caConstainer.GetContainerSchema();
-        if (containerSchema != nullptr && containerSchema != &caClass->GetSchema() && !ECSchema::IsSchemaReferenced(*containerSchema, caClass->GetSchema()))
-            {
-            LOG.warningv("SchemaReader::LoadCAFromDb - Skipping custom attribute '%s' on '%s' because ECSchema '%s' does not reference ECSchema '%s'.",
-                caClass->GetFullName(), caConstainer.GetContainerName().c_str(),
-                containerSchema->GetFullSchemaName().c_str(), caClass->GetSchema().GetFullSchemaName().c_str());
-            continue;
-            }
 
         const ECObjectsStatus setStatus = caConstainer.SetCustomAttribute(*deserializedCa);
         if (ECObjectsStatus::Success != setStatus)

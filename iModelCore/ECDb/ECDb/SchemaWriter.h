@@ -220,6 +220,7 @@ struct SchemaWriter final
         static BentleyStatus UpdateSchema(Context&, ECN::SchemaChange&, ECN::ECSchemaCR oldSchema, ECN::ECSchemaCR newSchema);
         static BentleyStatus UpdateSchemaReferences(Context&, ECN::SchemaReferenceChanges&, ECN::ECSchemaCR oldSchema, ECN::ECSchemaCR newSchema);
         static BentleyStatus DeleteSchemaReferences(Context&, ECN::SchemaReferenceChanges&, ECN::ECSchemaCR oldSchema);
+        static BentleyStatus DeleteUnreferencedCustomAttributes(Context&, ECN::ECSchemaId schemaId);
         static BentleyStatus HasSchemaDependenciesOnReferencedSchema(bool& hasRefs, Context&, ECN::ECSchemaId schemaId, ECN::ECSchemaId referencedSchemaId);
         static BentleyStatus UpdateClasses(Context&, ECN::ClassChanges&, ECN::ECSchemaCR oldSchema, ECN::ECSchemaCR newSchema);
         static BentleyStatus UpdateEnumerations(Context&, ECN::EnumerationChanges&, ECN::ECSchemaCR oldSchema, ECN::ECSchemaCR newSchema);

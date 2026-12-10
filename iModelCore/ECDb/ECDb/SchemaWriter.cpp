@@ -3418,9 +3418,59 @@ BentleyStatus SchemaWriter::UpdateProperties(Context& ctx, PropertyChanges& prop
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+BentleyStatus SchemaWriter::DeleteUnreferencedCustomAttributes(Context& ctx, ECSchemaId schemaId)
+    {
+    CachedStatementPtr stmt = ctx.GetCachedStatement(
+        "DELETE FROM main." TABLE_CustomAttribute " WHERE Id IN ("
+            "SELECT ca.Id FROM main." TABLE_CustomAttribute " ca "
+            "JOIN main." TABLE_Class " cac ON cac.Id = ca.ClassId "
+            "WHERE cac.SchemaId <> ?1 "
+            "AND NOT EXISTS (SELECT 1 FROM main." TABLE_SchemaReference " sr WHERE sr.SchemaId = ?1 AND sr.ReferencedSchemaId = cac.SchemaId) "
+            "AND ("
+                "(ca.ContainerType=?2 AND ca.ContainerId=?1) OR "
+                "(ca.ContainerType=?3 AND ca.ContainerId IN (SELECT Id FROM main." TABLE_Class " WHERE SchemaId=?1)) OR "
+                "(ca.ContainerType=?4 AND ca.ContainerId IN (SELECT p.Id FROM main." TABLE_Property " p JOIN main." TABLE_Class " c ON c.Id = p.ClassId WHERE c.SchemaId=?1)) OR "
+                "(ca.ContainerType IN (?5, ?6) AND ca.ContainerId IN (SELECT rc.Id FROM main." TABLE_RelationshipConstraint " rc JOIN main." TABLE_Class " c ON c.Id = rc.RelationshipClassId WHERE c.SchemaId=?1))"
+            ")"
+        ")");
+    if (stmt == nullptr)
+        {
+        LOG.error("SchemaWriter::DeleteUnreferencedCustomAttributes - failed to prepare statement");
+        return ERROR;
+        }
+
+    if (BE_SQLITE_OK != stmt->BindId(1, schemaId) ||
+        BE_SQLITE_OK != stmt->BindInt(2, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Schema)) ||
+        BE_SQLITE_OK != stmt->BindInt(3, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Class)) ||
+        BE_SQLITE_OK != stmt->BindInt(4, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Property)) ||
+        BE_SQLITE_OK != stmt->BindInt(5, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::SourceRelationshipConstraint)) ||
+        BE_SQLITE_OK != stmt->BindInt(6, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::TargetRelationshipConstraint)))
+        {
+        LOG.error("SchemaWriter::DeleteUnreferencedCustomAttributes - failed to bind parameters");
+        return ERROR;
+        }
+
+    const DbResult rc = stmt->Step();
+    if (rc != BE_SQLITE_DONE)
+        {
+        LOG.errorv("SchemaWriter::DeleteUnreferencedCustomAttributes - step failed (rc=%d)", (int) rc);
+        return ERROR;
+        }
+
+    const int deletedCount = ctx.GetECDb().GetModifiedRowCount();
+    if (deletedCount > 0)
+        LOG.warningv("SchemaWriter::DeleteUnreferencedCustomAttributes - Removed %d custom attribute row(s) on schema %" PRIu64 " whose custom attribute schema was not referenced.", deletedCount, schemaId.GetValue());
+
+    return SUCCESS;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 BentleyStatus SchemaWriter::HasSchemaDependenciesOnReferencedSchema(bool& hasRefs, Context& ctx, ECSchemaId schemaId, ECSchemaId referencedSchemaId)
     {
     hasRefs = false;
+    {
     CachedStatementPtr stmt = ctx.GetCachedStatement(
         "SELECT 1 WHERE "
         "EXISTS(SELECT 1 FROM main." TABLE_CustomAttribute " ca "
@@ -3448,16 +3498,7 @@ BentleyStatus SchemaWriter::HasSchemaDependenciesOnReferencedSchema(bool& hasRef
             "LEFT JOIN main." TABLE_Class " ac ON ac.Id = rc.AbstractConstraintClassId "
             "LEFT JOIN main." TABLE_RelationshipConstraintClass " rcc ON rcc.ConstraintId = rc.Id "
             "LEFT JOIN main." TABLE_Class " cc ON cc.Id = rcc.ClassId "
-            "WHERE rel.SchemaId=?1 AND (ac.SchemaId=?2 OR cc.SchemaId=?2)) OR "
-        "EXISTS(SELECT 1 FROM main." TABLE_Unit " u "
-            "LEFT JOIN main." TABLE_Phenomenon " ph ON ph.Id = u.PhenomenonId "
-            "LEFT JOIN main." TABLE_UnitSystem " us ON us.Id = u.UnitSystemId "
-            "LEFT JOIN main." TABLE_Unit " iu ON iu.Id = u.InvertingUnitId "
-            "WHERE u.SchemaId=?1 AND (ph.SchemaId=?2 OR us.SchemaId=?2 OR iu.SchemaId=?2)) OR "
-        "EXISTS(SELECT 1 FROM main." TABLE_FormatCompositeUnit " fcu "
-            "JOIN main." TABLE_Format " f ON f.Id = fcu.FormatId "
-            "JOIN main." TABLE_Unit " u ON u.Id = fcu.UnitId "
-            "WHERE f.SchemaId=?1 AND u.SchemaId=?2)");
+            "WHERE rel.SchemaId=?1 AND (ac.SchemaId=?2 OR cc.SchemaId=?2))");
     if (stmt == nullptr)
         {
         LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to prepare statement");
@@ -3482,11 +3523,199 @@ BentleyStatus SchemaWriter::HasSchemaDependenciesOnReferencedSchema(bool& hasRef
         hasRefs = true;
         return SUCCESS;
         }
-    if (rc == BE_SQLITE_DONE)
-        return SUCCESS;
+    if (rc != BE_SQLITE_DONE)
+        {
+        LOG.errorv("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - step failed (rc=%d)", (int) rc);
+        return ERROR;
+        }
+    }
 
-    LOG.errorv("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - step failed (rc=%d)", (int) rc);
-    return ERROR;
+    if (ctx.IsEC32AvailableInFile())
+        {
+        CachedStatementPtr ec32Stmt = ctx.GetCachedStatement(
+            "SELECT 1 WHERE "
+            "EXISTS(SELECT 1 FROM main." TABLE_Unit " u "
+                "LEFT JOIN main." TABLE_Phenomenon " ph ON ph.Id = u.PhenomenonId "
+                "LEFT JOIN main." TABLE_UnitSystem " us ON us.Id = u.UnitSystemId "
+                "LEFT JOIN main." TABLE_Unit " iu ON iu.Id = u.InvertingUnitId "
+                "WHERE u.SchemaId=?1 AND (ph.SchemaId=?2 OR us.SchemaId=?2 OR iu.SchemaId=?2)) OR "
+            "EXISTS(SELECT 1 FROM main." TABLE_FormatCompositeUnit " fcu "
+                "JOIN main." TABLE_Format " f ON f.Id = fcu.FormatId "
+                "JOIN main." TABLE_Unit " u ON u.Id = fcu.UnitId "
+                "WHERE f.SchemaId=?1 AND u.SchemaId=?2)");
+        if (ec32Stmt == nullptr)
+            {
+            LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to prepare EC3.2 statement");
+            return ERROR;
+            }
+
+        if (BE_SQLITE_OK != ec32Stmt->BindId(1, schemaId) ||
+            BE_SQLITE_OK != ec32Stmt->BindId(2, referencedSchemaId))
+            {
+            LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to bind EC3.2 parameters");
+            return ERROR;
+            }
+
+        const DbResult rc = ec32Stmt->Step();
+        if (rc == BE_SQLITE_ROW)
+            {
+            hasRefs = true;
+            return SUCCESS;
+            }
+        if (rc != BE_SQLITE_DONE)
+            {
+            LOG.errorv("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - EC3.2 step failed (rc=%d)", (int) rc);
+            return ERROR;
+            }
+        }
+
+    // Look up the referenced schema's name and alias to check text/XML references (ec_KindOfQuantity and IsMixin.AppliesToEntityClass).
+    Utf8String refSchemaName, refSchemaAlias;
+    {
+    CachedStatementPtr schemaStmt = ctx.GetCachedStatement("SELECT Name, Alias FROM main." TABLE_Schema " WHERE Id=?1");
+    if (schemaStmt == nullptr || BE_SQLITE_OK != schemaStmt->BindId(1, referencedSchemaId))
+        {
+        LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to query referenced schema metadata");
+        return ERROR;
+        }
+    const DbResult rc = schemaStmt->Step();
+    if (rc == BE_SQLITE_ROW)
+        {
+        refSchemaName = schemaStmt->GetValueText(0);
+        refSchemaAlias = schemaStmt->GetValueText(1);
+        }
+    else if (rc != BE_SQLITE_DONE)
+        {
+        LOG.errorv("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - schema metadata step failed (rc=%d)", (int) rc);
+        return ERROR;
+        }
+    }
+
+    auto matchesReferencedSchema = [&refSchemaName, &refSchemaAlias] (Utf8StringCR prefix) -> bool
+        {
+        if (prefix.empty())
+            return false;
+        return prefix.EqualsI(refSchemaName) || (!refSchemaAlias.empty() && prefix.EqualsI(refSchemaAlias));
+        };
+
+    auto stringReferencesSchema = [&matchesReferencedSchema] (Utf8CP text) -> bool
+        {
+        if (Utf8String::IsNullOrEmpty(text))
+            return false;
+
+        // Scan for "<identifier>:" tokens (covers "alias:Unit", "alias:Format(4)[u:M]", etc.).
+        const size_t len = strlen(text);
+        for (size_t i = 0; i < len; ++i)
+            {
+            if (text[i] != ':')
+                continue;
+            size_t start = i;
+            while (start > 0 && (isalnum((unsigned char) text[start - 1]) || text[start - 1] == '_'))
+                --start;
+            if (start < i && matchesReferencedSchema(Utf8String(text + start, i - start)))
+                return true;
+            }
+        return false;
+        };
+
+    // Check ec_KindOfQuantity text references (PersistenceUnit and PresentationUnits).
+    {
+    CachedStatementPtr koqStmt = ctx.GetCachedStatement("SELECT PersistenceUnit, PresentationUnits FROM main." TABLE_KindOfQuantity " WHERE SchemaId=?1");
+    if (koqStmt == nullptr || BE_SQLITE_OK != koqStmt->BindId(1, schemaId))
+        {
+        LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to prepare KindOfQuantity statement");
+        return ERROR;
+        }
+
+    DbResult rc;
+    while ((rc = koqStmt->Step()) == BE_SQLITE_ROW)
+        {
+        if (stringReferencesSchema(koqStmt->GetValueText(0)))
+            {
+            hasRefs = true;
+            return SUCCESS;
+            }
+
+        if (!koqStmt->IsColumnNull(1))
+            {
+            Utf8CP presUnitsJson = koqStmt->GetValueText(1);
+            rapidjson::Document doc;
+            if (!doc.Parse<0>(presUnitsJson).HasParseError() && doc.IsArray())
+                {
+                for (rapidjson::Value const& entry : doc.GetArray())
+                    {
+                    if (entry.IsString() && stringReferencesSchema(entry.GetString()))
+                        {
+                        hasRefs = true;
+                        return SUCCESS;
+                        }
+                    }
+                }
+            else if (stringReferencesSchema(presUnitsJson))
+                {
+                hasRefs = true;
+                return SUCCESS;
+                }
+            }
+        }
+    if (rc != BE_SQLITE_DONE)
+        {
+        LOG.errorv("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - KindOfQuantity step failed (rc=%d)", (int) rc);
+        return ERROR;
+        }
+    }
+
+    // Check CoreCustomAttributes:IsMixin AppliesToEntityClass XML references on classes in this schema.
+    {
+    CachedStatementPtr mixinStmt = ctx.GetCachedStatement(
+        "SELECT ca.Instance FROM main." TABLE_CustomAttribute " ca "
+        "JOIN main." TABLE_Class " c ON c.Id = ca.ContainerId "
+        "JOIN main." TABLE_Class " cac ON cac.Id = ca.ClassId "
+        "JOIN main." TABLE_Schema " cas ON cas.Id = cac.SchemaId "
+        "WHERE ca.ContainerType=?1 AND c.SchemaId=?2 AND cas.Name='CoreCustomAttributes' AND cac.Name='IsMixin'");
+    if (mixinStmt == nullptr ||
+        BE_SQLITE_OK != mixinStmt->BindInt(1, Enum::ToInt(SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Class)) ||
+        BE_SQLITE_OK != mixinStmt->BindId(2, schemaId))
+        {
+        LOG.error("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - failed to prepare IsMixin statement");
+        return ERROR;
+        }
+
+    static Utf8CP const s_openTag = "<AppliesToEntityClass>";
+    static Utf8CP const s_closeTag = "</AppliesToEntityClass>";
+    const size_t openTagLen = strlen(s_openTag);
+
+    DbResult rc;
+    while ((rc = mixinStmt->Step()) == BE_SQLITE_ROW)
+        {
+        Utf8CP xml = mixinStmt->GetValueText(0);
+        if (Utf8String::IsNullOrEmpty(xml))
+            continue;
+        Utf8CP openPos = strstr(xml, s_openTag);
+        if (openPos == nullptr)
+            continue;
+        Utf8CP valStart = openPos + openTagLen;
+        Utf8CP closePos = strstr(valStart, s_closeTag);
+        if (closePos == nullptr || closePos <= valStart)
+            continue;
+
+        Utf8String appliesToVal(valStart, (size_t) (closePos - valStart));
+        Utf8String appliesToSchemaAlias, appliesToClassName;
+        if (ECObjectsStatus::Success == ECClass::ParseClassName(appliesToSchemaAlias, appliesToClassName, appliesToVal) &&
+            matchesReferencedSchema(appliesToSchemaAlias))
+            {
+            hasRefs = true;
+            return SUCCESS;
+            }
+        }
+    if (rc != BE_SQLITE_DONE)
+        {
+        LOG.errorv("SchemaWriter::HasSchemaDependenciesOnReferencedSchema - IsMixin step failed (rc=%d)", (int) rc);
+        return ERROR;
+        }
+    }
+
+    return SUCCESS;
     }
 
 //---------------------------------------------------------------------------------------
@@ -5720,6 +5949,12 @@ BentleyStatus SchemaWriter::UpdateSchema(Context& ctx, SchemaChange& schemaChang
 
     schemaChange.SetStatus(ECChange::Status::Done);
 
+    if (SUCCESS != DeleteUnreferencedCustomAttributes(ctx, schemaId))
+        {
+        LOG.debugv("SchemaWriter::UpdateSchema - failed to DeleteUnreferencedCustomAttributes for %s", newSchema.GetFullSchemaName().c_str());
+        return ERROR;
+        }
+
     if (SUCCESS != UpdateSchemaReferences(ctx, schemaChange.References(), oldSchema, newSchema))
         {
         LOG.debugv("SchemaWriter::UpdateSchema - failed to UpdateSchemaReferences for %s", newSchema.GetFullSchemaName().c_str());
@@ -5777,6 +6012,7 @@ BentleyStatus SchemaWriter::UpdateSchema(Context& ctx, SchemaChange& schemaChang
     if (SUCCESS != UpdateCustomAttributes(ctx, SchemaPersistenceHelper::GeneralizedCustomAttributeContainerType::Schema, schemaId, schemaChange.CustomAttributes(), oldSchema, newSchema))
         {
         LOG.debugv("SchemaWriter::UpdateSchema - failed to UpdateCustomAttributes for %s", newSchema.GetFullSchemaName().c_str());
+        return ERROR;
         }
 
     if (SUCCESS != DeleteSchemaReferences(ctx, schemaChange.References(), oldSchema))
