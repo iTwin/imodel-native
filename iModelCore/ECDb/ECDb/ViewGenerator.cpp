@@ -1134,20 +1134,50 @@ BentleyStatus ViewGenerator::RenderRelationshipClassEndTableMap(NativeSqlBuilder
                 unionQuerySql.AppendParenRight();
                 }
             }
-        if (foreignClassIdColumn.GetPersistenceType() == PersistenceType::Physical && referenceIdColumn.IsShared())
+        const bool hasOverlappingPartition = view->HasOverlappingPartition(*partition, true, true);
+        if (foreignClassIdColumn.GetPersistenceType() == PersistenceType::Physical && (referenceIdColumn.IsShared() || hasOverlappingPartition))
             {
-            unionQuerySql.Append(" AND ");
-            toSql(unionQuerySql, foreignClassIdColumn);
-            
-            ECRelationshipConstraintCR constraint = relationMap.GetConstraintMap(relationMap.GetForeignEnd()).GetRelationshipConstraint();
-            ECClassCP abstractConstraint = constraint.GetAbstractConstraint();
-            if (abstractConstraint == nullptr)
+            if (hasOverlappingPartition && !partition->GetMappedClassIds().empty())
                 {
-                BeAssert(false && "Expected an abstract constraint class to be defined");
-                return ERROR;
+                // Match exact mapped class IDs rather than expanding descendants, because a derived
+                // class may map the same navigation property to a different partition.
+                unionQuerySql.Append(" AND ");
+                toSql(unionQuerySql, foreignClassIdColumn);
+                bset<ECClassId> const& mappedClassIds = partition->GetMappedClassIds();
+                if (mappedClassIds.size() == 1)
+                    {
+                    unionQuerySql.Append(ExpHelper::ToSql(BooleanSqlOperator::EqualTo)).Append(*mappedClassIds.begin());
+                    }
+                else
+                    {
+                    unionQuerySql.Append(" IN (");
+                    bool first = true;
+                    for (ECClassId mappedClassId : mappedClassIds)
+                        {
+                        if (!first)
+                            unionQuerySql.AppendComma();
+                        unionQuerySql.Append(mappedClassId);
+                        first = false;
+                        }
+                    unionQuerySql.AppendParenRight();
+                    }
                 }
 
-            unionQuerySql.AppendFormatted(" IN (SELECT ClassId FROM [%s]." TABLE_ClassHierarchyCache " WHERE BaseClassId=%s)", ctx.GetSchemaManager().GetTableSpace().GetName().c_str(), abstractConstraint->GetId().ToString().c_str());
+            if (referenceIdColumn.IsShared())
+                {
+                unionQuerySql.Append(" AND ");
+                toSql(unionQuerySql, foreignClassIdColumn);
+
+                ECRelationshipConstraintCR constraint = relationMap.GetConstraintMap(relationMap.GetForeignEnd()).GetRelationshipConstraint();
+                ECClassCP abstractConstraint = constraint.GetAbstractConstraint();
+                if (abstractConstraint == nullptr)
+                    {
+                    BeAssert(false && "Expected an abstract constraint class to be defined");
+                    return ERROR;
+                    }
+
+                unionQuerySql.AppendFormatted(" IN (SELECT ClassId FROM [%s]." TABLE_ClassHierarchyCache " WHERE BaseClassId=%s)", ctx.GetSchemaManager().GetTableSpace().GetName().c_str(), abstractConstraint->GetId().ToString().c_str());
+                }
             }
 
         unionList.push_back(unionQuerySql);

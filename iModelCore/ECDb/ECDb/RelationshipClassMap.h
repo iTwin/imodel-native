@@ -133,6 +133,7 @@ struct ForeignKeyPartitionView final
             DbColumn const* m_cols[6];
             bool m_persisted = false;
             bvector<std::pair<ECN::ECClassId, ECN::ECClassId>> m_navigationProperties;
+            bset<ECN::ECClassId> m_mappedClassIds;
 
             explicit Partition(ForeignKeyPartitionView const&);
             //not copyable
@@ -165,6 +166,8 @@ struct ForeignKeyPartitionView final
             DbColumn const& GetToECClassIdColumn() const { return m_fkInfo.GetPersistedEnd() == PersistedEnd::SourceTable ? *GetSourceECClassIdColumn() : *GetTargetECClassIdColumn(); }
             NavigationInfo GetNavigationColumns() const { return NavigationInfo(GetFromECInstanceIdColumn(), GetECClassIdColumn()); }
             void AddNavigationProperty(ECN::ECClassId relationshipClassId, ECN::ECClassId declaringClassId);
+            void AddMappedClassId(ECN::ECClassId classId);
+            bset<ECN::ECClassId> const& GetMappedClassIds() const { return m_mappedClassIds; }
             bool TryGetNavigationFallback(ECN::ECClassId& relationshipClassId, bvector<ECN::ECClassId>& declaringClassIds,
                                           ECN::ECRelationshipClassCR queriedRelationship, bool polymorphic) const;
             bool IsConcrete() const;
@@ -211,9 +214,10 @@ struct ForeignKeyPartitionView final
         void UpdateFromECClassIdColumnOnInsert(bool enable) { m_updateFromECClassIdColumnOnInsert = enable; }
         bool Contains(Partition const&) const;
         BentleyStatus UpdateFromECClassIdColumn();
-        Partition const* FindCompatiblePartiton(NavigationPropertyMap const&) const;
+        Partition const* FindCompatiblePartiton(NavigationPropertyMap const&, SchemaImportContext&) const;
         std::vector<Partition const*> GetPartitions(bool onlyPhysical = false, bool onlyConcrete = false) const;
         std::vector<Partition const*> GetPartitions(DbTable const&, bool onlyPhysical = false, bool onlyConcrete = false) const;
+        bool HasOverlappingPartition(Partition const&, bool onlyPhysical = true, bool onlyConcrete = true) const;
         BentleyStatus Insert(std::unique_ptr<Partition> partition);
 
         //! param[out] otherEndTable Other end table or nullptr if not found.
