@@ -9,8 +9,8 @@
   ],
   "overrides": [
     { "name": "crashpad", "version": "2024-04-11#13" },
-    { "name": "curl", "version": "8.23.0" },
-    { "name": "openssl", "version": "3.5.9" },
+    { "name": "curl", "version": "8.24.0" },
+    { "name": "openssl", "version": "3.5.10" },
     { "name": "zlib", "version": "1.4" }
   ]
 }
