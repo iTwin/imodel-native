@@ -134,6 +134,7 @@ methods to extract them into temporary locations.
 
 #include <Bentley/BeFile.h>
 #include <Bentley/BeThread.h>
+#include <atomic>
 #include <Bentley/WString.h>
 #include <Bentley/NonCopyableClass.h>
 #include <Bentley/bvector.h>
@@ -2457,8 +2458,12 @@ protected:
     mutable std::function<DbProgressAction()> m_progressHandler;
     DbTxns m_txns;
     std::unique_ptr<ScalarFunction> m_regexFunc, m_regexExtractFunc, m_base36Func;
+    std::atomic<uint64_t> m_localMutationEpoch{0};
     explicit DbFile(SqlDbP sqlDb, BusyRetry* retry, BeSQLiteTxnMode defaultTxnMode, std::optional<int> busyTimeout);
     ~DbFile();
+
+    void BumpLocalMutationEpoch() noexcept { m_localMutationEpoch.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t GetLocalMutationEpoch() const noexcept { return m_localMutationEpoch.load(std::memory_order_relaxed); }
 
     DbResult SetBusyTimeout(int ms);
     DbResult StartSavepoint(Savepoint&, BeSQLiteTxnMode);
@@ -3196,6 +3201,10 @@ public:
     //! @return the total number of rows modified since the database connection was opened.
     //! @see sqlite3_total_changes
     BE_SQLITE_EXPORT int64_t GetTotalModifiedRowCount64() const;
+
+    //! @return a monotonic counter incremented on local savepoint commits/rollbacks and changeset applications.
+    BE_SQLITE_EXPORT uint64_t GetLocalMutationEpoch() const;
+    BE_SQLITE_EXPORT void BumpLocalMutationEpoch() const;
 
     //! @return The last error message for this Db.
     //! @param[out] lastResult The last error code for this Db.

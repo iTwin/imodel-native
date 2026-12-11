@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 #include "DgnPlatformInternal.h"
 #include "GeometryQueryOps.h"
+#include <Geom/capi/polygon3d_capi.h>
 #include <Vu/VuApi.h>
 #include <algorithm>
 #include <cmath>
@@ -157,6 +158,31 @@ static bool CollectResolvedEntries(
     return true;
     }
 
+static size_t CountCurveVectorPoints(CurveVectorCR cv)
+    {
+    size_t total = 0;
+    for (ICurvePrimitivePtr const& prim : cv)
+        {
+        if (!prim.IsValid())
+            continue;
+        if (prim->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_Line)
+            total += 2;
+        else if (prim->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_LineString)
+            {
+            auto pts = prim->GetLineStringCP();
+            if (pts != nullptr)
+                total += pts->size();
+            }
+        else if (prim->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_CurveVector)
+            {
+            auto child = prim->GetChildCurveVectorCP();
+            if (child != nullptr)
+                total += CountCurveVectorPoints(*child);
+            }
+        }
+    return total;
+    }
+
 //=======================================================================================
 // OGC atomic shape extraction (strict lossless only — rejects solids/meshes/BReps/curves/text)
 //=======================================================================================
@@ -175,6 +201,38 @@ struct OgcAtom
     bvector<DPoint3d>   m_linePoints;  // for LineString
     CurveVectorPtr      m_curveVector; // world-space 3D CurveVector (for LineString or Polygon)
     CurveVectorPtr      m_curveVectorXY; // Z=0 projection for 2D XY operations
+    size_t              m_vertexCount = 1; // Work-budget weight for pairwise exact evaluation
+    mutable PolyfaceHeaderPtr               m_triMesh;  // Lazily built exact triangulation (Polygon, 3D ops)
+    mutable PolyfaceIndexedHeapRangeTreePtr m_triTree;
+};
+
+//=======================================================================================
+// Bounds total pairwise exact work (segment-pair tests) so a single row cannot run unbounded.
+//=======================================================================================
+struct ExactWorkBudget
+{
+    size_t m_used = 0;
+
+    bool Charge(size_t units, Utf8CP opName, Utf8StringR err)
+        {
+        if (units > kMaxExactWorkUnits - std::min(m_used, kMaxExactWorkUnits))
+            {
+            err.Sprintf("%s exceeds the exact geometry work budget (%zu segment-pair tests). "
+                        "Simplify or subdivide the inputs, or prefilter with iModel_bbox / ST_DWithin.",
+                opName, kMaxExactWorkUnits);
+            return false;
+            }
+        m_used += units;
+        return true;
+        }
+
+    bool ChargePair(OgcAtom const& a, OgcAtom const& b, Utf8CP opName, Utf8StringR err)
+        {
+        size_t const na = std::max<size_t>(1, a.m_vertexCount);
+        size_t const nb = std::max<size_t>(1, b.m_vertexCount);
+        size_t const units = (na > kMaxExactWorkUnits / nb) ? (kMaxExactWorkUnits + 1) : na * nb;
+        return Charge(units, opName, err);
+        }
 };
 
 static bool ExtractOgcAtoms(
@@ -207,7 +265,7 @@ static bool ExtractOgcAtoms(
                 opName, EntryKindToString(kind));
             return false;
             }
-        if (kind == EntryKind::CurvePrimitive || kind == EntryKind::CurveVector)
+        if (kind == EntryKind::CurvePrimitive)
             {
             err.Sprintf("%s requires linear OGC geometry, but input contains curved %s. "
                         "Use explicit iModel_to_ogc(geom, 'linearize', chordTolerance) or iModel_footprint(geom, chordTolerance).",
@@ -236,6 +294,61 @@ static bool ExtractOgcAtoms(
                 err = "Failed to transform part entry geometry.";
                 return false;
                 }
+            }
+
+        if (kind == EntryKind::CurveVector)
+            {
+            auto cv = geom->GetAsCurveVector();
+            OgcType inferredType = OgcType::None;
+            bvector<LinearOgcMember> members;
+            Utf8String decomposeErr;
+            if (!cv.IsValid() || !TryDecomposeLinearCurveVectorToOgc(*cv, inferredType, members, decomposeErr))
+                {
+                err.Sprintf("%s requires linear OGC geometry, but input contains curved %s. "
+                            "Use explicit iModel_to_ogc(geom, 'linearize', chordTolerance) or iModel_footprint(geom, chordTolerance).",
+                    opName, EntryKindToString(kind));
+                return false;
+                }
+            for (LinearOgcMember& m : members)
+                {
+                if (m.m_kind == LinearOgcMember::Kind::Point)
+                    {
+                    OgcAtom atom;
+                    atom.m_kind = OgcAtomKind::Point;
+                    atom.m_point = m.m_point;
+                    atom.m_box = DRange3d::From(m.m_point);
+                    outAtoms.push_back(std::move(atom));
+                    }
+                else if (m.m_kind == LinearOgcMember::Kind::LineString)
+                    {
+                    if (m.m_linePoints.size() < 2)
+                        continue;
+                    OgcAtom atom;
+                    atom.m_kind = OgcAtomKind::LineString;
+                    atom.m_linePoints = std::move(m.m_linePoints);
+                    atom.m_curveVector = CurveVector::CreateLinear(atom.m_linePoints, CurveVector::BOUNDARY_TYPE_Open);
+                    atom.m_curveVector->GetRange(atom.m_box);
+                    atom.m_curveVectorXY = atom.m_curveVector->Clone(flatten);
+                    outAtoms.push_back(std::move(atom));
+                    }
+                else if (m.m_kind == LinearOgcMember::Kind::Polygon)
+                    {
+                    if (!m.m_polygonCv.IsValid())
+                        continue;
+                    OgcAtom atom;
+                    atom.m_kind = OgcAtomKind::Polygon;
+                    atom.m_curveVector = m.m_polygonCv;
+                    atom.m_curveVector->GetRange(atom.m_box);
+                    atom.m_curveVectorXY = atom.m_curveVector->Clone(flatten);
+                    outAtoms.push_back(std::move(atom));
+                    }
+                if (outAtoms.size() > kMaxEntriesPerValue)
+                    {
+                    err = "Expanded OGC atom count exceeds work budget.";
+                    return false;
+                    }
+                }
+            continue;
             }
 
         if (kind == EntryKind::Point)
@@ -339,6 +452,36 @@ static bool ExtractOgcAtoms(
             return false;
             }
         }
+    for (OgcAtom& atom : outAtoms)
+        {
+        if (atom.m_kind == OgcAtomKind::LineString)
+            atom.m_vertexCount = atom.m_linePoints.size();
+        else if (atom.m_kind == OgcAtomKind::Polygon)
+            atom.m_vertexCount = CountCurveVectorPoints(*atom.m_curveVector);
+        }
+    return true;
+    }
+
+//! Returns the OGC atoms of @p prep, building them once and caching them on the PreparedGeometry
+//! so constant/cached arguments are not re-extracted on every row. Failures are not cached because
+//! their error text names the calling operation.
+static bool GetOgcAtoms(
+    PreparedGeometry const& prep,
+    Utf8CP opName,
+    bvector<OgcAtom> const*& outAtoms,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    if (prep.m_ogcAtomCache != nullptr)
+        {
+        outAtoms = static_cast<bvector<OgcAtom> const*>(prep.m_ogcAtomCache.get());
+        return true;
+        }
+    auto atoms = std::make_shared<bvector<OgcAtom>>();
+    if (!ExtractOgcAtoms(prep, opName, *atoms, isInterrupted, err))
+        return false;
+    outAtoms = atoms.get();
+    prep.m_ogcAtomCache = std::move(atoms);
     return true;
     }
 
@@ -389,12 +532,16 @@ static double SegmentToSegmentDistance3d(DPoint3dCR a0, DPoint3dCR a1, DPoint3dC
     return pA.Distance(pB);
     }
 
-static double PointToCurveBoundaryDist2d(DPoint3dCR pt, CurveVectorCR cvXY)
+static bool PointToCurveBoundaryDist2d(DPoint3dCR pt, CurveVectorCR cvXY, double& outDist, Utf8StringR err)
     {
     CurveLocationDetail loc;
     if (cvXY.ClosestPointBoundedXY(ToXY(pt), nullptr, loc))
-        return DistXY(pt, loc.point);
-    return DBL_MAX;
+        {
+        outDist = DistXY(pt, loc.point);
+        return true;
+        }
+    err = "Unable to compute 2D Point-to-Polygon boundary distance.";
+    return false;
     }
 
 static bool AtomDistance2d(OgcAtom const& a, OgcAtom const& b, double& outDist, InterruptCheck const& isInterrupted, Utf8StringR err)
@@ -428,8 +575,7 @@ static bool AtomDistance2d(OgcAtom const& a, OgcAtom const& b, double& outDist, 
             outDist = 0.0;
             return true;
             }
-        outDist = PointToCurveBoundaryDist2d(a.m_point, *b.m_curveVectorXY);
-        return true;
+        return PointToCurveBoundaryDist2d(a.m_point, *b.m_curveVectorXY, outDist, err);
         }
     if (b.m_kind == OgcAtomKind::Point && a.m_kind == OgcAtomKind::Polygon)
         return AtomDistance2d(b, a, outDist, isInterrupted, err);
@@ -492,8 +638,8 @@ static bool AtomDistance2d(OgcAtom const& a, OgcAtom const& b, double& outDist, 
             outDist = DistXY(locA.point, locB.point);
             return true;
             }
-        outDist = DBL_MAX;
-        return true;
+        err = "Unable to compute 2D LineString-to-Polygon distance.";
+        return false;
         }
     if (b.m_kind == OgcAtomKind::LineString && a.m_kind == OgcAtomKind::Polygon)
         return AtomDistance2d(b, a, outDist, isInterrupted, err);
@@ -560,8 +706,8 @@ static bool AtomDistance2d(OgcAtom const& a, OgcAtom const& b, double& outDist, 
         outDist = DistXY(locA.point, locB.point);
         return true;
         }
-    outDist = DBL_MAX;
-    return true;
+    err = "Unable to compute 2D Polygon-to-Polygon distance.";
+    return false;
     }
 
 //=======================================================================================
@@ -818,6 +964,11 @@ static bool FacetBRepAtLocalOrigin(
 //=======================================================================================
 static bool ExtractPolygonPlaneAndMesh(OgcAtom const& poly, PolyfaceHeaderPtr& outMesh, Utf8StringR err)
     {
+    if (poly.m_triMesh.IsValid())
+        {
+        outMesh = poly.m_triMesh;
+        return true;
+        }
     // A planar linear polygon has an exact zero-approximation triangulation.
     IFacetOptionsPtr opts = IFacetOptions::Create();
     opts->SetMaxPerFace(3);
@@ -828,7 +979,15 @@ static bool ExtractPolygonPlaneAndMesh(OgcAtom const& poly, PolyfaceHeaderPtr& o
         err = "Failed to triangulate planar Polygon for 3D evaluation.";
         return false;
         }
+    poly.m_triMesh = outMesh;
     return true;
+    }
+
+static PolyfaceIndexedHeapRangeTreePtr GetPolygonMeshRangeTree(OgcAtom const& poly)
+    {
+    if (!poly.m_triTree.IsValid() && poly.m_triMesh.IsValid())
+        poly.m_triTree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*poly.m_triMesh, true, true, true);
+    return poly.m_triTree;
     }
 
 static bool HasTransverseIntersectionSegment(bvector<DSegment3dSizeSize> const& segs)
@@ -975,8 +1134,17 @@ static bool AtomDistance3d(OgcAtom const& a, OgcAtom const& b, double& outDist, 
     PolyfaceHeaderPtr meshA, meshB;
     if (!ExtractPolygonPlaneAndMesh(a, meshA, err) || !ExtractPolygonPlaneAndMesh(b, meshB, err))
         return false;
+    PolyfaceIndexedHeapRangeTreePtr treeA, treeB;
+    if (meshA->GetPointCount() > 24 || meshB->GetPointCount() > 24)
+        {
+        treeA = GetPolygonMeshRangeTree(a);
+        treeB = GetPolygonMeshRangeTree(b);
+        }
     bvector<DSegment3dSizeSize> segs;
-    if (PolyfaceQuery::SearchIntersectionSegments(*meshA, *meshB, segs) && HasTransverseIntersectionSegment(segs))
+    bool const foundInter = (treeA.IsValid() && treeB.IsValid())
+        ? PolyfaceQuery::SearchIntersectionSegments(*meshA, *meshB, *treeA, *treeB, segs)
+        : PolyfaceQuery::SearchIntersectionSegments(*meshA, *meshB, segs);
+    if (foundInter && HasTransverseIntersectionSegment(segs))
         {
         outDist = 0.0;
         return true;
@@ -984,7 +1152,7 @@ static bool AtomDistance3d(OgcAtom const& a, OgcAtom const& b, double& outDist, 
     if (!CheckInterrupt(isInterrupted, err))
         return false;
     DSegment3d closestSeg;
-    if (PolyfaceQuery::SearchClosestApproach(*meshA, *meshB, 0.0, closestSeg))
+    if (PolyfaceQuery::SearchClosestApproach(*meshA, *meshB, 0.0, closestSeg, treeA.get(), treeB.get()))
         {
         outDist = closestSeg.Length();
         return true;
@@ -1002,25 +1170,7 @@ static bool CollectOddLineEndpoints2d(
     InterruptCheck const& isInterrupted,
     Utf8StringR err)
     {
-    struct EndpointCount { DPoint3d m_pt; size_t m_count; };
-    bvector<EndpointCount> counts;
-    size_t ops = 0;
-    auto addEndpoint = [&](DPoint3dCR p) -> bool
-        {
-        for (EndpointCount& ec : counts)
-            {
-            if ((++ops & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
-                return false;
-            if (DistXY(ec.m_pt, p) <= kGeomEps)
-                {
-                ++ec.m_count;
-                return true;
-                }
-            }
-        counts.push_back({ ToXY(p), 1 });
-        return true;
-        };
-
+    bvector<DPoint3d> endpoints;
     for (size_t i = 0; i < atoms.size(); ++i)
         {
         if ((i & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
@@ -1032,12 +1182,37 @@ static bool CollectOddLineEndpoints2d(
         DPoint3dCR end = a.m_linePoints.back();
         if (DistXY(start, end) <= kGeomEps)
             continue; // Closed ring LineString has empty boundary under OGC mod-2 rule.
-        if (!addEndpoint(start) || !addEndpoint(end))
-            return false;
+        endpoints.push_back(ToXY(start));
+        endpoints.push_back(ToXY(end));
+        }
+
+    // Sweep in X order; each endpoint joins the first representative within kGeomEps (mod-2 boundary rule).
+    std::sort(endpoints.begin(), endpoints.end(), [](DPoint3dCR p, DPoint3dCR q) {return p.x < q.x || (p.x == q.x && p.y < q.y);});
+    struct EndpointCount { DPoint3d m_pt; size_t m_count; };
+    bvector<EndpointCount> reps; // Appended in nondecreasing X order.
+    size_t ops = 0;
+    for (DPoint3dCR p : endpoints)
+        {
+        auto it = std::lower_bound(reps.begin(), reps.end(), p.x - kGeomEps,
+            [](EndpointCount const& ec, double x) {return ec.m_pt.x < x;});
+        bool matched = false;
+        for (; it != reps.end(); ++it)
+            {
+            if ((++ops & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
+                return false;
+            if (DistXY(it->m_pt, p) <= kGeomEps)
+                {
+                ++it->m_count;
+                matched = true;
+                break;
+                }
+            }
+        if (!matched)
+            reps.push_back({ p, 1 });
         }
 
     outOddEndpoints.clear();
-    for (EndpointCount const& ec : counts)
+    for (EndpointCount const& ec : reps)
         {
         if ((ec.m_count & 1u) != 0u)
             outOddEndpoints.push_back(ec.m_pt);
@@ -1168,6 +1343,7 @@ static bool UnionPolygonsXY(
 static bool IsPointStrictlyInsideClosedMesh(
     DPoint3dCR pt,
     PolyfaceQueryCR mesh,
+    PolyfaceIndexedHeapRangeTree* tree,
     bool& outInside,
     InterruptCheck const& isInterrupted,
     Utf8StringR err)
@@ -1177,33 +1353,58 @@ static bool IsPointStrictlyInsideClosedMesh(
     if (range.IsNull() || !range.IsContained(pt))
         return true;
 
-    // 3 non-axis-aligned ray directions to avoid hitting axis-aligned edges/vertices.
+    // 3 nearly-axis-aligned irrational-slope ray directions:
+    // - Nonzero incommensurate transverse components avoid grazing axis-aligned edges and vertices.
+    // - Tight ray bounding tubes prune O(F) facet scans down to O(log F) via PolyfaceIndexedHeapRangeTree.
     static DVec3d const kRays[3] = {
-        DVec3d::From(0.8192319205190405, 0.4383711467890774, 0.3697643019825612),
-        DVec3d::From(-0.3511234415883917, 0.8778086039709792, 0.3257828340587518),
-        DVec3d::From(0.4129182311738123, -0.3712841298123412, 0.8316420123456789)
+        DVec3d::From(1.0, 1.3719283e-5, 2.9182736e-5),
+        DVec3d::From(2.3194817e-5, 1.0, -1.7382914e-5),
+        DVec3d::From(-1.9728391e-5, 2.7182818e-5, 1.0)
     };
 
     PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(mesh, false);
     if (!visitor.IsValid())
         return true;
 
+    double const maxRayDist = range.low.Distance(range.high) + 1.0;
+    bvector<size_t> candidateFacets;
     int insideVotes = 0;
     for (int r = 0; r < 3; ++r)
         {
         if (!CheckInterrupt(isInterrupted, err))
             return false;
-        DRay3d ray = DRay3d::FromOriginAndVector(pt, kRays[r]);
-        visitor->Reset();
+        DRay3d const ray = DRay3d::FromOriginAndVector(pt, kRays[r]);
         bvector<double> hitParams;
         FacetLocationDetail detail;
         size_t hitOps = 0;
-        while (visitor->AdvanceToFacetBySearchRay(ray, detail))
+        if (tree != nullptr)
             {
-            if ((++hitOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
-                return false;
-            if (detail.a > kGeomEps)
-                hitParams.push_back(detail.a);
+            DPoint3d const rayEnd = DPoint3d::FromSumOf(pt, kRays[r], maxRayDist);
+            DRange3d const rayBox = DRange3d::From(pt, rayEnd);
+            candidateFacets.clear();
+            tree->CollectInRange(candidateFacets, rayBox, kGeomEps);
+            for (size_t readIdx : candidateFacets)
+                {
+                if ((++hitOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
+                    return false;
+                if (visitor->MoveToFacetByReadIndex(readIdx)
+                    && visitor->TryDRay3dIntersectionToFacetLocationDetail(ray, detail)
+                    && detail.a > kGeomEps)
+                    {
+                    hitParams.push_back(detail.a);
+                    }
+                }
+            }
+        else
+            {
+            visitor->Reset();
+            while (visitor->AdvanceToFacetBySearchRay(ray, detail))
+                {
+                if ((++hitOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
+                    return false;
+                if (detail.a > kGeomEps)
+                    hitParams.push_back(detail.a);
+                }
             }
         // Deduplicate nearly identical hit parameters caused by shared triangle edges.
         std::sort(hitParams.begin(), hitParams.end());
@@ -1361,15 +1562,22 @@ static bool ValidateAndGetExactSolidMesh(
             }
         else
             {
-            // Ray-facet containment requires convex/triangulated facets; triangulating planar polygons is exact.
-            PolyfaceHeaderPtr triMesh = mesh->Clone();
-            if (!triMesh.IsValid() || SUCCESS != triMesh->Triangulate() || !triMesh->IsClosedByEdgePairing())
+            // Ray-facet containment requires convex/triangulated facets; triangulating planar polygons is exact
+            // and cached once on PreparedEntry alongside its range tree.
+            if (!ref.m_entry->m_exactTriMesh.IsValid())
                 {
-                err = "Failed to triangulate closed Polyface mesh for exact solid operations.";
-                return false;
+                PolyfaceHeaderPtr triMesh = mesh->Clone();
+                if (!triMesh.IsValid() || SUCCESS != triMesh->Triangulate() || !triMesh->IsClosedByEdgePairing())
+                    {
+                    err = "Failed to triangulate closed Polyface mesh for exact solid operations.";
+                    return false;
+                    }
+                ref.m_entry->m_exactTriMesh = triMesh;
                 }
-            outSolid.m_mesh = triMesh;
-            outSolid.m_cachedTree = nullptr;
+            if (!ref.m_entry->m_exactTriRangeTree.IsValid())
+                ref.m_entry->m_exactTriRangeTree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*ref.m_entry->m_exactTriMesh, true, true, true);
+            outSolid.m_mesh = ref.m_entry->m_exactTriMesh;
+            outSolid.m_cachedTree = ref.m_entry->m_exactTriRangeTree.get();
             }
         outSolid.m_meshToWorld = ref.m_isPart ? ref.m_transform : Transform::FromIdentity();
         return true;
@@ -1396,27 +1604,32 @@ static bool ValidateAndGetExactSolidMesh(
             return false;
             }
         // Planar polyhedral SolidPrimitive (e.g., DgnBox, planar DgnExtrusion, planar DgnRuledSweep):
-        // faceting planar faces is mathematically exact (zero chord approximation).
-        IFacetOptionsPtr opts = IFacetOptions::Create();
-        opts->SetMaxPerFace(3);
-        opts->SetConvexFacetsRequired(true);
-        DRange3d localRange = DRange3d::NullRange();
-        geom->TryGetRange(localRange);
-        PolyfaceHeaderPtr mesh;
-        if (!FacetSolidPrimitiveAtLocalOrigin(*solid, localRange, *opts, true, mesh))
+        // faceting planar faces is mathematically exact (zero chord approximation) and cached once in local space.
+        if (!ref.m_entry->m_exactTriMesh.IsValid())
             {
-            err = "Failed to extract exact polyhedral boundary from planar SolidPrimitive.";
-            return false;
+            IFacetOptionsPtr opts = IFacetOptions::Create();
+            opts->SetMaxPerFace(3);
+            opts->SetConvexFacetsRequired(true);
+            DRange3d localRange = DRange3d::NullRange();
+            geom->TryGetRange(localRange);
+            PolyfaceHeaderPtr mesh;
+            if (!FacetSolidPrimitiveAtLocalOrigin(*solid, localRange, *opts, true, mesh))
+                {
+                err = "Failed to extract exact polyhedral boundary from planar SolidPrimitive.";
+                return false;
+                }
+            if (!mesh.IsValid() || !mesh->IsClosedByEdgePairing())
+                {
+                err = "Planar SolidPrimitive did not yield a closed manifold boundary.";
+                return false;
+                }
+            ref.m_entry->m_exactTriMesh = mesh;
             }
-        if (!mesh.IsValid() || !mesh->IsClosedByEdgePairing())
-            {
-            err = "Planar SolidPrimitive did not yield a closed manifold boundary.";
-            return false;
-            }
-        if (ref.m_isPart && !ref.m_transform.IsIdentity())
-            mesh->Transform(ref.m_transform);
-        outSolid.m_mesh = mesh;
-        outSolid.m_meshToWorld = Transform::FromIdentity();
+        if (!ref.m_entry->m_exactTriRangeTree.IsValid())
+            ref.m_entry->m_exactTriRangeTree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*ref.m_entry->m_exactTriMesh, true, true, true);
+        outSolid.m_mesh = ref.m_entry->m_exactTriMesh;
+        outSolid.m_cachedTree = ref.m_entry->m_exactTriRangeTree.get();
+        outSolid.m_meshToWorld = ref.m_isPart ? ref.m_transform : Transform::FromIdentity();
         return true;
         }
 
@@ -1555,7 +1768,7 @@ static bool ComputeSolidPairDistance(
     for (DPoint3dCR pt : repsA)
         {
         bool inside = false;
-        if (!IsPointStrictlyInsideClosedMesh(pt, *evalB, inside, isInterrupted, err))
+        if (!IsPointStrictlyInsideClosedMesh(pt, *evalB, evalTreeB, inside, isInterrupted, err))
             return false;
         if (inside)
             {
@@ -1568,7 +1781,7 @@ static bool ComputeSolidPairDistance(
     for (DPoint3dCR pt : repsB)
         {
         bool inside = false;
-        if (!IsPointStrictlyInsideClosedMesh(pt, *evalA, inside, isInterrupted, err))
+        if (!IsPointStrictlyInsideClosedMesh(pt, *evalA, evalTreeA, inside, isInterrupted, err))
             return false;
         if (inside)
             {
@@ -1701,6 +1914,7 @@ static bool AppendQuerySpaceOgcEntry(ResolvedEntryRef const& ref, bvector<Geomet
         }
     GeometryEntry copy = *ref.m_entry->m_source;
     copy.m_transform = Transform::FromIdentity();
+    copy.m_liveGeom = g;
     copy.m_payload.clear();
     BentleyGeometryFlatBuffer::GeometryToBytes(*g, copy.m_payload);
     DRange3d r;
@@ -1780,29 +1994,61 @@ static bool ComputeEffectiveChordTolerance(
     return true;
     }
 
-static size_t CountCurveVectorPoints(CurveVectorCR cv)
+static bool AppendDecomposedLinearCurveVectorEntries(
+    CurveVectorCR cv,
+    Utf8CP contextLabel,
+    bvector<GeometryEntry>& outEntries,
+    Utf8StringR err)
     {
-    size_t total = 0;
-    for (ICurvePrimitivePtr const& prim : cv)
+    OgcType inferredType = OgcType::None;
+    bvector<LinearOgcMember> members;
+    if (!TryDecomposeLinearCurveVectorToOgc(cv, inferredType, members, err))
+        return false;
+
+    for (LinearOgcMember& m : members)
         {
-        if (!prim.IsValid())
+        if (outEntries.size() >= kMaxEntriesPerValue)
+            {
+            err.Sprintf("%s entry count exceeds maximum allowed per geometry value.", contextLabel);
+            return false;
+            }
+        GeometryEntry entry;
+        IGeometryPtr ig;
+        if (m.m_kind == LinearOgcMember::Kind::Point)
+            {
+            entry.m_kind = EntryKind::Point;
+            entry.m_ogcType = OgcType::Point;
+            ig = IGeometry::Create(ICurvePrimitive::CreatePointString(&m.m_point, 1));
+            }
+        else if (m.m_kind == LinearOgcMember::Kind::LineString)
+            {
+            if (m.m_linePoints.size() < 2)
+                continue;
+            entry.m_kind = EntryKind::LineString;
+            entry.m_ogcType = OgcType::LineString;
+            ig = IGeometry::Create(ICurvePrimitive::CreateLineString(m.m_linePoints));
+            }
+        else if (m.m_kind == LinearOgcMember::Kind::Polygon)
+            {
+            if (!m.m_polygonCv.IsValid())
+                continue;
+            entry.m_kind = EntryKind::Polygon;
+            entry.m_ogcType = OgcType::Polygon;
+            ig = IGeometry::Create(m.m_polygonCv);
+            }
+        if (!ig.IsValid())
             continue;
-        if (prim->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_Line)
-            total += 2;
-        else if (prim->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_LineString)
+        entry.m_liveGeom = ig;
+        BentleyGeometryFlatBuffer::GeometryToBytes(*ig, entry.m_payload);
+        DRange3d r;
+        if (ig->TryGetRange(r) && !r.IsNull())
             {
-            auto pts = prim->GetLineStringCP();
-            if (pts != nullptr)
-                total += pts->size();
+            entry.m_subRange = r;
+            entry.m_hasSubRange = true;
             }
-        else if (prim->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_CurveVector)
-            {
-            auto child = prim->GetChildCurveVectorCP();
-            if (child != nullptr)
-                total += CountCurveVectorPoints(*child);
-            }
+        outEntries.push_back(std::move(entry));
         }
-    return total;
+    return true;
     }
 
 static bool AppendLinearizedCurveVectorEntries(
@@ -1815,68 +2061,7 @@ static bool AppendLinearizedCurveVectorEntries(
         err = "Linearized curve vector is empty or invalid.";
         return false;
         }
-
-    auto appendEntry = [&](CurveVectorPtr const& cv, EntryKind kind, OgcType ogcType) -> bool
-        {
-        if (outEntries.size() >= kMaxEntriesPerValue)
-            {
-            err = "iModel_to_ogc('linearize') entry count exceeds maximum allowed per geometry value.";
-            return false;
-            }
-        GeometryEntry entry;
-        entry.m_kind = kind;
-        entry.m_ogcType = ogcType;
-        BentleyGeometryFlatBuffer::GeometryToBytes(*IGeometry::Create(cv), entry.m_payload);
-        DRange3d r;
-        if (cv->GetRange(r) && !r.IsNull())
-            {
-            entry.m_subRange = r;
-            entry.m_hasSubRange = true;
-            }
-        outEntries.push_back(std::move(entry));
-        return true;
-        };
-
-    auto const btype = stroked->GetBoundaryType();
-    if (btype == CurveVector::BOUNDARY_TYPE_UnionRegion)
-        {
-        for (ICurvePrimitivePtr const& child : *stroked)
-            {
-            if (!child.IsValid() || child->GetCurvePrimitiveType() != ICurvePrimitive::CURVE_PRIMITIVE_TYPE_CurveVector)
-                continue;
-            auto childCv = child->GetChildCurveVectorCP();
-            if (childCv == nullptr)
-                continue;
-            if (!AppendLinearizedCurveVectorEntries(childCv->Clone(), outEntries, err))
-                return false;
-            }
-        return true;
-        }
-    if (btype == CurveVector::BOUNDARY_TYPE_None)
-        {
-        for (ICurvePrimitivePtr const& child : *stroked)
-            {
-            if (!child.IsValid())
-                continue;
-            if (child->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_CurveVector)
-                {
-                auto childCv = child->GetChildCurveVectorCP();
-                if (childCv != nullptr && !AppendLinearizedCurveVectorEntries(childCv->Clone(), outEntries, err))
-                    return false;
-                }
-            else
-                {
-                CurveVectorPtr openCv = CurveVector::Create(CurveVector::BOUNDARY_TYPE_Open, child->Clone());
-                if (!appendEntry(openCv, EntryKind::LineString, OgcType::LineString))
-                    return false;
-                }
-            }
-        return true;
-        }
-    if (stroked->IsClosedPath() || btype == CurveVector::BOUNDARY_TYPE_ParityRegion)
-        return appendEntry(stroked, EntryKind::Polygon, OgcType::Polygon);
-
-    return appendEntry(stroked, EntryKind::LineString, OgcType::LineString);
+    return AppendDecomposedLinearCurveVectorEntries(*stroked, "iModel_to_ogc('linearize')", outEntries, err);
     }
 
 static bool ConvertLinearizedCurveEntry(
@@ -1953,8 +2138,8 @@ bool ConvertToOgc(
     if (exact)
         {
         // Verify strictly that every entry is already lossless OGC without approximating anything.
-        bvector<OgcAtom> atoms;
-        if (!ExtractOgcAtoms(input, "iModel_to_ogc('exact')", atoms, isInterrupted, err))
+        bvector<OgcAtom> const* atoms = nullptr;
+        if (!GetOgcAtoms(input, "iModel_to_ogc('exact')", atoms, isInterrupted, err))
             return false;
         }
     else if (!IsFinitePositive(chordTolerance))
@@ -1989,6 +2174,29 @@ bool ConvertToOgc(
         if (kind == EntryKind::Point || kind == EntryKind::MultiPoint || kind == EntryKind::LineString || kind == EntryKind::Polygon)
             {
             if (!AppendQuerySpaceOgcEntry(ref, outValue.m_entries, err))
+                return false;
+            continue;
+            }
+
+        if (exact && kind == EntryKind::CurveVector)
+            {
+            IGeometryPtr g = ref.m_entry->GetGeometry();
+            CurveVectorPtr cv = g.IsValid() ? g->GetAsCurveVector() : nullptr;
+            if (!cv.IsValid())
+                {
+                err = "Unreadable CurveVector entry during iModel_to_ogc('exact').";
+                return false;
+                }
+            if (ref.m_isPart && !ref.m_transform.IsIdentity())
+                {
+                cv = cv->Clone(ref.m_transform);
+                if (!cv.IsValid())
+                    {
+                    err = "Failed to transform part CurveVector geometry.";
+                    return false;
+                    }
+                }
+            if (!AppendDecomposedLinearCurveVectorEntries(*cv, "iModel_to_ogc('exact')", outValue.m_entries, err))
                 return false;
             continue;
             }
@@ -2818,14 +3026,13 @@ bool ComputeFootprint(
                 {
                 if (!region.IsValid() || region->empty())
                     return;
+                CurveVectorPtr reduced = CurveVector::ReduceToCCWAreas(*region);
+                if (!reduced.IsValid() || reduced->empty())
+                    return;
                 DPoint3d centroid;
                 double area = 0.0;
-                if (region->CentroidAreaXY(centroid, area) && std::fabs(area) > 1.0e-12)
-                    {
-                    CurveVectorPtr reduced = CurveVector::ReduceToCCWAreas(*region);
-                    if (reduced.IsValid() && !reduced->empty())
-                        appendUnpackedPieces(reduced, allPieces);
-                    }
+                if (reduced->CentroidAreaXY(centroid, area) && std::fabs(area) > 1.0e-12)
+                    appendUnpackedPieces(reduced, allPieces);
                 };
             if (flat->GetBoundaryType() == CurveVector::BOUNDARY_TYPE_UnionRegion)
                 {
@@ -3180,7 +3387,8 @@ bool ComputeFootprint(
         GeometryEntry entry;
         entry.m_kind = EntryKind::Polygon;
         entry.m_ogcType = OgcType::Polygon;
-        BentleyGeometryFlatBuffer::GeometryToBytes(*IGeometry::Create(poly), entry.m_payload);
+        entry.m_liveGeom = IGeometry::Create(poly);
+        BentleyGeometryFlatBuffer::GeometryToBytes(*entry.m_liveGeom, entry.m_payload);
         DRange3d r;
         if (poly->GetRange(r) && !r.IsNull())
             {
@@ -3339,7 +3547,7 @@ bool TessellateGeometry(
             {
             IGeometryPtr g = ref.m_entry->GetGeometry();
             CurveVectorPtr cv = g.IsValid() ? g->GetAsCurveVector() : nullptr;
-            if (!cv.IsValid() || (!cv->IsClosedPath() && cv->GetBoundaryType() != CurveVector::BOUNDARY_TYPE_ParityRegion))
+            if (!cv.IsValid() || !cv->IsAnyRegionType())
                 {
                 err = "iModel_tessellate only accepts closed regions, surfaces, or solids.";
                 return false;
@@ -3378,7 +3586,8 @@ bool TessellateGeometry(
         GeometryEntry entry;
         entry.m_kind = EntryKind::Polyface;
         entry.m_ogcType = OgcType::None;
-        BentleyGeometryFlatBuffer::GeometryToBytes(*IGeometry::Create(mesh), entry.m_payload);
+        entry.m_liveGeom = IGeometry::Create(mesh);
+        BentleyGeometryFlatBuffer::GeometryToBytes(*entry.m_liveGeom, entry.m_payload);
         DRange3d r = mesh->PointRange();
         if (!r.IsNull())
             {
@@ -3401,15 +3610,19 @@ bool OgcDistance2d(PreparedGeometry const& a, PreparedGeometry const& b, std::op
     if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
         return false;
 
-    bvector<OgcAtom> atomsA, atomsB;
-    if (!ExtractOgcAtoms(a, "ST_Distance", atomsA, isInterrupted, err)
-        || !ExtractOgcAtoms(b, "ST_Distance", atomsB, isInterrupted, err))
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_Distance", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_Distance", pAtomsB, isInterrupted, err))
         return false;
+    bvector<OgcAtom> const& atomsA = *pAtomsA;
+    bvector<OgcAtom> const& atomsB = *pAtomsB;
 
     if (atomsA.empty() || atomsB.empty())
         return true; // PostGIS: ST_Distance with EMPTY returns NULL
 
     double best = DBL_MAX;
+    ExactWorkBudget budget;
     for (OgcAtom const& ga : atomsA)
         {
         for (OgcAtom const& gb : atomsB)
@@ -3418,6 +3631,8 @@ bool OgcDistance2d(PreparedGeometry const& a, PreparedGeometry const& b, std::op
                 return false;
             if (BoxDistance2d(ga.m_box, gb.m_box) >= best)
                 continue;
+            if (!budget.ChargePair(ga, gb, "ST_Distance", err))
+                return false;
             double d = 0.0;
             if (!AtomDistance2d(ga, gb, d, isInterrupted, err))
                 return false;
@@ -3445,17 +3660,21 @@ bool OgcDWithin2d(PreparedGeometry const& a, PreparedGeometry const& b, double m
     if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
         return false;
 
-    bvector<OgcAtom> atomsA, atomsB;
-    if (!ExtractOgcAtoms(a, "ST_DWithin", atomsA, isInterrupted, err)
-        || !ExtractOgcAtoms(b, "ST_DWithin", atomsB, isInterrupted, err))
-        return false;
-    if (atomsA.empty() || atomsB.empty())
-        return true;
-
-    // Element-level XY bounding-box prune before pairwise exact tests.
+    // Element-level bounding-box prune before any atom extraction or pairwise exact tests.
     if (a.m_value.m_hasBBox && b.m_value.m_hasBBox && BoxDistance2d(a.m_value.m_bbox, b.m_value.m_bbox) > maxDistance + kGeomEps)
         return true;
 
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_DWithin", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_DWithin", pAtomsB, isInterrupted, err))
+        return false;
+    bvector<OgcAtom> const& atomsA = *pAtomsA;
+    bvector<OgcAtom> const& atomsB = *pAtomsB;
+    if (atomsA.empty() || atomsB.empty())
+        return true;
+
+    ExactWorkBudget budget;
     for (OgcAtom const& ga : atomsA)
         {
         for (OgcAtom const& gb : atomsB)
@@ -3464,6 +3683,8 @@ bool OgcDWithin2d(PreparedGeometry const& a, PreparedGeometry const& b, double m
                 return false;
             if (BoxDistance2d(ga.m_box, gb.m_box) > maxDistance + kGeomEps)
                 continue;
+            if (!budget.ChargePair(ga, gb, "ST_DWithin", err))
+                return false;
             double d = 0.0;
             if (!AtomDistance2d(ga, gb, d, isInterrupted, err))
                 return false;
@@ -3488,25 +3709,77 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
     if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
         return false;
 
-    bvector<OgcAtom> atomsA, atomsB;
-    if (!ExtractOgcAtoms(a, "ST_Contains", atomsA, isInterrupted, err)
-        || !ExtractOgcAtoms(b, "ST_Contains", atomsB, isInterrupted, err))
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_Contains", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_Contains", pAtomsB, isInterrupted, err))
         return false;
 
     // PostGIS / OGC: EMPTY contains nothing and is contained by nothing.
-    if (atomsA.empty() || atomsB.empty())
+    if (pAtomsA->empty() || pAtomsB->empty())
         return true;
 
     // Quick XY reject on exact atom extents (m_value.m_bbox may be a looser placement range).
     DRange3d boxA = DRange3d::NullRange();
     DRange3d boxB = DRange3d::NullRange();
-    for (OgcAtom const& ga : atomsA)
+    size_t verticesA = 0;
+    for (OgcAtom const& ga : *pAtomsA)
+        {
         boxA.Extend(ga.m_box);
-    for (OgcAtom const& gb : atomsB)
+        verticesA += std::max<size_t>(1, ga.m_vertexCount);
+        }
+    for (OgcAtom const& gb : *pAtomsB)
         boxB.Extend(gb.m_box);
     if (boxB.low.x < boxA.low.x - kGeomEps || boxB.high.x > boxA.high.x + kGeomEps
         || boxB.low.y < boxA.low.y - kGeomEps || boxB.high.y > boxA.high.y + kGeomEps)
         return true;
+
+    // Every B vertex/segment is classified against all of A, so exact work is ~ |B| * |A|.
+    ExactWorkBudget budget;
+    for (OgcAtom const& gb : *pAtomsB)
+        {
+        size_t const nb = std::max<size_t>(1, gb.m_vertexCount);
+        if (!budget.Charge((verticesA > kMaxExactWorkUnits / nb) ? (kMaxExactWorkUnits + 1) : verticesA * nb, "ST_Contains", err))
+            return false;
+        }
+
+    // Atoms are shifted in place below, so work on copies of the cached atoms.
+    bvector<OgcAtom> atomsA = *pAtomsA;
+    bvector<OgcAtom> atomsB = *pAtomsB;
+
+    // Shift XY geometries to local bbox center before RG planar booleans (AreaUnion / AreaDifference /
+    // AreaIntersection / IntersectionsXY) so State Plane coordinates (~1e6-1e7 m) preserve sub-mm precision.
+    double centerX = 0.0;
+    double centerY = 0.0;
+    double const mx = 0.5 * (boxA.low.x + boxA.high.x);
+    double const my = 0.5 * (boxA.low.y + boxA.high.y);
+    if (std::isfinite(mx) && std::isfinite(my) && (std::fabs(mx) > 1.0 || std::fabs(my) > 1.0))
+        {
+        centerX = mx;
+        centerY = my;
+        }
+    if (centerX != 0.0 || centerY != 0.0)
+        {
+        Transform const shiftXY = Transform::From(-centerX, -centerY, 0.0);
+        auto shiftAtoms = [&shiftXY](bvector<OgcAtom>& atoms)
+            {
+            for (OgcAtom& a : atoms)
+                {
+                shiftXY.Multiply(a.m_point, a.m_point);
+                for (DPoint3d& lp : a.m_linePoints)
+                    shiftXY.Multiply(lp, lp);
+                if (a.m_curveVectorXY.IsValid())
+                    a.m_curveVectorXY = a.m_curveVectorXY->Clone(shiftXY);
+                }
+            };
+        shiftAtoms(atomsA);
+        shiftAtoms(atomsB);
+        }
+
+    DRange3d const centeredBoxA = DRange3d::From(
+        boxA.low.x - centerX, boxA.low.y - centerY, 0.0,
+        boxA.high.x - centerX, boxA.high.y - centerY, 0.0);
+    double const areaTol = std::max(1.0e-9, DPoint3dOps::AreaToleranceXY(centeredBoxA, kGeomEps));
 
     // Check every atom of B against A:
     // 1. Every point of B must lie inside or on boundary of A.
@@ -3627,15 +3900,34 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
             {
             if (!unionPolyA.IsValid())
                 return true; // A 0D/1D geometry cannot contain a 2D Polygon.
-            // Exact area difference B \ A must have zero area, and B \cap A must have positive area!
-            CurveVectorPtr diff = CurveVector::AreaDifference(*gb.m_curveVectorXY, *unionPolyA);
             DPoint3d centroid;
-            double diffArea = 0.0;
-            if (diff.IsValid() && !diff->empty() && diff->CentroidAreaXY(centroid, diffArea) && std::fabs(diffArea) > 1.0e-9)
-                return true;
             double bArea = 0.0;
-            if (gb.m_curveVectorXY->CentroidAreaXY(centroid, bArea) && std::fabs(bArea) > 1.0e-9)
+            if (!gb.m_curveVectorXY->CentroidAreaXY(centroid, bArea) || !std::isfinite(bArea))
+                {
+                err = "Failed to compute polygon area during ST_Contains evaluation.";
+                return false;
+                }
+            double const absBArea = std::fabs(bArea);
+            // Exact area difference B \ A must have zero area; note GeomLibs returns nullptr when B \ A is empty,
+            // so we also verify Area(B \cap A) == Area(B) to distinguish true containment from RG boolean failure.
+            CurveVectorPtr diff = CurveVector::AreaDifference(*gb.m_curveVectorXY, *unionPolyA);
+            double diffArea = 0.0;
+            if (diff.IsValid() && !diff->empty() && diff->CentroidAreaXY(centroid, diffArea) && std::fabs(diffArea) > areaTol)
+                return true;
+            if (absBArea > areaTol)
+                {
+                CurveVectorPtr inter = CurveVector::AreaIntersection(*gb.m_curveVectorXY, *unionPolyA);
+                double interArea = 0.0;
+                if (!inter.IsValid() || inter->empty() || !inter->CentroidAreaXY(centroid, interArea))
+                    {
+                    err = "Failed to evaluate exact polygon boolean during ST_Contains.";
+                    return false;
+                    }
+                double const matchTol = std::max(areaTol * 4.0, 1.0e-7 * absBArea);
+                if (std::fabs(std::fabs(interArea) - absBArea) > matchTol)
+                    return true;
                 anyBInteriorInAInterior = true;
+                }
             }
         }
 
@@ -3651,9 +3943,10 @@ bool OgcWithin2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& out
 bool OgcLength2d(PreparedGeometry const& a, double& outLength, InterruptCheck const& isInterrupted, Utf8StringR err)
     {
     outLength = 0.0;
-    bvector<OgcAtom> atoms;
-    if (!ExtractOgcAtoms(a, "ST_Length", atoms, isInterrupted, err))
+    bvector<OgcAtom> const* pAtoms = nullptr;
+    if (!GetOgcAtoms(a, "ST_Length", pAtoms, isInterrupted, err))
         return false;
+    bvector<OgcAtom> const& atoms = *pAtoms;
     for (OgcAtom const& atom : atoms)
         {
         if (!CheckInterrupt(isInterrupted, err))
@@ -3670,9 +3963,10 @@ bool OgcLength2d(PreparedGeometry const& a, double& outLength, InterruptCheck co
 bool OgcArea2d(PreparedGeometry const& a, double& outArea, InterruptCheck const& isInterrupted, Utf8StringR err)
     {
     outArea = 0.0;
-    bvector<OgcAtom> atoms;
-    if (!ExtractOgcAtoms(a, "ST_Area", atoms, isInterrupted, err))
+    bvector<OgcAtom> const* pAtoms = nullptr;
+    if (!GetOgcAtoms(a, "ST_Area", pAtoms, isInterrupted, err))
         return false;
+    bvector<OgcAtom> const& atoms = *pAtoms;
     for (OgcAtom const& atom : atoms)
         {
         if (!CheckInterrupt(isInterrupted, err))
@@ -3681,8 +3975,15 @@ bool OgcArea2d(PreparedGeometry const& a, double& outArea, InterruptCheck const&
             {
             DPoint3d centroid;
             double area = 0.0;
-            if (atom.m_curveVectorXY->CentroidAreaXY(centroid, area))
-                outArea += std::fabs(area);
+            // CentroidAreaXY returns false only for a negligible XY area (vertical or collinear ring) and sets area = 0,
+            // which matches PostGIS ST_Area returning 0 for such polygons.
+            atom.m_curveVectorXY->CentroidAreaXY(centroid, area);
+            if (!std::isfinite(area))
+                {
+                err = "ST_Area failed to compute the area of a polygon.";
+                return false;
+                }
+            outArea += std::fabs(area);
             }
         }
     return true;
@@ -3711,8 +4012,8 @@ bool ValidateOgc3dQueryGeometry(PreparedGeometry const& geom, Utf8CP opName, Int
         }
     if (geom.m_value.m_isEmpty)
         return true;
-    bvector<OgcAtom> atoms;
-    return ExtractOgcAtoms(geom, opName, atoms, isInterrupted, err);
+    bvector<OgcAtom> const* atoms = nullptr;
+    return GetOgcAtoms(geom, opName, atoms, isInterrupted, err);
     }
 
 bool Ogc3DDistance(PreparedGeometry const& a, PreparedGeometry const& b, std::optional<double>& outDist, InterruptCheck const& isInterrupted, Utf8StringR err)
@@ -3723,14 +4024,18 @@ bool Ogc3DDistance(PreparedGeometry const& a, PreparedGeometry const& b, std::op
     if (!Validate3dDimensionCompatibility(a, b, "ST_3DDistance", err))
         return false;
 
-    bvector<OgcAtom> atomsA, atomsB;
-    if (!ExtractOgcAtoms(a, "ST_3DDistance", atomsA, isInterrupted, err)
-        || !ExtractOgcAtoms(b, "ST_3DDistance", atomsB, isInterrupted, err))
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_3DDistance", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_3DDistance", pAtomsB, isInterrupted, err))
         return false;
+    bvector<OgcAtom> const& atomsA = *pAtomsA;
+    bvector<OgcAtom> const& atomsB = *pAtomsB;
     if (atomsA.empty() || atomsB.empty())
         return true;
 
     double best = DBL_MAX;
+    ExactWorkBudget budget;
     for (OgcAtom const& ga : atomsA)
         {
         for (OgcAtom const& gb : atomsB)
@@ -3739,6 +4044,8 @@ bool Ogc3DDistance(PreparedGeometry const& a, PreparedGeometry const& b, std::op
                 return false;
             if (BoxDistance3d(ga.m_box, gb.m_box) >= best)
                 continue;
+            if (!budget.ChargePair(ga, gb, "ST_3DDistance", err))
+                return false;
             double d = 0.0;
             if (!AtomDistance3d(ga, gb, d, isInterrupted, err))
                 return false;
@@ -3768,16 +4075,21 @@ bool Ogc3DDWithin(PreparedGeometry const& a, PreparedGeometry const& b, double m
     if (!Validate3dDimensionCompatibility(a, b, "ST_3DDWithin", err))
         return false;
 
-    bvector<OgcAtom> atomsA, atomsB;
-    if (!ExtractOgcAtoms(a, "ST_3DDWithin", atomsA, isInterrupted, err)
-        || !ExtractOgcAtoms(b, "ST_3DDWithin", atomsB, isInterrupted, err))
-        return false;
-    if (atomsA.empty() || atomsB.empty())
-        return true;
-
+    // Element-level bounding-box prune before any atom extraction or pairwise exact tests.
     if (a.m_value.m_hasBBox && b.m_value.m_hasBBox && BoxDistance3d(a.m_value.m_bbox, b.m_value.m_bbox) > maxDistance + kGeomEps)
         return true;
 
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_3DDWithin", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_3DDWithin", pAtomsB, isInterrupted, err))
+        return false;
+    bvector<OgcAtom> const& atomsA = *pAtomsA;
+    bvector<OgcAtom> const& atomsB = *pAtomsB;
+    if (atomsA.empty() || atomsB.empty())
+        return true;
+
+    ExactWorkBudget budget;
     for (OgcAtom const& ga : atomsA)
         {
         for (OgcAtom const& gb : atomsB)
@@ -3786,6 +4098,8 @@ bool Ogc3DDWithin(PreparedGeometry const& a, PreparedGeometry const& b, double m
                 return false;
             if (BoxDistance3d(ga.m_box, gb.m_box) > maxDistance + kGeomEps)
                 continue;
+            if (!budget.ChargePair(ga, gb, "ST_3DDWithin", err))
+                return false;
             double d = 0.0;
             if (!AtomDistance3d(ga, gb, d, isInterrupted, err))
                 return false;
@@ -3807,9 +4121,10 @@ bool Ogc3DIntersects(PreparedGeometry const& a, PreparedGeometry const& b, bool&
 bool Ogc3DLength(PreparedGeometry const& a, double& outLength, InterruptCheck const& isInterrupted, Utf8StringR err)
     {
     outLength = 0.0;
-    bvector<OgcAtom> atoms;
-    if (!ExtractOgcAtoms(a, "ST_3DLength", atoms, isInterrupted, err))
+    bvector<OgcAtom> const* pAtoms = nullptr;
+    if (!GetOgcAtoms(a, "ST_3DLength", pAtoms, isInterrupted, err))
         return false;
+    bvector<OgcAtom> const& atoms = *pAtoms;
     for (OgcAtom const& atom : atoms)
         {
         if (!CheckInterrupt(isInterrupted, err))
@@ -3826,9 +4141,32 @@ bool Ogc3DLength(PreparedGeometry const& a, double& outLength, InterruptCheck co
 //=======================================================================================
 // Strict Native Engineering Solid Operations (iModel_*)
 //=======================================================================================
-bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptCheck const& isInterrupted, Utf8StringR err)
+bool NativeIsSolidMode(
+    PreparedGeometry const& input,
+    Utf8StringCR mode,
+    bool& outIsSolid,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
     {
     outIsSolid = false;
+    Utf8String norm = mode;
+    norm.Trim();
+    norm.ToLower();
+
+    enum class SolidCheckMode : uint8_t { Any, Exact, Volume };
+    SolidCheckMode checkMode = SolidCheckMode::Any;
+    if (norm.empty() || norm == "any")
+        checkMode = SolidCheckMode::Any;
+    else if (norm == "exact" || norm == "polyhedral")
+        checkMode = SolidCheckMode::Exact;
+    else if (norm == "volume")
+        checkMode = SolidCheckMode::Volume;
+    else
+        {
+        err.Sprintf("Unsupported iModel_is_solid mode '%s'. Supported: 'any', 'exact', 'volume'.", mode.c_str());
+        return false;
+        }
+
     if (input.m_value.m_isEmpty)
         return true;
 
@@ -3837,11 +4175,37 @@ bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptChe
         return false;
     if (refs.empty())
         return true;
+    if (checkMode == SolidCheckMode::Volume && refs.size() != 1)
+        return true;
 
     for (ResolvedEntryRef const& ref : refs)
         {
         if (!CheckInterrupt(isInterrupted, err))
             return false;
+
+        if (checkMode == SolidCheckMode::Exact)
+            {
+            ValidatedSolidMesh sm;
+            Utf8String dummyErr;
+            if (!ValidateAndGetExactSolidMesh(ref, sm, dummyErr))
+                return true;
+            // Also enforce non-zero enclosed volume on polyfaces (matching 1-arg iModel_is_solid).
+            if (ref.m_entry->m_source->m_kind == EntryKind::Polyface)
+                {
+                double detScale = 1.0;
+                if (ref.m_isPart && !ref.m_transform.IsIdentity())
+                    {
+                    RotMatrix mat;
+                    ref.m_transform.GetMatrix(mat);
+                    detScale = std::fabs(mat.Determinant());
+                    }
+                ValidatedDouble vol = sm.m_mesh->ValidatedVolume();
+                if (!vol.IsValid() || std::fabs(vol.Value()) * detScale <= 1.0e-12)
+                    return true;
+                }
+            continue;
+            }
+
         double detScale = 1.0;
         if (ref.m_isPart && !ref.m_transform.IsIdentity())
             {
@@ -3858,6 +4222,14 @@ bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptChe
             ISolidPrimitivePtr solid = g.IsValid() ? g->GetAsISolidPrimitive() : nullptr;
             if (!solid.IsValid() || !solid->IsClosedVolume())
                 return true;
+            if (checkMode == SolidCheckMode::Volume)
+                {
+                double vol = 0.0;
+                DVec3d centroid, moments;
+                RotMatrix axes;
+                if (!solid->ComputePrincipalMoments(vol, centroid, axes, moments) || !std::isfinite(vol))
+                    return true;
+                }
             }
         else if (kind == EntryKind::Polyface)
             {
@@ -3871,10 +4243,25 @@ bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptChe
         else if (kind == EntryKind::BRepEntity)
             {
             IBRepEntityPtr entity;
-            if (!RestoreBRepForEntry(ref, entity, err))
-                return false;
-            if (entity->GetEntityType() != IBRepEntity::EntityType::Solid)
-                return true;
+            if (checkMode == SolidCheckMode::Volume)
+                {
+                Utf8String brepErr;
+                if (!RestoreBRepForEntry(ref, entity, brepErr))
+                    return true;
+                if (entity->GetEntityType() != IBRepEntity::EntityType::Solid)
+                    return true;
+                double volume = 0.0, area = 0.0, iXY = 0.0, iXZ = 0.0, iYZ = 0.0;
+                DPoint3d centroid, moments;
+                if (SUCCESS != T_HOST.GetBRepGeometryAdmin()._GetVolumeProperties(*entity, volume, area, centroid, moments, iXY, iXZ, iYZ, 1.0e-6))
+                    return true;
+                }
+            else
+                {
+                if (!RestoreBRepForEntry(ref, entity, err))
+                    return false;
+                if (entity->GetEntityType() != IBRepEntity::EntityType::Solid)
+                    return true;
+                }
             }
         else
             {
@@ -3884,6 +4271,11 @@ bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptChe
 
     outIsSolid = true;
     return true;
+    }
+
+bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    return NativeIsSolidMode(input, "any", outIsSolid, isInterrupted, err);
     }
 
 bool NativeVolume(PreparedGeometry const& input, double& outVolume, InterruptCheck const& isInterrupted, Utf8StringR err)
@@ -4114,6 +4506,30 @@ bool NativeSurfaceArea(PreparedGeometry const& input, double& outArea, Interrupt
                 return false;
                 }
             }
+        if (cv->GetBoundaryType() == CurveVector::BOUNDARY_TYPE_ParityRegion
+            || cv->GetBoundaryType() == CurveVector::BOUNDARY_TYPE_UnionRegion)
+            {
+            Transform localToWorld, worldToLocal;
+            DRange3d localRange;
+            CurveVectorPtr localCv = cv->CloneInLocalCoordinates(
+                LOCAL_COORDINATE_SCALE_UnitAxesAtLowerLeft, localToWorld, worldToLocal, localRange);
+            if (localCv.IsValid() && std::fabs(localRange.high.z - localRange.low.z) <= 1.0e-7)
+                {
+                CurveVectorPtr reduced = CurveVector::ReduceToCCWAreas(*localCv);
+                if (!reduced.IsValid() || reduced->empty())
+                    {
+                    outArea = 0.0;
+                    return true;
+                    }
+                DPoint3d localCentroid;
+                double localArea = 0.0;
+                if (reduced->CentroidAreaXY(localCentroid, localArea))
+                    {
+                    outArea = std::fabs(localArea);
+                    return true;
+                    }
+                }
+            }
         DPoint3d centroid;
         DVec3d normal;
         double area = 0.0;
@@ -4293,11 +4709,20 @@ bool NativeIsOgc(PreparedGeometry const& input, bool& outIsOgc, InterruptCheck c
         if (!CheckInterrupt(isInterrupted, err))
             return false;
         EntryKind const kind = ref.m_entry->m_source->m_kind;
-        if (kind != EntryKind::Point
-            && kind != EntryKind::MultiPoint
-            && kind != EntryKind::LineString
-            && kind != EntryKind::Polygon)
-            return true;
+        if (kind == EntryKind::Point
+            || kind == EntryKind::MultiPoint
+            || kind == EntryKind::LineString
+            || kind == EntryKind::Polygon)
+            continue;
+        if (kind == EntryKind::CurveVector)
+            {
+            IGeometryPtr g = ref.m_entry->GetGeometry();
+            CurveVectorPtr cv = g.IsValid() ? g->GetAsCurveVector() : nullptr;
+            OgcType inferred = OgcType::None;
+            if (cv.IsValid() && InferLinearCurveVectorOgcType(*cv, inferred))
+                continue;
+            }
+        return true;
         }
 
     outIsOgc = true;
@@ -4372,18 +4797,33 @@ struct General3dPolyline
     DRange3d          m_box = DRange3d::NullRange();
 };
 
+struct SharedRangeTreeHolder
+{
+    PolyfaceIndexedHeapRangeTreePtr m_tree;
+};
+
 struct General3dMesh
 {
-    PolyfaceHeaderPtr                       m_mesh;
-    mutable PolyfaceIndexedHeapRangeTreePtr m_tree;
-    DRange3d                                m_box = DRange3d::NullRange();
-    bool                                    m_isClosedSolid = false;
+    PolyfaceHeaderPtr                      m_mesh;
+    std::shared_ptr<SharedRangeTreeHolder> m_sharedTree;
+    PolyfaceIndexedHeapRangeTree*          m_borrowedTree = nullptr;
+    Transform                              m_meshToWorld = Transform::FromIdentity();
+    Transform                              m_worldToMesh = Transform::FromIdentity();
+    double                                 m_distScale = 1.0;
+    DRange3d                               m_box = DRange3d::NullRange();
+    bool                                   m_isClosedSolid = false;
 
     PolyfaceIndexedHeapRangeTree* GetOrBuildTree() const
         {
-        if (!m_tree.IsValid() && m_mesh.IsValid())
-            m_tree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*m_mesh, true, true, true);
-        return m_tree.get();
+        if (m_borrowedTree != nullptr)
+            return m_borrowedTree;
+        if (m_sharedTree != nullptr)
+            {
+            if (!m_sharedTree->m_tree.IsValid() && m_mesh.IsValid())
+                m_sharedTree->m_tree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*m_mesh, true, true, true);
+            return m_sharedTree->m_tree.get();
+            }
+        return nullptr;
         }
 };
 
@@ -4483,7 +4923,7 @@ bool PrepareGeneral3dGeometry(
         };
 
     size_t totalVertices = 0;
-    auto pushMesh = [&](PolyfaceHeaderPtr mesh, bool isClosedSolid) -> bool
+    auto pushWorldMesh = [&](PolyfaceHeaderPtr mesh, bool isClosedSolid) -> bool
         {
         if (!mesh.IsValid() || mesh->GetPointCount() == 0)
             return true;
@@ -4498,9 +4938,105 @@ bool PrepareGeneral3dGeometry(
         if (gm.m_box.IsNull())
             return true;
         gm.m_mesh = std::move(mesh);
+        gm.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
         gm.m_isClosedSolid = isClosedSolid;
         result->m_meshes.push_back(std::move(gm));
         return true;
+        };
+
+    // Per-call cache of part-local tessellations keyed by (PreparedEntry*, quantized localChordTol)
+    // so multi-instance GeometryPart assemblies with rigid-scale placements facet once and share one BVH.
+    struct PartTessKey
+        {
+        PreparedEntry const* m_entry = nullptr;
+        uint64_t             m_tolBits = 0;
+        bool operator==(PartTessKey const& o) const {return m_entry == o.m_entry && m_tolBits == o.m_tolBits;}
+        };
+    struct PartTessKeyHash
+        {
+        size_t operator()(PartTessKey const& k) const noexcept
+            {
+            uint64_t const p = reinterpret_cast< uintptr_t >(k.m_entry);
+            return static_cast<size_t>(p ^ (k.m_tolBits * 0x9e3779b97f4a7c15ULL + (p << 6) + (p >> 2)));
+            }
+        };
+    struct CachedLocalMeshTess
+        {
+        PolyfaceHeaderPtr                      m_localMesh;
+        std::shared_ptr<SharedRangeTreeHolder> m_sharedTree;
+        DRange3d                               m_localRange = DRange3d::NullRange();
+        bool                                   m_isClosedSolid = false;
+        };
+    std::unordered_map<PartTessKey, CachedLocalMeshTess, PartTessKeyHash> partMeshCache;
+
+    auto doubleBits = [](double v) -> uint64_t
+        {
+        uint64_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+        };
+
+    auto tryGetRigidPartTransform = [](ResolvedEntryRef const& ref, Transform& outWorldToLocal, double& outScale) -> bool
+        {
+        if (!ref.m_isPart || ref.m_transform.IsIdentity())
+            {
+            outWorldToLocal = Transform::FromIdentity();
+            outScale = 1.0;
+            return true;
+            }
+        RotMatrix cols;
+        double signedScale = 1.0;
+        if (!ref.m_transform.Matrix().IsRigidSignedScale(cols, signedScale) || std::fabs(signedScale) <= 1.0e-12)
+            return false;
+        if (!outWorldToLocal.InverseOf(ref.m_transform))
+            return false;
+        outScale = std::fabs(signedScale);
+        return true;
+        };
+
+    auto pushInstancedLocalMesh = [&](
+        PolyfaceHeaderPtr const& localMesh,
+        DRange3dCR localBox,
+        std::shared_ptr<SharedRangeTreeHolder> const& sharedTree,
+        PolyfaceIndexedHeapRangeTree* borrowedTree,
+        bool isClosedSolid,
+        ResolvedEntryRef const& ref,
+        bool countFullVertices) -> bool
+        {
+        if (!localMesh.IsValid() || localMesh->GetPointCount() == 0 || localBox.IsNull())
+            return true;
+        if (countFullVertices)
+            {
+            totalVertices += localMesh->GetPointCount();
+            if (totalVertices > kMaxFacetCount * 3)
+                {
+                err = "Mixed-geometry 3D tessellation exceeds vertex budget; increase chordTolerance.";
+                return false;
+                }
+            }
+        Transform worldToMesh;
+        double distScale = 1.0;
+        if (tryGetRigidPartTransform(ref, worldToMesh, distScale))
+            {
+            General3dMesh gm;
+            gm.m_mesh = localMesh;
+            gm.m_sharedTree = sharedTree;
+            gm.m_borrowedTree = borrowedTree;
+            gm.m_meshToWorld = ref.m_isPart ? ref.m_transform : Transform::FromIdentity();
+            gm.m_worldToMesh = worldToMesh;
+            gm.m_distScale = distScale;
+            if (!TransformRange3d(gm.m_meshToWorld, localBox, gm.m_box))
+                return true;
+            gm.m_isClosedSolid = isClosedSolid;
+            result->m_meshes.push_back(std::move(gm));
+            return true;
+            }
+        // General non-rigid shear/anisotropic transform: clone and transform to world space.
+        PolyfaceHeaderPtr worldMesh = localMesh->Clone();
+        if (!worldMesh.IsValid())
+            return true;
+        worldMesh->Transform(ref.m_transform);
+        return pushWorldMesh(std::move(worldMesh), isClosedSolid);
         };
 
     for (ResolvedEntryRef const& ref : refs)
@@ -4645,7 +5181,7 @@ bool PrepareGeneral3dGeometry(
                 PolyfaceHeaderPtr mesh;
                 if (FacetRegionAtLocalOrigin(*cv, worldRange, *triOpts, mesh) && mesh.IsValid() && mesh->GetPointCount() > 0)
                     {
-                    if (!pushMesh(std::move(mesh), false))
+                    if (!pushWorldMesh(std::move(mesh), false))
                         return false;
                     continue;
                     }
@@ -4659,20 +5195,36 @@ bool PrepareGeneral3dGeometry(
             PolyfaceHeaderPtr mesh = ref.m_entry->GetMesh();
             if (!mesh.IsValid() || mesh->GetPointCount() == 0)
                 continue;
-            bool needClone = (ref.m_isPart && !ref.m_transform.IsIdentity()) || !mesh->IsTriangulated();
-            if (needClone)
+            if (mesh->IsTriangulated())
                 {
-                mesh = mesh->Clone();
-                if (!mesh.IsValid())
-                    continue;
-                if (ref.m_isPart && !ref.m_transform.IsIdentity())
-                    mesh->Transform(ref.m_transform);
-                if (!mesh->IsTriangulated())
-                    mesh->Triangulate();
+                DRange3d const localRange = ref.m_entry->GetRange();
+                bool const isClosed = mesh->IsClosedByEdgePairing();
+                if (!pushInstancedLocalMesh(mesh, localRange, nullptr, ref.m_entry->GetOrBuildRangeTree(), isClosed, ref, true))
+                    return false;
+                continue;
                 }
-            bool const isClosed = mesh->IsClosedByEdgePairing();
-            if (!pushMesh(std::move(mesh), isClosed))
-                return false;
+            PartTessKey const cacheKey{ ref.m_entry, 0ULL };
+            auto cachedIt = partMeshCache.find(cacheKey);
+            if (cachedIt == partMeshCache.end())
+                {
+                PolyfaceHeaderPtr triMesh = mesh->Clone();
+                if (!triMesh.IsValid())
+                    continue;
+                triMesh->Triangulate();
+                CachedLocalMeshTess entry;
+                entry.m_localRange = triMesh->PointRange();
+                entry.m_isClosedSolid = triMesh->IsClosedByEdgePairing();
+                entry.m_localMesh = std::move(triMesh);
+                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
+                cachedIt = partMeshCache.emplace(cacheKey, std::move(entry)).first;
+                if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, cachedIt->second.m_isClosedSolid, ref, true))
+                    return false;
+                }
+            else
+                {
+                if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, cachedIt->second.m_isClosedSolid, ref, false))
+                    return false;
+                }
             continue;
             }
 
@@ -4684,18 +5236,32 @@ bool PrepareGeneral3dGeometry(
                 continue;
             DRange3d localRange = DRange3d::NullRange();
             g->TryGetRange(localRange);
+            bool const hasCurves = solid->HasCurvedFaceOrEdge();
             double localTol = chordTolerance;
-            if (!ComputeEffectiveChordTolerance(chordTolerance, ref.m_transform, ref.m_isPart, localRange, solid->HasCurvedFaceOrEdge(), localTol, err))
+            if (!ComputeEffectiveChordTolerance(chordTolerance, ref.m_transform, ref.m_isPart, localRange, hasCurves, localTol, err))
                 return false;
-            IFacetOptionsPtr opts = createTriOpts(localTol);
-            PolyfaceHeaderPtr mesh;
-            if (!FacetSolidPrimitiveAtLocalOrigin(*solid, localRange, *opts, true, mesh))
-                continue;
-            if (mesh.IsValid() && ref.m_isPart && !ref.m_transform.IsIdentity())
-                mesh->Transform(ref.m_transform);
-            bool const isClosed = mesh.IsValid() && solid->IsClosedVolume() && mesh->IsClosedByEdgePairing();
-            if (!pushMesh(std::move(mesh), isClosed))
-                return false;
+            PartTessKey const cacheKey{ ref.m_entry, hasCurves ? doubleBits(localTol) : 0ULL };
+            auto cachedIt = partMeshCache.find(cacheKey);
+            if (cachedIt == partMeshCache.end())
+                {
+                IFacetOptionsPtr opts = createTriOpts(localTol);
+                PolyfaceHeaderPtr mesh;
+                if (!FacetSolidPrimitiveAtLocalOrigin(*solid, localRange, *opts, true, mesh) || !mesh.IsValid() || mesh->GetPointCount() == 0)
+                    continue;
+                CachedLocalMeshTess entry;
+                entry.m_localRange = mesh->PointRange();
+                entry.m_isClosedSolid = solid->IsClosedVolume() && mesh->IsClosedByEdgePairing();
+                entry.m_localMesh = std::move(mesh);
+                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
+                cachedIt = partMeshCache.emplace(cacheKey, std::move(entry)).first;
+                if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, cachedIt->second.m_isClosedSolid, ref, true))
+                    return false;
+                }
+            else
+                {
+                if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, cachedIt->second.m_isClosedSolid, ref, false))
+                    return false;
+                }
             continue;
             }
 
@@ -4710,14 +5276,28 @@ bool PrepareGeneral3dGeometry(
             double localTol = chordTolerance;
             if (!ComputeEffectiveChordTolerance(chordTolerance, ref.m_transform, ref.m_isPart, localRange, true, localTol, err))
                 return false;
-            IFacetOptionsPtr opts = createTriOpts(localTol);
-            PolyfaceHeaderPtr mesh;
-            if (!FacetSurfaceAtLocalOrigin(*surf, localRange, *opts, mesh))
-                continue;
-            if (mesh.IsValid() && ref.m_isPart && !ref.m_transform.IsIdentity())
-                mesh->Transform(ref.m_transform);
-            if (!pushMesh(std::move(mesh), false))
-                return false;
+            PartTessKey const cacheKey{ ref.m_entry, doubleBits(localTol) };
+            auto cachedIt = partMeshCache.find(cacheKey);
+            if (cachedIt == partMeshCache.end())
+                {
+                IFacetOptionsPtr opts = createTriOpts(localTol);
+                PolyfaceHeaderPtr mesh;
+                if (!FacetSurfaceAtLocalOrigin(*surf, localRange, *opts, mesh) || !mesh.IsValid() || mesh->GetPointCount() == 0)
+                    continue;
+                CachedLocalMeshTess entry;
+                entry.m_localRange = mesh->PointRange();
+                entry.m_isClosedSolid = false;
+                entry.m_localMesh = std::move(mesh);
+                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
+                cachedIt = partMeshCache.emplace(cacheKey, std::move(entry)).first;
+                if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, false, ref, true))
+                    return false;
+                }
+            else
+                {
+                if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, false, ref, false))
+                    return false;
+                }
             continue;
             }
 
@@ -4741,7 +5321,7 @@ bool PrepareGeneral3dGeometry(
             if (!FacetBRepAtLocalOrigin(*entity, ref.m_worldBox, *opts, true, true, mesh) || !mesh.IsValid() || mesh->GetPointCount() == 0)
                 continue;
             bool const isClosed = (entity->GetEntityType() == IBRepEntity::EntityType::Solid) && mesh->IsClosedByEdgePairing();
-            if (!pushMesh(std::move(mesh), isClosed))
+            if (!pushWorldMesh(std::move(mesh), isClosed))
                 return false;
             continue;
             }
@@ -4753,18 +5333,25 @@ bool PrepareGeneral3dGeometry(
     }
 
 static bool ComputePointToMeshDistance3d(
-    DPoint3dCR pt,
+    DPoint3dCR worldPt,
     General3dMesh const& mesh,
+    double maxCutoffOrNeg,
     double& outDist,
     InterruptCheck const& isInterrupted,
     Utf8StringR err)
     {
     if (!CheckInterrupt(isInterrupted, err))
         return false;
+
+    DPoint3d localPt = worldPt;
+    if (!mesh.m_worldToMesh.IsIdentity())
+        mesh.m_worldToMesh.Multiply(localPt, worldPt);
+
+    PolyfaceIndexedHeapRangeTree* tree = mesh.GetOrBuildTree();
     if (mesh.m_isClosedSolid)
         {
         bool inside = false;
-        if (!IsPointStrictlyInsideClosedMesh(pt, *mesh.m_mesh, inside, isInterrupted, err))
+        if (!IsPointStrictlyInsideClosedMesh(localPt, *mesh.m_mesh, tree, inside, isInterrupted, err))
             return false;
         if (inside)
             {
@@ -4772,11 +5359,84 @@ static bool ComputePointToMeshDistance3d(
             return true;
             }
         }
-    bvector<DPoint3d> ptLine = { pt, pt };
+
+    PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(*mesh.m_mesh, false);
+    if (tree != nullptr && visitor.IsValid())
+        {
+        double localBest = DBL_MAX;
+        double searchRadius = 0.0;
+        if (maxCutoffOrNeg >= 0.0)
+            {
+            searchRadius = (maxCutoffOrNeg / mesh.m_distScale) + kGeomEps;
+            }
+        else
+            {
+            visitor->Reset();
+            if (visitor->AdvanceToNextFace() && visitor->Point().size() >= 3)
+                {
+                DPoint3d seedClosest;
+                auto const& fPts = visitor->Point();
+                if (bsiPolygon_closestPoint(&seedClosest, fPts.data(), static_cast<int>(fPts.size()), &localPt) >= 0)
+                    localBest = localPt.Distance(seedClosest);
+                else
+                    localBest = localPt.Distance(fPts[0]);
+                if (localBest <= kGeomEps)
+                    {
+                    outDist = 0.0;
+                    return true;
+                    }
+                searchRadius = localBest + kGeomEps;
+                }
+            }
+
+        if (maxCutoffOrNeg >= 0.0 || localBest < DBL_MAX)
+            {
+            DRange3d const ptBox = DRange3d::From(localPt);
+            bvector<size_t> hits;
+            tree->CollectInRange(hits, ptBox, searchRadius);
+            size_t facetOps = 0;
+            for (size_t readIdx : hits)
+                {
+                if ((++facetOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
+                    return false;
+                if (!visitor->MoveToFacetByReadIndex(readIdx))
+                    continue;
+                auto const& fPts = visitor->Point();
+                if (fPts.size() < 3)
+                    continue;
+                DRange3d const fBox = DRange3d::From(fPts.data(), static_cast<int>(fPts.size()));
+                if (BoxDistance3d(ptBox, fBox) >= localBest)
+                    continue;
+                DPoint3d closestPt;
+                if (bsiPolygon_closestPoint(&closestPt, fPts.data(), static_cast<int>(fPts.size()), &localPt) >= 0)
+                    {
+                    double const d = localPt.Distance(closestPt);
+                    if (d <= kGeomEps)
+                        {
+                        outDist = 0.0;
+                        return true;
+                        }
+                    if (d < localBest)
+                        localBest = d;
+                    }
+                }
+            if (localBest < DBL_MAX)
+                {
+                double const worldDist = localBest * mesh.m_distScale;
+                outDist = (worldDist <= kGeomEps) ? 0.0 : worldDist;
+                return true;
+                }
+            outDist = (maxCutoffOrNeg >= 0.0) ? (maxCutoffOrNeg + 1.0) : DBL_MAX;
+            return true;
+            }
+        }
+
+    bvector<DPoint3d> ptLine = { localPt, localPt };
     DSegment3d seg;
     if (PolyfaceQuery::SearchClosestApproachToLinestring(*mesh.m_mesh, ptLine, seg))
         {
-        outDist = seg.Length();
+        double const worldDist = seg.Length() * mesh.m_distScale;
+        outDist = (worldDist <= kGeomEps) ? 0.0 : worldDist;
         return true;
         }
     outDist = DBL_MAX;
@@ -4786,6 +5446,7 @@ static bool ComputePointToMeshDistance3d(
 static bool ComputePolylineToMeshDistance3d(
     General3dPolyline const& pl,
     General3dMesh const& mesh,
+    double maxCutoffOrNeg,
     double& outDist,
     InterruptCheck const& isInterrupted,
     Utf8StringR err)
@@ -4795,10 +5456,21 @@ static bool ComputePolylineToMeshDistance3d(
         outDist = DBL_MAX;
         return true;
         }
+
+    bvector<DPoint3d> transformedPts;
+    bvector<DPoint3d> const* evalPts = &pl.m_points;
+    if (!mesh.m_worldToMesh.IsIdentity())
+        {
+        transformedPts.resize(pl.m_points.size());
+        mesh.m_worldToMesh.Multiply(transformedPts.data(), pl.m_points.data(), static_cast<int>(pl.m_points.size()));
+        evalPts = &transformedPts;
+        }
+
+    PolyfaceIndexedHeapRangeTree* tree = mesh.GetOrBuildTree();
     if (mesh.m_isClosedSolid)
         {
         bool inside = false;
-        if (!IsPointStrictlyInsideClosedMesh(pl.m_points.front(), *mesh.m_mesh, inside, isInterrupted, err))
+        if (!IsPointStrictlyInsideClosedMesh(evalPts->front(), *mesh.m_mesh, tree, inside, isInterrupted, err))
             return false;
         if (inside)
             {
@@ -4806,16 +5478,123 @@ static bool ComputePolylineToMeshDistance3d(
             return true;
             }
         }
+
     PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(*mesh.m_mesh, false);
-    if (visitor.IsValid())
+    if (tree != nullptr && visitor.IsValid())
         {
-        size_t rayHits = 0;
-        for (size_t i = 0; i + 1 < pl.m_points.size(); ++i)
+        DRange3d const localMeshBox = mesh.m_mesh->PointRange();
+        double localBest = DBL_MAX;
+        if (maxCutoffOrNeg < 0.0)
+            {
+            visitor->Reset();
+            if (visitor->AdvanceToNextFace() && visitor->Point().size() >= 3)
+                {
+                DPoint3d ptA, ptB;
+                auto const& fPts = visitor->Point();
+                if (bsiPolygon_closestApproachBetweenPolygonAndLineString(
+                        ptA, ptB, fPts.data(), static_cast<int>(fPts.size()), evalPts->data(), static_cast<int>(evalPts->size())))
+                    {
+                    localBest = ptA.Distance(ptB);
+                    if (localBest <= kGeomEps)
+                        {
+                        outDist = 0.0;
+                        return true;
+                        }
+                    }
+                }
+            }
+
+        double const localMaxCutoff = (maxCutoffOrNeg >= 0.0) ? (maxCutoffOrNeg / mesh.m_distScale) : -1.0;
+        bvector<size_t> hits;
+        size_t facetOps = 0;
+        for (size_t i = 0; i + 1 < evalPts->size(); ++i)
             {
             if ((i & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
                 return false;
-            DPoint3dCR p0 = pl.m_points[i];
-            DPoint3dCR p1 = pl.m_points[i + 1];
+            DPoint3dCR p0 = (*evalPts)[i];
+            DPoint3dCR p1 = (*evalPts)[i + 1];
+            DRange3d const segBox = DRange3d::From(p0, p1);
+
+            double activeRadius = localBest;
+            if (localMaxCutoff >= 0.0 && localMaxCutoff < activeRadius)
+                activeRadius = localMaxCutoff;
+            if (activeRadius < DBL_MAX && BoxDistance3d(segBox, localMeshBox) > activeRadius + kGeomEps)
+                continue;
+
+            double const queryExpansion = (activeRadius < DBL_MAX) ? (activeRadius + kGeomEps) : 0.0;
+            hits.clear();
+            tree->CollectInRange(hits, segBox, queryExpansion);
+            if (hits.empty())
+                continue;
+
+            double const segLen = p0.Distance(p1);
+            bool const hasRay = (segLen > kGeomEps);
+            DRay3d const ray = hasRay ? DRay3d::FromOriginAndTarget(p0, p1) : DRay3d();
+            double const fracEps = hasRay ? (kGeomEps / segLen) : 0.0;
+            DPoint3d const segPair[2] = { p0, p1 };
+
+            for (size_t readIdx : hits)
+                {
+                if ((++facetOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
+                    return false;
+                if (!visitor->MoveToFacetByReadIndex(readIdx))
+                    continue;
+                auto const& fPts = visitor->Point();
+                if (fPts.size() < 3)
+                    continue;
+                DRange3d const fBox = DRange3d::From(fPts.data(), static_cast<int>(fPts.size()));
+                if (BoxDistance3d(segBox, fBox) >= localBest)
+                    continue;
+
+                if (hasRay)
+                    {
+                    FacetLocationDetail detail;
+                    if (visitor->TryDRay3dIntersectionToFacetLocationDetail(ray, detail)
+                        && detail.a >= -fracEps && detail.a <= 1.0 + fracEps)
+                        {
+                        outDist = 0.0;
+                        return true;
+                        }
+                    }
+
+                DPoint3d ptA, ptB;
+                if (bsiPolygon_closestApproachBetweenPolygonAndLineString(
+                        ptA, ptB, fPts.data(), static_cast<int>(fPts.size()), segPair, 2))
+                    {
+                    double const d = ptA.Distance(ptB);
+                    if (d <= kGeomEps)
+                        {
+                        outDist = 0.0;
+                        return true;
+                        }
+                    if (d < localBest)
+                        localBest = d;
+                    }
+                }
+            }
+
+        if (localBest < DBL_MAX)
+            {
+            double const worldDist = localBest * mesh.m_distScale;
+            outDist = (worldDist <= kGeomEps) ? 0.0 : worldDist;
+            return true;
+            }
+        if (maxCutoffOrNeg >= 0.0)
+            {
+            outDist = maxCutoffOrNeg + 1.0;
+            return true;
+            }
+        }
+
+    if (visitor.IsValid())
+        {
+        size_t rayHits = 0;
+        for (size_t i = 0; i + 1 < evalPts->size(); ++i)
+            {
+            if ((i & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
+                return false;
+            DPoint3dCR p0 = (*evalPts)[i];
+            DPoint3dCR p1 = (*evalPts)[i + 1];
             double const segLen = p0.Distance(p1);
             if (segLen <= kGeomEps)
                 continue;
@@ -4838,9 +5617,10 @@ static bool ComputePolylineToMeshDistance3d(
     if (!CheckInterrupt(isInterrupted, err))
         return false;
     DSegment3d seg;
-    if (PolyfaceQuery::SearchClosestApproachToLinestring(*mesh.m_mesh, pl.m_points, seg))
+    if (PolyfaceQuery::SearchClosestApproachToLinestring(*mesh.m_mesh, *evalPts, seg))
         {
-        outDist = seg.Length();
+        double const worldDist = seg.Length() * mesh.m_distScale;
+        outDist = (worldDist <= kGeomEps) ? 0.0 : worldDist;
         return true;
         }
     outDist = DBL_MAX;
@@ -4858,13 +5638,60 @@ static bool ComputeMeshToMeshDistance3d(
     if (!CheckInterrupt(isInterrupted, err))
         return false;
 
-    PolyfaceIndexedHeapRangeTree* treeA = meshA.GetOrBuildTree();
-    PolyfaceIndexedHeapRangeTree* treeB = meshB.GetOrBuildTree();
+    PolyfaceHeaderPtr evalA = meshA.m_mesh;
+    PolyfaceHeaderPtr evalB = meshB.m_mesh;
+    PolyfaceIndexedHeapRangeTree* evalTreeA = meshA.GetOrBuildTree();
+    PolyfaceIndexedHeapRangeTree* evalTreeB = meshB.GetOrBuildTree();
+    PolyfaceIndexedHeapRangeTreePtr tempTreeA, tempTreeB;
+    double distScale = 1.0;
 
-    if (treeA != nullptr && treeB != nullptr)
+    if (meshA.m_meshToWorld.IsIdentity() && meshB.m_meshToWorld.IsIdentity())
+        {
+        // Both already in world space; reuse both cached range trees directly.
+        }
+    else if (evalTreeA != nullptr)
+        {
+        Transform const bToA = Transform::FromProduct(meshA.m_worldToMesh, meshB.m_meshToWorld);
+        if (!bToA.IsIdentity())
+            {
+            evalB = meshB.m_mesh->Clone();
+            evalB->Transform(bToA);
+            evalTreeB = nullptr;
+            }
+        distScale = meshA.m_distScale;
+        }
+    else if (evalTreeB != nullptr)
+        {
+        Transform const aToB = Transform::FromProduct(meshB.m_worldToMesh, meshA.m_meshToWorld);
+        if (!aToB.IsIdentity())
+            {
+            evalA = meshA.m_mesh->Clone();
+            evalA->Transform(aToB);
+            evalTreeA = nullptr;
+            }
+        distScale = meshB.m_distScale;
+        }
+    else
+        {
+        if (!meshA.m_meshToWorld.IsIdentity()) { evalA = meshA.m_mesh->Clone(); evalA->Transform(meshA.m_meshToWorld); }
+        if (!meshB.m_meshToWorld.IsIdentity()) { evalB = meshB.m_mesh->Clone(); evalB->Transform(meshB.m_meshToWorld); }
+        }
+
+    if (evalTreeA == nullptr)
+        {
+        tempTreeA = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*evalA, true, true, true);
+        evalTreeA = tempTreeA.get();
+        }
+    if (evalTreeB == nullptr)
+        {
+        tempTreeB = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*evalB, true, true, true);
+        evalTreeB = tempTreeB.get();
+        }
+
+    if (evalTreeA != nullptr && evalTreeB != nullptr)
         {
         bvector<DSegment3dSizeSize> segs;
-        if (PolyfaceQuery::SearchIntersectionSegments(*meshA.m_mesh, *meshB.m_mesh, *treeA, *treeB, segs)
+        if (PolyfaceQuery::SearchIntersectionSegments(*evalA, *evalB, *evalTreeA, *evalTreeB, segs)
             && HasTransverseIntersectionSegment(segs))
             {
             outDist = 0.0;
@@ -4875,12 +5702,12 @@ static bool ComputeMeshToMeshDistance3d(
     if (meshB.m_isClosedSolid)
         {
         bvector<DPoint3d> repsA;
-        if (!CollectConnectedShellRepresentatives(*meshA.m_mesh, repsA, isInterrupted, err))
+        if (!CollectConnectedShellRepresentatives(*evalA, repsA, isInterrupted, err))
             return false;
         for (DPoint3dCR pt : repsA)
             {
             bool inside = false;
-            if (!IsPointStrictlyInsideClosedMesh(pt, *meshB.m_mesh, inside, isInterrupted, err))
+            if (!IsPointStrictlyInsideClosedMesh(pt, *evalB, evalTreeB, inside, isInterrupted, err))
                 return false;
             if (inside)
                 {
@@ -4893,12 +5720,12 @@ static bool ComputeMeshToMeshDistance3d(
     if (meshA.m_isClosedSolid)
         {
         bvector<DPoint3d> repsB;
-        if (!CollectConnectedShellRepresentatives(*meshB.m_mesh, repsB, isInterrupted, err))
+        if (!CollectConnectedShellRepresentatives(*evalB, repsB, isInterrupted, err))
             return false;
         for (DPoint3dCR pt : repsB)
             {
             bool inside = false;
-            if (!IsPointStrictlyInsideClosedMesh(pt, *meshA.m_mesh, inside, isInterrupted, err))
+            if (!IsPointStrictlyInsideClosedMesh(pt, *evalA, evalTreeA, inside, isInterrupted, err))
                 return false;
             if (inside)
                 {
@@ -4913,10 +5740,10 @@ static bool ComputeMeshToMeshDistance3d(
 
     double localCutoff = 0.0;
     if (maxCutoffOrNeg >= 0.0)
-        localCutoff = std::max(maxCutoffOrNeg + kGeomEps, kGeomEps);
+        localCutoff = std::max((maxCutoffOrNeg / distScale) + kGeomEps, kGeomEps);
 
     DSegment3d closestSeg;
-    if (!PolyfaceQuery::SearchClosestApproach(*meshA.m_mesh, *meshB.m_mesh, localCutoff, closestSeg, treeA, treeB))
+    if (!PolyfaceQuery::SearchClosestApproach(*evalA, *evalB, localCutoff, closestSeg, evalTreeA, evalTreeB))
         {
         if (maxCutoffOrNeg >= 0.0)
             {
@@ -4927,7 +5754,7 @@ static bool ComputeMeshToMeshDistance3d(
         return true;
         }
 
-    double const d = closestSeg.Length();
+    double const d = closestSeg.Length() * distScale;
     outDist = (d <= kGeomEps) ? 0.0 : d;
     return true;
     }
@@ -5035,7 +5862,7 @@ bool ComputeGeneral3dDistance(
                 if (canPruneBox(pBox, m.m_box))
                     continue;
                 double d = DBL_MAX;
-                if (!ComputePointToMeshDistance3d(p, m, d, isInterrupted, err))
+                if (!ComputePointToMeshDistance3d(p, m, currentCutoff(), d, isInterrupted, err))
                     return false;
                 if (d <= kGeomEps) { best = 0.0; return true; }
                 if (d < best) best = d;
@@ -5057,7 +5884,7 @@ bool ComputeGeneral3dDistance(
                 if (canPruneBox(pl.m_box, m.m_box))
                     continue;
                 double d = DBL_MAX;
-                if (!ComputePolylineToMeshDistance3d(pl, m, d, isInterrupted, err))
+                if (!ComputePolylineToMeshDistance3d(pl, m, currentCutoff(), d, isInterrupted, err))
                     return false;
                 if (d <= kGeomEps) { best = 0.0; return true; }
                 if (d < best) best = d;

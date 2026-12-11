@@ -114,10 +114,11 @@ struct GeometryEntry
     Transform        m_transform         = Transform::FromIdentity(); // PartInstance->query or BRep->query
     Utf8String       m_entryPath;
     bvector<Byte>    m_payload;          // BentleyGeometryFlatBuffer (for IGeometry kinds) or FB::BRepData (for BRepEntity)
+    IGeometryPtr     m_liveGeom;         // Optional in-memory IGeometry retained to skip FlatBuffer round-trips
 
     size_t EstimateMemoryBytes() const
         {
-        return sizeof(*this) + m_entryPath.capacity() + m_payload.capacity();
+        return sizeof(*this) + m_entryPath.capacity() + m_payload.capacity() + (m_liveGeom.IsValid() && m_payload.empty() ? 256u : 0u);
         }
 };
 
@@ -201,9 +202,11 @@ struct GeometryQueryValue
 struct PreparedEntry
 {
     GeometryEntry const*                     m_source = nullptr;
-    mutable IGeometryPtr                     m_geom;      // Decoded once for IGeometry-backed kinds
-    mutable PolyfaceHeaderPtr                m_mesh;      // Cached PolyfaceHeaderPtr (same pointer as m_geom->GetAsPolyfaceHeader())
-    mutable PolyfaceIndexedHeapRangeTreePtr  m_rangeTree; // Built lazily on first mesh search
+    mutable IGeometryPtr                     m_geom;              // Decoded once for IGeometry-backed kinds
+    mutable PolyfaceHeaderPtr                m_mesh;              // Cached PolyfaceHeaderPtr (same pointer as m_geom->GetAsPolyfaceHeader())
+    mutable PolyfaceIndexedHeapRangeTreePtr  m_rangeTree;         // Built lazily on first mesh search
+    mutable PolyfaceHeaderPtr                m_exactTriMesh;      // Cached exact triangulated mesh (planar SolidPrimitive or untriangulated Polyface)
+    mutable PolyfaceIndexedHeapRangeTreePtr  m_exactTriRangeTree; // Built lazily for m_exactTriMesh
     mutable DRange3d                         m_range = DRange3d::NullRange();
     mutable bool                             m_hasRange = false;
 
@@ -225,6 +228,7 @@ struct PreparedGeometry
     GeometryQueryValue     m_value;
     bvector<PreparedPart>  m_parts;
     bvector<PreparedEntry> m_entries;
+    mutable std::shared_ptr<void> m_ogcAtomCache; // Lazily built OGC atoms (owned by GeometryQueryOps.cpp)
 
     static std::unique_ptr<PreparedGeometry> CreateFromBlob(void const* data, int size, Utf8StringR err);
     static std::unique_ptr<PreparedGeometry> CreateFromValue(GeometryQueryValue&& val);
@@ -241,9 +245,28 @@ bool WriteWkt(GeometryQueryValue const& val, Utf8StringR outWkt, Utf8StringR err
 bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR err);
 
 // Helper for extracting linear polygon/ring coordinates from a CurveVector.
+struct LinearOgcMember
+{
+    enum class Kind : uint8_t
+    {
+        Point      = 1,
+        LineString = 2,
+        Polygon    = 3,
+    };
+
+    Kind                       m_kind = Kind::Point;
+    DPoint3d                   m_point = DPoint3d::FromZero();
+    bvector<DPoint3d>          m_linePoints;
+    bvector<bvector<DPoint3d>> m_polygonRings;
+    CurveVectorPtr             m_polygonCv;
+};
+
+IGeometryPtr DecodeEntryIGeometry(GeometryEntry const& entry);
 bool IsLinearCurvePrimitive(ICurvePrimitiveCR prim);
 bool IsLinearCurveVector(CurveVectorCR cv);
 bool IsSingleOgcPolygonCurveVector(CurveVectorCR cv);
+bool TryDecomposeLinearCurveVectorToOgc(CurveVectorCR cv, OgcType& outOgcType, bvector<LinearOgcMember>& outMembers, Utf8StringR err);
+bool InferLinearCurveVectorOgcType(CurveVectorCR cv, OgcType& outOgcType);
 bool TryExtractSinglePoint(ICurvePrimitiveCR prim, DPoint3dR outPt);
 bool TryExtractLineStringPoints(ICurvePrimitiveCR prim, bvector<DPoint3d>& outPts);
 bool TryExtractCurveVectorLinePoints(CurveVectorCR cv, bvector<DPoint3d>& outPts);

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "GeometryQueryValue.h"
+#include <list>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,15 +45,36 @@ struct NonIndexedSpatialElement
 };
 
 //=======================================================================================
-// Per-DgnDb cache of nonindexed spatial 3D elements for read-only connections,
-// invalidated automatically whenever SQLite's PRAGMA data_version changes.
+// O(1) mutation stamp combining external file changes (SQLITE_FCNTL_DATA_VERSION),
+// same-connection row modifications, and BeSQLite transaction/savepoint/changeset epochs.
+//=======================================================================================
+struct DbMutationStamp
+{
+    uint32_t m_fileDataVersion    = 0;
+    int64_t  m_totalModifiedRows  = 0;
+    uint64_t m_localMutationEpoch = 0;
+
+    bool operator==(DbMutationStamp const& rhs) const
+        {
+        return m_fileDataVersion == rhs.m_fileDataVersion
+            && m_totalModifiedRows == rhs.m_totalModifiedRows
+            && m_localMutationEpoch == rhs.m_localMutationEpoch;
+        }
+    bool operator!=(DbMutationStamp const& rhs) const {return !(*this == rhs);}
+};
+
+//=======================================================================================
+// Per-DgnDb cache of spatial 3D model IDs and nonindexed spatial 3D elements,
+// invalidated automatically on any external commit, local DML, rollback, or changeset apply.
 //=======================================================================================
 struct SharedNonIndexedSpatialCache
 {
-    std::mutex                                          m_mutex;
-    bool                                                m_valid = false;
-    uint32_t                                            m_fileDataVersion = 0;
-    std::shared_ptr<bvector<NonIndexedSpatialElement>>  m_elements;
+    std::mutex                                               m_mutex;
+    DbMutationStamp                                          m_stamp;
+    bool                                                     m_spatialModelsValid = false;
+    std::shared_ptr<std::unordered_set<uint64_t> const>      m_spatialModelIds;
+    bool                                                     m_elementsValid = false;
+    std::shared_ptr<bvector<NonIndexedSpatialElement> const> m_elements;
 };
 
 //=======================================================================================
@@ -65,6 +87,19 @@ struct SpatialRangeFilter
 {
     DRange3d m_queryBox    = DRange3d::NullRange();
     double   m_maxDistance = 0.0;
+};
+
+//=======================================================================================
+// Optional symbology filter pushed down from GeomVLib.GeometryEntries WHERE clauses
+// so non-matching stream primitives skip decoding and FlatBuffer serialization while
+// preserving deterministic EntryPath numbering.
+//=======================================================================================
+struct EntryFilter
+{
+    bool     m_hasGeometryClass = false;
+    uint32_t m_geometryClass    = 0;
+    bool     m_hasSubCategoryId = false;
+    uint64_t m_subCategoryId    = 0;
 };
 
 //=======================================================================================
@@ -95,11 +130,15 @@ private:
     BeSQLite::Statement            m_nonIndexedByModelStmt;
     ECClassId                      m_geometryPartClassId;
 
-    // Once-per-cursor model spatial-location classification cache.
-    bool                           m_spatialModelsLoaded = false;
-    std::unordered_set<uint64_t>   m_spatialModelIds;
+    // Cursor mutation stamp used to invalidate cursor-level caches if the DB mutates mid-cursor.
+    bool                           m_hasCursorStamp = false;
+    DbMutationStamp                m_cursorStamp;
 
-    // Optional per-DgnDb cache shared across virtual-table modules (used on read-only DBs).
+    // Once-per-cursor model spatial-location classification cache (shared across cursors via SharedNonIndexedSpatialCache).
+    bool                                                m_spatialModelsLoaded = false;
+    std::shared_ptr<std::unordered_set<uint64_t> const> m_spatialModelsHolder;
+
+    // Optional per-DgnDb cache shared across virtual-table modules.
     std::shared_ptr<SharedNonIndexedSpatialCache> m_sharedNonIndexedCache;
 
     // Once-per-cursor nonindexed spatial 3D element cache (prevents O(N^2) scans in spatial joins).
@@ -110,9 +149,16 @@ private:
     std::unordered_map<uint64_t, bvector<NonIndexedSpatialElement>> m_nonIndexedByModel;
     size_t                         m_nonIndexedByModelTotal = 0;
 
-    // Cursor-scoped bounded cache of decoded part-local PartDefinitions keyed by GeometryPartId.
-    std::unordered_map<uint64_t, std::shared_ptr<PartDefinition>> m_partCache;
-    size_t                         m_partCacheBytes = 0;
+    // Cursor-scoped bounded LRU cache of decoded part-local PartDefinitions keyed by GeometryPartId.
+    struct PartCacheEntry
+        {
+        uint64_t                        m_partId = 0;
+        size_t                          m_bytes  = 0;
+        std::shared_ptr<PartDefinition> m_part;
+        };
+    std::list<PartCacheEntry>                                              m_partLru;
+    std::unordered_map<uint64_t, std::list<PartCacheEntry>::iterator>      m_partCache;
+    size_t                                                                 m_partCacheBytes = 0;
 
     // Cursor-scoped bounded cache of lightweight part local bounding boxes (without GeometryStream decode).
     struct CachedPartBBox
@@ -126,6 +172,7 @@ private:
     size_t                         m_streamDecodesCount = 0;
     size_t                         m_partCacheHits      = 0;
 
+    bool SyncCursorMutationStamp();
     bool EnsureSpatialModelsLoaded(Utf8StringR err);
     bool EnsureElem3dMetaStmt(Utf8StringR err);
     bool EnsureElem3dStreamStmt(Utf8StringR err);
@@ -141,6 +188,7 @@ private:
         TransformCR baseTransform,
         bool is2d,
         bool allowPartInstances,
+        bool deferPayloadSerialization,
         Utf8CP pathPrefix,
         bvector<PartDefinition>& ioParts,
         std::unordered_map<uint64_t, uint32_t>& ioPartIndexById,
@@ -148,7 +196,8 @@ private:
         InterruptCheck const& isInterrupted,
         Utf8StringR err,
         SpatialRangeFilter const* rangeFilter = nullptr,
-        bool* outDeferredByBudget = nullptr);
+        bool* outDeferredByBudget = nullptr,
+        EntryFilter const* entryFilter = nullptr);
 
 public:
     explicit GeometryStreamCursorReader(
@@ -180,10 +229,17 @@ public:
         InterruptCheck const& isInterrupted,
         Utf8StringR err,
         SpatialRangeFilter const* rangeFilter = nullptr,
-        bool* outDeferredByBudget = nullptr);
+        bool* outDeferredByBudget = nullptr,
+        bool deferPayloadSerialization = false,
+        EntryFilter const* entryFilter = nullptr);
 
     //! Read and decode a GeometryPart in part-local coordinates (cached in cursor memory under kMaxCursorCacheBytes).
-    bool ReadPartDefinition(DgnGeometryPartId partId, std::shared_ptr<PartDefinition>& outPart, InterruptCheck const& isInterrupted, Utf8StringR err);
+    bool ReadPartDefinition(
+        DgnGeometryPartId partId,
+        std::shared_ptr<PartDefinition>& outPart,
+        InterruptCheck const& isInterrupted,
+        Utf8StringR err,
+        bool deferPayloadSerialization = false);
 
     //! Load and cache all nonindexed spatial 3D elements at most once per cursor.
     bool GetNonIndexedSpatialElements(bvector<NonIndexedSpatialElement> const*& outList, InterruptCheck const& isInterrupted, Utf8StringR err);

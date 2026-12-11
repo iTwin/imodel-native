@@ -249,7 +249,20 @@ static bool IsValidEntryKind(uint8_t v)
 
 static bool WriteEntry(ByteWriter& w, GeometryEntry const& e, Utf8StringR err)
     {
-    if (w.m_buf.size() + e.m_payload.size() + e.m_entryPath.size() + 256 > kMaxSerializedValueBytes)
+    bvector<Byte> lazyPayload;
+    bvector<Byte> const* payloadPtr = &e.m_payload;
+    if (payloadPtr->empty() && e.m_liveGeom.IsValid())
+        {
+        BentleyGeometryFlatBuffer::GeometryToBytes(*e.m_liveGeom, lazyPayload);
+        if (lazyPayload.empty())
+            {
+            err = "Failed to serialize in-memory geometry entry to FlatBuffer.";
+            return false;
+            }
+        payloadPtr = &lazyPayload;
+        }
+
+    if (w.m_buf.size() + payloadPtr->size() + e.m_entryPath.size() + 256 > kMaxSerializedValueBytes)
         {
         err = "Geometry query value exceeds serialized byte budget.";
         return false;
@@ -265,8 +278,8 @@ static bool WriteEntry(ByteWriter& w, GeometryEntry const& e, Utf8StringR err)
     w.WriteRange(e.m_subRange);
     w.WriteTransform(e.m_transform);
     w.WriteString(e.m_entryPath);
-    w.WriteU32(static_cast<uint32_t>(e.m_payload.size()));
-    w.WriteBytes(e.m_payload.data(), e.m_payload.size());
+    w.WriteU32(static_cast<uint32_t>(payloadPtr->size()));
+    w.WriteBytes(payloadPtr->data(), payloadPtr->size());
     return true;
     }
 
@@ -331,7 +344,7 @@ static bool IsEntryKindOgcLossless(GeometryEntry const& entry)
 
         case EntryKind::Polygon:
             {
-            auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+            auto geom = DecodeEntryIGeometry(entry);
             if (!geom.IsValid())
                 return false;
             auto cv = geom->GetAsCurveVector();
@@ -340,7 +353,7 @@ static bool IsEntryKindOgcLossless(GeometryEntry const& entry)
 
         case EntryKind::CurvePrimitive:
             {
-            auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+            auto geom = DecodeEntryIGeometry(entry);
             if (!geom.IsValid())
                 return false;
             auto cp = geom->GetAsICurvePrimitive();
@@ -349,11 +362,12 @@ static bool IsEntryKindOgcLossless(GeometryEntry const& entry)
 
         case EntryKind::CurveVector:
             {
-            auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+            auto geom = DecodeEntryIGeometry(entry);
             if (!geom.IsValid())
                 return false;
             auto cv = geom->GetAsCurveVector();
-            return cv.IsValid() && ((cv->IsOpenPath() && IsLinearCurveVector(*cv)) || IsSingleOgcPolygonCurveVector(*cv));
+            OgcType inferredType = OgcType::None;
+            return cv.IsValid() && InferLinearCurveVectorOgcType(*cv, inferredType);
             }
 
         default:
@@ -527,8 +541,8 @@ static bool MakePointEntry(DPoint3dCR pt, GeometryEntry& outEntry, Utf8StringR e
     outEntry.m_ogcType = OgcType::Point;
     outEntry.m_hasSubRange = true;
     outEntry.m_subRange = DRange3d::From(pt);
-    BentleyGeometryFlatBuffer::GeometryToBytes(*geom, outEntry.m_payload);
-    return !outEntry.m_payload.empty();
+    outEntry.m_liveGeom = geom; // payload is serialized lazily by WriteEntry
+    return true;
     }
 
 static bool MakeLineStringEntry(bvector<DPoint3d> const& pts, GeometryEntry& outEntry, Utf8StringR err)
@@ -560,8 +574,8 @@ static bool MakeLineStringEntry(bvector<DPoint3d> const& pts, GeometryEntry& out
     outEntry.m_ogcType = OgcType::LineString;
     outEntry.m_hasSubRange = true;
     outEntry.m_subRange = range;
-    BentleyGeometryFlatBuffer::GeometryToBytes(*geom, outEntry.m_payload);
-    return !outEntry.m_payload.empty();
+    outEntry.m_liveGeom = geom; // payload is serialized lazily by WriteEntry
+    return true;
     }
 
 static bool MakePolygonEntry(bvector<bvector<DPoint3d>> const& rings, GeometryEntry& outEntry, Utf8StringR err)
@@ -593,8 +607,8 @@ static bool MakePolygonEntry(bvector<bvector<DPoint3d>> const& rings, GeometryEn
     outEntry.m_ogcType = OgcType::Polygon;
     outEntry.m_hasSubRange = true;
     outEntry.m_subRange = range;
-    BentleyGeometryFlatBuffer::GeometryToBytes(*geom, outEntry.m_payload);
-    return !outEntry.m_payload.empty();
+    outEntry.m_liveGeom = geom; // payload is serialized lazily by WriteEntry
+    return true;
     }
 
 //=======================================================================================
@@ -710,9 +724,15 @@ struct WktParser
             return false;
             }
 
-        std::string token(m_src + startPos, p - startPos);
-        std::istringstream iss(token);
-        iss.imbue(std::locale::classic());
+        // Reuse one classic-locale stream per thread; constructing and imbuing a stream per number dominates WKT parse time.
+        thread_local std::istringstream iss = []()
+            {
+            std::istringstream stream;
+            stream.imbue(std::locale::classic());
+            return stream;
+            }();
+        iss.clear();
+        iss.str(std::string(m_src + startPos, p - startPos));
         double val = 0.0;
         if (!(iss >> val) || !iss.eof() || !std::isfinite(val))
             {
@@ -1130,6 +1150,12 @@ struct WktParser
                 OgcType childType = OgcType::None;
                 if (!ParseGeometry(childType, entries, err, depth + 1))
                     return false;
+                if (static_cast<uint8_t>(childType) >= static_cast<uint8_t>(OgcType::MultiPoint))
+                    {
+                    // Entries are stored flat; nested collection grouping cannot be preserved.
+                    err = "Nested multi-geometry or GEOMETRYCOLLECTION members are not supported in WKT GEOMETRYCOLLECTION.";
+                    return false;
+                    }
                 }
             while (ConsumeChar(','));
             if (!ConsumeChar(')'))
@@ -1346,6 +1372,12 @@ static bool ParseWkbGeometry(ByteReader& r, int32_t& ioSrid, uint8_t& ioDim, Ogc
                 OgcType childType = OgcType::None;
                 if (!ParseWkbGeometry(r, ioSrid, ioDim, childType, entries, err, depth + 1))
                     return false;
+                if (baseType == 7 && static_cast<uint8_t>(childType) >= static_cast<uint8_t>(OgcType::MultiPoint))
+                    {
+                    // Entries are stored flat; nested collection grouping cannot be preserved.
+                    err = "Nested multi-geometry or GeometryCollection members are not supported in WKB GeometryCollection.";
+                    return false;
+                    }
                 if (baseType == 4 && childType != OgcType::Point)
                     {
                     err = "WKB MultiPoint contains non-Point member.";
@@ -1372,7 +1404,7 @@ static bool ParseWkbGeometry(ByteReader& r, int32_t& ioSrid, uint8_t& ioDim, Ogc
 
 static bool WriteSingleEntryWkb(ByteWriter& w, GeometryEntry const& entry, uint8_t dim, Utf8StringR err)
     {
-    auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+    auto geom = DecodeEntryIGeometry(entry);
     if (!geom.IsValid())
         {
         err = "Failed to decode geometry entry for WKB export.";
@@ -1386,6 +1418,35 @@ static bool WriteSingleEntryWkb(ByteWriter& w, GeometryEntry const& entry, uint8
         w.WriteDouble(pt.y);
         if (dim == 3)
             w.WriteDouble(pt.z);
+        };
+    auto writeMember = [&](LinearOgcMember const& m)
+        {
+        switch (m.m_kind)
+            {
+            case LinearOgcMember::Kind::Point:
+                w.WriteU8(1);
+                w.WriteU32(1u + zOff);
+                writePt(m.m_point);
+                break;
+            case LinearOgcMember::Kind::LineString:
+                w.WriteU8(1);
+                w.WriteU32(2u + zOff);
+                w.WriteU32(static_cast<uint32_t>(m.m_linePoints.size()));
+                for (auto const& pt : m.m_linePoints)
+                    writePt(pt);
+                break;
+            case LinearOgcMember::Kind::Polygon:
+                w.WriteU8(1);
+                w.WriteU32(3u + zOff);
+                w.WriteU32(static_cast<uint32_t>(m.m_polygonRings.size()));
+                for (auto const& ring : m.m_polygonRings)
+                    {
+                    w.WriteU32(static_cast<uint32_t>(ring.size()));
+                    for (auto const& pt : ring)
+                        writePt(pt);
+                    }
+                break;
+            }
         };
 
     if (entry.m_kind == EntryKind::Point)
@@ -1470,18 +1531,47 @@ static bool WriteSingleEntryWkb(ByteWriter& w, GeometryEntry const& entry, uint8
                 writePt(pt);
             return true;
             }
-        bvector<bvector<DPoint3d>> rings;
-        if (!ExtractPolygonRings(*cv, rings, err))
-            return false;
-        w.WriteU8(1);
-        w.WriteU32(3u + zOff);
-        w.WriteU32(static_cast<uint32_t>(rings.size()));
-        for (auto const& ring : rings)
+        if (IsSingleOgcPolygonCurveVector(*cv))
             {
-            w.WriteU32(static_cast<uint32_t>(ring.size()));
-            for (auto const& pt : ring)
-                writePt(pt);
+            bvector<bvector<DPoint3d>> rings;
+            if (!ExtractPolygonRings(*cv, rings, err))
+                return false;
+            w.WriteU8(1);
+            w.WriteU32(3u + zOff);
+            w.WriteU32(static_cast<uint32_t>(rings.size()));
+            for (auto const& ring : rings)
+                {
+                w.WriteU32(static_cast<uint32_t>(ring.size()));
+                for (auto const& pt : ring)
+                    writePt(pt);
+                }
+            return true;
             }
+
+        OgcType ogcType = OgcType::None;
+        bvector<LinearOgcMember> members;
+        if (!TryDecomposeLinearCurveVectorToOgc(*cv, ogcType, members, err))
+            return false;
+
+        if (members.size() == 1 && (ogcType == OgcType::Point || ogcType == OgcType::LineString || ogcType == OgcType::Polygon))
+            {
+            writeMember(members[0]);
+            return true;
+            }
+
+        uint32_t collCode = 7u;
+        if (ogcType == OgcType::MultiPoint)
+            collCode = 4u;
+        else if (ogcType == OgcType::MultiLineString)
+            collCode = 5u;
+        else if (ogcType == OgcType::MultiPolygon)
+            collCode = 6u;
+
+        w.WriteU8(1);
+        w.WriteU32(collCode + zOff);
+        w.WriteU32(static_cast<uint32_t>(members.size()));
+        for (auto const& m : members)
+            writeMember(m);
         return true;
         }
 
@@ -1491,7 +1581,7 @@ static bool WriteSingleEntryWkb(ByteWriter& w, GeometryEntry const& entry, uint8
 
 static bool WriteSingleEntryWkt(Utf8StringR out, GeometryEntry const& entry, uint8_t dim, bool includeTypePrefix, Utf8StringR err)
     {
-    auto geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+    auto geom = DecodeEntryIGeometry(entry);
     if (!geom.IsValid())
         {
         err = "Failed to decode geometry entry for WKT export.";
@@ -1499,6 +1589,45 @@ static bool WriteSingleEntryWkt(Utf8StringR out, GeometryEntry const& entry, uin
         }
 
     Utf8CP const zSuffix = (dim == 3) ? " Z " : "";
+    auto appendMemberWkt = [&](LinearOgcMember const& m, bool withPrefix)
+        {
+        switch (m.m_kind)
+            {
+            case LinearOgcMember::Kind::Point:
+                if (withPrefix)
+                    {
+                    out.append("POINT");
+                    out.append(zSuffix);
+                    }
+                out.push_back('(');
+                AppendPointWkt(out, m.m_point, dim);
+                out.push_back(')');
+                break;
+            case LinearOgcMember::Kind::LineString:
+                if (withPrefix)
+                    {
+                    out.append("LINESTRING");
+                    out.append(zSuffix);
+                    }
+                AppendRingWkt(out, m.m_linePoints, dim);
+                break;
+            case LinearOgcMember::Kind::Polygon:
+                if (withPrefix)
+                    {
+                    out.append("POLYGON");
+                    out.append(zSuffix);
+                    }
+                out.push_back('(');
+                for (size_t i = 0; i < m.m_polygonRings.size(); ++i)
+                    {
+                    if (i > 0)
+                        out.push_back(',');
+                    AppendRingWkt(out, m.m_polygonRings[i], dim);
+                    }
+                out.push_back(')');
+                break;
+            }
+        };
 
     if (entry.m_kind == EntryKind::Point)
         {
@@ -1595,20 +1724,58 @@ static bool WriteSingleEntryWkt(Utf8StringR out, GeometryEntry const& entry, uin
             AppendRingWkt(out, pts, dim);
             return true;
             }
-        bvector<bvector<DPoint3d>> rings;
-        if (!ExtractPolygonRings(*cv, rings, err))
+        if (IsSingleOgcPolygonCurveVector(*cv))
+            {
+            bvector<bvector<DPoint3d>> rings;
+            if (!ExtractPolygonRings(*cv, rings, err))
+                return false;
+            if (includeTypePrefix)
+                {
+                out.append("POLYGON");
+                out.append(zSuffix);
+                }
+            out.push_back('(');
+            for (size_t i = 0; i < rings.size(); ++i)
+                {
+                if (i > 0)
+                    out.push_back(',');
+                AppendRingWkt(out, rings[i], dim);
+                }
+            out.push_back(')');
+            return true;
+            }
+
+        OgcType ogcType = OgcType::None;
+        bvector<LinearOgcMember> members;
+        if (!TryDecomposeLinearCurveVectorToOgc(*cv, ogcType, members, err))
             return false;
+
+        if (members.size() == 1 && (ogcType == OgcType::Point || ogcType == OgcType::LineString || ogcType == OgcType::Polygon))
+            {
+            appendMemberWkt(members[0], includeTypePrefix);
+            return true;
+            }
+
+        bool const isHomogeneousMulti =
+            (ogcType == OgcType::MultiPoint || ogcType == OgcType::MultiLineString || ogcType == OgcType::MultiPolygon);
         if (includeTypePrefix)
             {
-            out.append("POLYGON");
+            if (ogcType == OgcType::MultiPoint)
+                out.append("MULTIPOINT");
+            else if (ogcType == OgcType::MultiLineString)
+                out.append("MULTILINESTRING");
+            else if (ogcType == OgcType::MultiPolygon)
+                out.append("MULTIPOLYGON");
+            else
+                out.append("GEOMETRYCOLLECTION");
             out.append(zSuffix);
             }
         out.push_back('(');
-        for (size_t i = 0; i < rings.size(); ++i)
+        for (size_t i = 0; i < members.size(); ++i)
             {
             if (i > 0)
                 out.push_back(',');
-            AppendRingWkt(out, rings[i], dim);
+            appendMemberWkt(members[i], !isHomogeneousMulti);
             }
         out.push_back(')');
         return true;
@@ -1787,6 +1954,29 @@ Utf8CP SourceKindToString(SourceKind kind)
 //=======================================================================================
 // Linear geometry helpers
 //=======================================================================================
+IGeometryPtr DecodeEntryIGeometry(GeometryEntry const& entry)
+    {
+    if (entry.m_liveGeom.IsValid())
+        return entry.m_liveGeom;
+    if (entry.m_payload.empty())
+        return nullptr;
+    switch (entry.m_kind)
+        {
+        case EntryKind::Point:
+        case EntryKind::MultiPoint:
+        case EntryKind::LineString:
+        case EntryKind::Polygon:
+        case EntryKind::CurvePrimitive:
+        case EntryKind::CurveVector:
+        case EntryKind::SolidPrimitive:
+        case EntryKind::Polyface:
+        case EntryKind::BsplineSurface:
+            return BentleyGeometryFlatBuffer::BytesToGeometrySafe(entry.m_payload.data(), entry.m_payload.size(), true);
+        default:
+            return nullptr;
+        }
+    }
+
 bool IsLinearCurvePrimitive(ICurvePrimitiveCR prim)
     {
     switch (prim.GetCurvePrimitiveType())
@@ -1810,7 +2000,17 @@ bool IsLinearCurveVector(CurveVectorCR cv)
         return false;
     for (auto const& prim : cv)
         {
-        if (!prim.IsValid() || !IsLinearCurvePrimitive(*prim))
+        if (!prim.IsValid())
+            return false;
+        if (cv.GetBoundaryType() == CurveVector::BOUNDARY_TYPE_None
+            && prim->GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_PointString)
+            {
+            auto pts = prim->GetPointStringCP();
+            if (pts == nullptr || pts->empty())
+                return false;
+            continue;
+            }
+        if (!IsLinearCurvePrimitive(*prim))
             return false;
         }
     return true;
@@ -1847,6 +2047,240 @@ bool IsSingleOgcPolygonCurveVector(CurveVectorCR cv)
         return outerCount == 1;
         }
     return false;
+    }
+
+static bool AppendSingleLinearPolygonMember(CurveVectorCR cv, bvector<LinearOgcMember>& outMembers, Utf8StringR err)
+    {
+    bvector<bvector<DPoint3d>> rings;
+    if (!ExtractPolygonRings(cv, rings, err))
+        return false;
+    for (auto const& ring : rings)
+        {
+        for (auto const& pt : ring)
+            {
+            if (!IsFinitePoint(pt))
+                {
+                err = "Polygon ring contains non-finite coordinates.";
+                return false;
+                }
+            }
+        }
+    CurveVectorPtr polyCv = BuildPolygonCurveVector(rings, err);
+    if (!polyCv.IsValid())
+        return false;
+    LinearOgcMember member;
+    member.m_kind = LinearOgcMember::Kind::Polygon;
+    member.m_polygonRings = std::move(rings);
+    member.m_polygonCv = std::move(polyCv);
+    outMembers.push_back(std::move(member));
+    return true;
+    }
+
+static bool DecomposeLinearRegionMembers(CurveVectorCR cv, bvector<LinearOgcMember>& outMembers, Utf8StringR err)
+    {
+    if (IsSingleOgcPolygonCurveVector(cv))
+        return AppendSingleLinearPolygonMember(cv, outMembers, err);
+
+    if (cv.GetBoundaryType() == CurveVector::BOUNDARY_TYPE_UnionRegion)
+        {
+        if (cv.empty())
+            {
+            err = "Empty UnionRegion cannot be converted to OGC polygons.";
+            return false;
+            }
+        for (auto const& prim : cv)
+            {
+            auto child = prim.IsValid() ? prim->GetChildCurveVectorCP() : nullptr;
+            if (child == nullptr)
+                {
+                err = "UnionRegion contains non-region curve primitive.";
+                return false;
+                }
+            if (!DecomposeLinearRegionMembers(*child, outMembers, err))
+                return false;
+            }
+        return !outMembers.empty();
+        }
+
+    err = "CurveVector contains curved or unsupported region primitives; use explicit iModel_to_ogc(..., 'linearize', chordTolerance) or iModel_footprint.";
+    return false;
+    }
+
+static bool CollectLinearCurveVectorMembers(CurveVectorCR cv, bvector<LinearOgcMember>& outMembers, Utf8StringR err)
+    {
+    if (cv.empty())
+        {
+        err = "Empty CurveVector cannot be decomposed into OGC primitives.";
+        return false;
+        }
+
+    auto const bt = cv.GetBoundaryType();
+    if (bt == CurveVector::BOUNDARY_TYPE_Open)
+        {
+        bvector<DPoint3d> pts;
+        if (!TryExtractCurveVectorLinePoints(cv, pts))
+            {
+            err = "Open CurveVector contains curved primitives; use explicit iModel_to_ogc(..., 'linearize', chordTolerance).";
+            return false;
+            }
+        for (auto const& pt : pts)
+            {
+            if (!IsFinitePoint(pt))
+                {
+                err = "LineString contains non-finite coordinates.";
+                return false;
+                }
+            }
+        LinearOgcMember m;
+        m.m_kind = LinearOgcMember::Kind::LineString;
+        m.m_linePoints = std::move(pts);
+        outMembers.push_back(std::move(m));
+        return true;
+        }
+
+    if (bt == CurveVector::BOUNDARY_TYPE_Outer
+        || bt == CurveVector::BOUNDARY_TYPE_ParityRegion
+        || bt == CurveVector::BOUNDARY_TYPE_UnionRegion)
+        {
+        return DecomposeLinearRegionMembers(cv, outMembers, err);
+        }
+
+    if (bt == CurveVector::BOUNDARY_TYPE_None)
+        {
+        for (auto const& prim : cv)
+            {
+            if (!prim.IsValid())
+                {
+                err = "CurveVector contains null primitive.";
+                return false;
+                }
+            switch (prim->GetCurvePrimitiveType())
+                {
+                case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_PointString:
+                    {
+                    auto const* pts = prim->GetPointStringCP();
+                    if (pts == nullptr || pts->empty())
+                        {
+                        err = "CurveVector contains empty PointString.";
+                        return false;
+                        }
+                    for (auto const& pt : *pts)
+                        {
+                        if (!IsFinitePoint(pt))
+                            {
+                            err = "PointString contains non-finite coordinates.";
+                            return false;
+                            }
+                        LinearOgcMember m;
+                        m.m_kind = LinearOgcMember::Kind::Point;
+                        m.m_point = pt;
+                        outMembers.push_back(std::move(m));
+                        }
+                    break;
+                    }
+                case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_Line:
+                case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_LineString:
+                    {
+                    bvector<DPoint3d> pts;
+                    if (!TryExtractLineStringPoints(*prim, pts))
+                        {
+                        err = "CurveVector contains degenerate linear segment.";
+                        return false;
+                        }
+                    for (auto const& pt : pts)
+                        {
+                        if (!IsFinitePoint(pt))
+                            {
+                            err = "LineString contains non-finite coordinates.";
+                            return false;
+                            }
+                        }
+                    LinearOgcMember m;
+                    m.m_kind = LinearOgcMember::Kind::LineString;
+                    m.m_linePoints = std::move(pts);
+                    outMembers.push_back(std::move(m));
+                    break;
+                    }
+                case ICurvePrimitive::CURVE_PRIMITIVE_TYPE_CurveVector:
+                    {
+                    auto const* child = prim->GetChildCurveVectorCP();
+                    if (child == nullptr || !CollectLinearCurveVectorMembers(*child, outMembers, err))
+                        return false;
+                    break;
+                    }
+                default:
+                    err = "CurveVector contains curved primitives; use explicit iModel_to_ogc(..., 'linearize', chordTolerance).";
+                    return false;
+                }
+            }
+        return !outMembers.empty();
+        }
+
+    err = "Unsupported CurveVector boundary type for lossless OGC conversion.";
+    return false;
+    }
+
+bool TryDecomposeLinearCurveVectorToOgc(CurveVectorCR cv, OgcType& outOgcType, bvector<LinearOgcMember>& outMembers, Utf8StringR err)
+    {
+    outOgcType = OgcType::None;
+    outMembers.clear();
+    if (!CollectLinearCurveVectorMembers(cv, outMembers, err) || outMembers.empty())
+        return false;
+
+    bool allPts = true, allLines = true, allPolys = true;
+    for (auto const& m : outMembers)
+        {
+        allPts   = allPts   && (m.m_kind == LinearOgcMember::Kind::Point);
+        allLines = allLines && (m.m_kind == LinearOgcMember::Kind::LineString);
+        allPolys = allPolys && (m.m_kind == LinearOgcMember::Kind::Polygon);
+        }
+
+    if (outMembers.size() == 1)
+        {
+        if (allPts)
+            outOgcType = OgcType::Point;
+        else if (allLines)
+            outOgcType = OgcType::LineString;
+        else
+            outOgcType = OgcType::Polygon;
+        }
+    else if (allPts)
+        outOgcType = OgcType::MultiPoint;
+    else if (allLines)
+        outOgcType = OgcType::MultiLineString;
+    else if (allPolys)
+        outOgcType = OgcType::MultiPolygon;
+    else
+        outOgcType = OgcType::GeometryCollection;
+
+    return true;
+    }
+
+bool InferLinearCurveVectorOgcType(CurveVectorCR cv, OgcType& outOgcType)
+    {
+    outOgcType = OgcType::None;
+    if (!IsLinearCurveVector(cv))
+        return false;
+    if (cv.IsOpenPath())
+        {
+        bvector<DPoint3d> pts;
+        if (!TryExtractCurveVectorLinePoints(cv, pts))
+            return false;
+        outOgcType = OgcType::LineString;
+        return true;
+        }
+    if (IsSingleOgcPolygonCurveVector(cv))
+        {
+        Utf8String err;
+        bvector<bvector<DPoint3d>> rings;
+        if (!ExtractPolygonRings(cv, rings, err))
+            return false;
+        outOgcType = OgcType::Polygon;
+        return true;
+        }
+    Utf8String err;
+    bvector<LinearOgcMember> members;
+    return TryDecomposeLinearCurveVectorToOgc(cv, outOgcType, members, err);
     }
 
 bool TryExtractSinglePoint(ICurvePrimitiveCR prim, DPoint3dR outPt)
@@ -2197,6 +2631,42 @@ bool GeometryQueryValue::Deserialize(Byte const* data, size_t size, GeometryQuer
         err = "Trailing bytes in geometry query value payload.";
         return false;
         }
+
+    if (outVal.m_isEmpty != outVal.m_entries.empty())
+        {
+        err = "Geometry query value header empty flag does not match its entries.";
+        return false;
+        }
+
+    // Callers prune on the header bbox, so never trust it to be tighter than the decoded entries.
+    if (outVal.m_hasBBox)
+        {
+        DRange3d entriesRange = DRange3d::NullRange();
+        for (auto const& e : outVal.m_entries)
+            {
+            if (e.m_kind == EntryKind::EmptyOgc)
+                continue;
+            if (e.m_hasSubRange && IsFiniteRange(e.m_subRange))
+                entriesRange.Extend(e.m_subRange);
+            if (e.m_kind == EntryKind::PartInstance && e.m_partIndex < outVal.m_parts.size())
+                {
+                DRange3d const& localBox = outVal.m_parts[e.m_partIndex].m_localBox;
+                if (!localBox.IsNull())
+                    {
+                    DPoint3d corners[8];
+                    localBox.Get8Corners(corners);
+                    for (DPoint3d const& c : corners)
+                        {
+                        DPoint3d wp;
+                        e.m_transform.Multiply(wp, c);
+                        entriesRange.Extend(wp);
+                        }
+                    }
+                }
+            }
+        if (IsFiniteRange(entriesRange))
+            outVal.m_bbox.Extend(entriesRange);
+        }
     return true;
     }
 
@@ -2333,16 +2803,23 @@ bool PreparedEntry::EnsureDecoded(Utf8StringR err) const
         case EntryKind::Polyface:
         case EntryKind::BsplineSurface:
             {
-            if (m_source->m_payload.empty())
+            if (m_source->m_liveGeom.IsValid())
                 {
-                err = "Missing serialized geometry payload.";
-                return false;
+                m_geom = m_source->m_liveGeom;
                 }
-            m_geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(m_source->m_payload.data(), m_source->m_payload.size(), true);
-            if (!m_geom.IsValid())
+            else
                 {
-                err = "Failed to decode serialized IGeometry payload.";
-                return false;
+                if (m_source->m_payload.empty())
+                    {
+                    err = "Missing serialized geometry payload.";
+                    return false;
+                    }
+                m_geom = BentleyGeometryFlatBuffer::BytesToGeometrySafe(m_source->m_payload.data(), m_source->m_payload.size(), true);
+                if (!m_geom.IsValid())
+                    {
+                    err = "Failed to decode serialized IGeometry payload.";
+                    return false;
+                    }
                 }
             if (m_geom->GetGeometryType() == IGeometry::GeometryType::Polyface)
                 m_mesh = m_geom->GetAsPolyfaceHeader();
@@ -2588,7 +3065,8 @@ bool WriteWkt(GeometryQueryValue const& val, Utf8StringR outWkt, Utf8StringR err
             || val.m_ogcRootType == OgcType::Point
             || val.m_ogcRootType == OgcType::LineString
             || val.m_ogcRootType == OgcType::Polygon
-            || (val.m_ogcRootType == OgcType::MultiPoint && val.m_entries[0].m_kind == EntryKind::MultiPoint)))
+            || (val.m_ogcRootType == OgcType::MultiPoint && val.m_entries[0].m_kind == EntryKind::MultiPoint)
+            || val.m_entries[0].m_kind == EntryKind::CurveVector))
         {
         return WriteSingleEntryWkt(outWkt, val.m_entries[0], val.m_coordDim, true, err);
         }
@@ -2717,7 +3195,8 @@ bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR 
             || val.m_ogcRootType == OgcType::Point
             || val.m_ogcRootType == OgcType::LineString
             || val.m_ogcRootType == OgcType::Polygon
-            || (val.m_ogcRootType == OgcType::MultiPoint && val.m_entries[0].m_kind == EntryKind::MultiPoint)))
+            || (val.m_ogcRootType == OgcType::MultiPoint && val.m_entries[0].m_kind == EntryKind::MultiPoint)
+            || val.m_entries[0].m_kind == EntryKind::CurveVector))
         {
         return WriteSingleEntryWkb(w, val.m_entries[0], val.m_coordDim, err);
         }

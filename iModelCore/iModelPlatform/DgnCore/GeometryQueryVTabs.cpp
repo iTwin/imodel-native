@@ -149,6 +149,34 @@ InterruptCheck MakeDbInterruptCheck(DgnDbR db)
     }
 
 //=======================================================================================
+// Models with at most this many elements are scanned through the bis_Element ModelId index
+// (joining dgn_SpatialIndex by rowid) instead of walking the whole R-tree and discarding
+// entries from other models.
+//=======================================================================================
+static constexpr int64_t kSmallModelScanThreshold = 50000;
+
+bool IsSmallModel(DgnDbR db, uint64_t modelId, bool& outIsSmall, Utf8StringR err)
+    {
+    outIsSmall = false;
+    BeSQLite::Statement stmt;
+    if (stmt.Prepare(db, "SELECT COUNT(*) FROM (SELECT 1 FROM bis_Element WHERE ModelId = ? LIMIT ?)") != BE_SQLITE_OK)
+        {
+        err = "Failed to prepare model size query.";
+        return false;
+        }
+    stmt.BindUInt64(1, modelId);
+    stmt.BindInt64(2, kSmallModelScanThreshold + 1);
+    DbResult const step = stmt.Step();
+    if (step != BE_SQLITE_ROW)
+        {
+        err = (step == BE_SQLITE_INTERRUPT || db.IsInterrupted()) ? "Geometry query interrupted." : "Failed to evaluate model size query.";
+        return false;
+        }
+    outIsSmall = stmt.GetValueInt64(0) <= kSmallModelScanThreshold;
+    return true;
+    }
+
+//=======================================================================================
 // Base class for geometry query virtual table modules.
 // Tracks destruction via an optional registration-time flag so RegisterModule can clean
 // up without leaking if _OnRegister() fails and without double-freeing if
@@ -229,7 +257,10 @@ struct ElementGeometryModule final : GeometryQueryModuleBase
             bvector<Byte>              m_serializedGeometry;
 
             explicit Cursor(Table& vt)
-                : ECDbCursor(vt), m_reader(static_cast<DgnDbR>(static_cast<ElementGeometryModule&>(vt.GetModule()).GetECDb()))
+                : ECDbCursor(vt),
+                  m_reader(
+                      static_cast<DgnDbR>(static_cast<ElementGeometryModule&>(vt.GetModule()).GetECDb()),
+                      static_cast<ElementGeometryModule&>(vt.GetModule()).m_sharedNonIndexedCache)
                 {}
 
             bool Eof() final {return m_eof;}
@@ -501,7 +532,10 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
             size_t                     m_index = 0;
 
             explicit Cursor(Table& vt)
-                : ECDbCursor(vt), m_reader(static_cast<DgnDbR>(static_cast<GeometryEntriesModule&>(vt.GetModule()).GetECDb()))
+                : ECDbCursor(vt),
+                  m_reader(
+                      static_cast<DgnDbR>(static_cast<GeometryEntriesModule&>(vt.GetModule()).GetECDb()),
+                      static_cast<GeometryEntriesModule&>(vt.GetModule()).m_sharedNonIndexedCache)
                 {}
 
             bool Eof() final {return m_index >= m_rows.size();}
@@ -532,6 +566,38 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
                 return BE_SQLITE_OK;
                 }
 
+            static void ClassifyIntegralFilterArg(DbValue const& val, bool& outImpossible, bool& outExactInt, int64_t& outInt)
+                {
+                outImpossible = false;
+                outExactInt = false;
+                outInt = 0;
+                if (val.IsNull())
+                    {
+                    outImpossible = true; // SQL '=' against NULL is never true.
+                    return;
+                    }
+                DbValueType const type = val.GetValueType();
+                if (type == DbValueType::IntegerVal)
+                    {
+                    outExactInt = true;
+                    outInt = val.GetValueInt64();
+                    return;
+                    }
+                if (type == DbValueType::FloatVal)
+                    {
+                    double const d = val.GetValueDouble();
+                    if (!std::isfinite(d) || std::trunc(d) != d
+                        || d < static_cast<double>(std::numeric_limits<int64_t>::min())
+                        || d >= 9223372036854775808.0)
+                        {
+                        outImpossible = true;
+                        return;
+                        }
+                    outExactInt = true;
+                    outInt = static_cast<int64_t>(d);
+                    }
+                }
+
             DbResult Filter(int idxNum, const char* idxStr, int argc, DbValue* argv) final
                 {
                 m_rows.clear();
@@ -552,11 +618,51 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
                     return BE_SQLITE_ERROR;
                     }
 
-                m_inputElementId.Assign(argv[0]);
-                if (argv[0].IsNull() || argv[0].GetValueType() != DbValueType::IntegerVal)
+                int argIdx = 0;
+                m_inputElementId.Assign(argv[argIdx]);
+                DbValue const& elemIdArg = argv[argIdx++];
+
+                EntryFilter entryFilter;
+                bool hasEntryFilter = false;
+                if ((idxNum & 2) != 0 && argIdx < argc)
+                    {
+                    bool impossible = false, exactInt = false;
+                    int64_t v = 0;
+                    ClassifyIntegralFilterArg(argv[argIdx++], impossible, exactInt, v);
+                    if (impossible)
+                        return BE_SQLITE_OK;
+                    if (exactInt)
+                        {
+                        if (v < 0 || v > 255)
+                            return BE_SQLITE_OK;
+                        entryFilter.m_hasGeometryClass = true;
+                        entryFilter.m_geometryClass = static_cast<uint32_t>(v);
+                        hasEntryFilter = true;
+                        }
+                    }
+
+                if ((idxNum & 4) != 0 && argIdx < argc)
+                    {
+                    bool impossible = false, exactInt = false;
+                    int64_t v = 0;
+                    ClassifyIntegralFilterArg(argv[argIdx++], impossible, exactInt, v);
+                    if (impossible)
+                        return BE_SQLITE_OK;
+                    if (exactInt)
+                        {
+                        // SubCategoryId = 0 is emitted as SQL NULL, so SubCategoryId = 0 never matches.
+                        if (v == 0)
+                            return BE_SQLITE_OK;
+                        entryFilter.m_hasSubCategoryId = true;
+                        entryFilter.m_subCategoryId = static_cast<uint64_t>(v);
+                        hasEntryFilter = true;
+                        }
+                    }
+
+                if (elemIdArg.IsNull() || elemIdArg.GetValueType() != DbValueType::IntegerVal)
                     return BE_SQLITE_OK;
 
-                DgnElementId const elemId(static_cast<uint64_t>(argv[0].GetValueInt64()));
+                DgnElementId const elemId(static_cast<uint64_t>(elemIdArg.GetValueInt64()));
                 if (!elemId.IsValid())
                     return BE_SQLITE_OK;
 
@@ -578,7 +684,8 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
 
                 GeometryQueryValue geomVal;
                 auto isInt = MakeDbInterruptCheck(m_reader.GetDb());
-                if (!m_reader.ReadElementGeometryValue(m_meta, geomVal, isInt, err))
+                if (!m_reader.ReadElementGeometryValue(
+                        m_meta, geomVal, isInt, err, nullptr, nullptr, true, hasEntryFilter ? &entryFilter : nullptr))
                     {
                     bool const interrupted = m_reader.GetDb().IsInterrupted() || err.ContainsI("interrupted");
                     GetTable().SetError(err.empty() ? "Failed to decode element GeometryStream." : err.c_str());
@@ -621,6 +728,14 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
                             GetTable().SetError("Geometry query interrupted.");
                             return BE_SQLITE_INTERRUPT;
                             }
+
+                        uint64_t const effSubCat = (partEntry.m_subCategoryId == 0) ? topEntry.m_subCategoryId : partEntry.m_subCategoryId;
+                        uint32_t const effGeomClass = partEntry.m_hasExplicitGeometryClass ? partEntry.m_geometryClass : topEntry.m_geometryClass;
+                        if (entryFilter.m_hasGeometryClass && effGeomClass != entryFilter.m_geometryClass)
+                            continue;
+                        if (entryFilter.m_hasSubCategoryId && effSubCat != entryFilter.m_subCategoryId)
+                            continue;
+
                         if (m_rows.size() >= kMaxEntriesPerValue)
                             {
                             GetTable().SetError("GeometryEntries exceeded maximum entry count limit.");
@@ -636,14 +751,15 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
                             row.m_entry.m_entryPath.append("/");
                             row.m_entry.m_entryPath.append(partEntry.m_entryPath);
                             }
-                        if (row.m_entry.m_subCategoryId == 0)
-                            row.m_entry.m_subCategoryId = topEntry.m_subCategoryId;
-                        if (!row.m_entry.m_hasExplicitGeometryClass)
-                            row.m_entry.m_geometryClass = topEntry.m_geometryClass;
+                        row.m_entry.m_subCategoryId = effSubCat;
+                        row.m_entry.m_geometryClass = effGeomClass;
 
-                        if (IsIGeometryBackedKind(partEntry.m_kind) && !partEntry.m_payload.empty())
+                        if (IsIGeometryBackedKind(partEntry.m_kind)
+                            && (partEntry.m_liveGeom.IsValid() || !partEntry.m_payload.empty()))
                             {
-                            IGeometryPtr geom = BentleyGeometryFlatBuffer::BytesToGeometry(partEntry.m_payload);
+                            IGeometryPtr geom = partEntry.m_liveGeom.IsValid()
+                                ? partEntry.m_liveGeom->Clone()
+                                : BentleyGeometryFlatBuffer::BytesToGeometry(partEntry.m_payload);
                             if (!geom.IsValid() || !geom->TryTransformInPlace(topEntry.m_transform))
                                 {
                                 GetTable().SetError("GeometryEntries failed to transform GeometryPart entry into query space.");
@@ -657,8 +773,8 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
                                     0.0, 0.0, 0.0, 0.0);
                                 geom->TryTransformInPlace(flatten);
                                 }
+                            row.m_entry.m_liveGeom = geom;
                             row.m_entry.m_payload.clear();
-                            BentleyGeometryFlatBuffer::GeometryToBytes(*geom, row.m_entry.m_payload);
                             row.m_entry.m_transform = Transform::FromIdentity();
                             DRange3d range;
                             if (geom->TryGetRange(range) && !range.IsNull())
@@ -772,10 +888,17 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
                         }
 
                     case Columns::IGeometryCol:
-                        if (IsIGeometryBackedKind(row.m_entry.m_kind) && !row.m_entry.m_payload.empty())
-                            ctx.SetResultBlob(row.m_entry.m_payload.data(), static_cast<int>(row.m_entry.m_payload.size()), CopyData::Yes);
-                        else
-                            ctx.SetResultNull();
+                        if (IsIGeometryBackedKind(row.m_entry.m_kind))
+                            {
+                            if (row.m_entry.m_payload.empty() && row.m_entry.m_liveGeom.IsValid())
+                                BentleyGeometryFlatBuffer::GeometryToBytes(*row.m_entry.m_liveGeom, row.m_entry.m_payload);
+                            if (!row.m_entry.m_payload.empty())
+                                {
+                                ctx.SetResultBlob(row.m_entry.m_payload.data(), static_cast<int>(row.m_entry.m_payload.size()), CopyData::Yes);
+                                return BE_SQLITE_OK;
+                                }
+                            }
+                        ctx.SetResultNull();
                         return BE_SQLITE_OK;
 
                     case Columns::InputElementId:
@@ -798,23 +921,44 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
         DbResult BestIndex(IndexInfo& indexInfo) final
             {
             int elemIdIdx = -1;
+            int geomClassIdx = -1;
+            int subCatIdx = -1;
             for (int i = 0; i < indexInfo.GetConstraintCount(); ++i)
                 {
                 auto pConstraint = indexInfo.GetConstraint(i);
                 if (!pConstraint->IsUsable() || pConstraint->GetOp() != IndexInfo::Operator::EQ)
                     continue;
-                if (pConstraint->GetColumn() == static_cast<int>(Cursor::Columns::InputElementId) && elemIdIdx < 0)
+                int const col = pConstraint->GetColumn();
+                if (col == static_cast<int>(Cursor::Columns::InputElementId) && elemIdIdx < 0)
                     elemIdIdx = i;
+                else if (col == static_cast<int>(Cursor::Columns::GeometryClass) && geomClassIdx < 0)
+                    geomClassIdx = i;
+                else if (col == static_cast<int>(Cursor::Columns::SubCategoryId) && subCatIdx < 0)
+                    subCatIdx = i;
                 }
 
             if (elemIdIdx < 0)
                 return BE_SQLITE_CONSTRAINT;
 
-            indexInfo.GetConstraintUsage(elemIdIdx)->SetArgvIndex(1);
+            int idxNum = 1;
+            int nArg = 0;
+            indexInfo.GetConstraintUsage(elemIdIdx)->SetArgvIndex(++nArg);
             indexInfo.GetConstraintUsage(elemIdIdx)->SetOmit(true);
-            indexInfo.SetIdxNum(1);
-            indexInfo.SetEstimatedCost(10.0);
-            indexInfo.SetEstimatedRows(4);
+
+            if (geomClassIdx >= 0)
+                {
+                idxNum |= 2;
+                indexInfo.GetConstraintUsage(geomClassIdx)->SetArgvIndex(++nArg);
+                }
+            if (subCatIdx >= 0)
+                {
+                idxNum |= 4;
+                indexInfo.GetConstraintUsage(subCatIdx)->SetArgvIndex(++nArg);
+                }
+
+            indexInfo.SetIdxNum(idxNum);
+            indexInfo.SetEstimatedCost((idxNum != 1) ? 6.0 : 10.0);
+            indexInfo.SetEstimatedRows((idxNum != 1) ? 2 : 4);
             return BE_SQLITE_OK;
             }
     };
@@ -889,6 +1033,9 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
         bool                                     m_is2d = false;
         GeometryStreamCursorReader               m_reader;
         BeSQLite::Statement                      m_rtreeStmt;
+        BeSQLite::Statement                      m_rtreeModelStmt;   // R-tree driven, ModelId filtered in SQL
+        BeSQLite::Statement                      m_modelRTreeStmt;   // ModelId index driven (small models)
+        BeSQLite::Statement*                     m_activeRTreeStmt = nullptr;
         BeSQLite::Statement                      m_modelLocal3dStmt;
         BeSQLite::Statement                      m_modelLocal2dStmt;
 
@@ -921,6 +1068,9 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
         DbResult Close() final
             {
             m_rtreeStmt.Finalize();
+            m_rtreeModelStmt.Finalize();
+            m_modelRTreeStmt.Finalize();
+            m_activeRTreeStmt = nullptr;
             m_modelLocal3dStmt.Finalize();
             m_modelLocal2dStmt.Finalize();
             m_reader.Reset();
@@ -934,21 +1084,76 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
             return BE_SQLITE_OK;
             }
 
-        DbResult EnsureRTreeStmt()
+        //! Selects and binds the spatial-index statement for the current search:
+        //! no model filter -> R-tree MATCH; small filtered model -> ModelId index + R-tree rowid lookup
+        //! with a box overlap test; large filtered model -> R-tree MATCH with ModelId filtered in SQL.
+        DbResult PrepareRTreeScan()
             {
-            if (m_rtreeStmt.IsPrepared())
+            DgnDbR db = m_reader.GetDb();
+            m_activeRTreeStmt = nullptr;
+            bool smallModel = false;
+            if (m_hasModelFilter)
+                {
+                Utf8String err;
+                if (!IsSmallModel(db, m_modelFilter, smallModel, err))
+                    {
+                    GetTable().SetError(err.c_str());
+                    return db.IsInterrupted() ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                    }
+                }
+
+            if (m_hasModelFilter && smallModel)
+                {
+                if (!m_modelRTreeStmt.IsPrepared())
+                    {
+                    Utf8CP sql = m_is2d
+                        ? "SELECT r.ElementId, e.ModelId"
+                          " FROM bis_Element e CROSS JOIN dgn_SpatialIndex r ON r.ElementId = e.Id"
+                          " WHERE e.ModelId = ? AND r.MinX <= ? AND r.MaxX >= ? AND r.MinY <= ? AND r.MaxY >= ?"
+                        : "SELECT r.ElementId, e.ModelId"
+                          " FROM bis_Element e CROSS JOIN dgn_SpatialIndex r ON r.ElementId = e.Id"
+                          " WHERE e.ModelId = ? AND r.MinX <= ? AND r.MaxX >= ? AND r.MinY <= ? AND r.MaxY >= ?"
+                          " AND r.MinZ <= ? AND r.MaxZ >= ?";
+                    if (m_modelRTreeStmt.Prepare(db, sql) != BE_SQLITE_OK)
+                        {
+                        GetTable().SetError("Failed to prepare model-scoped spatial index candidate query.");
+                        return BE_SQLITE_ERROR;
+                        }
+                    }
+                m_modelRTreeStmt.BindUInt64(1, m_modelFilter);
+                m_modelRTreeStmt.BindDouble(2, m_searchRange.high.x);
+                m_modelRTreeStmt.BindDouble(3, m_searchRange.low.x);
+                m_modelRTreeStmt.BindDouble(4, m_searchRange.high.y);
+                m_modelRTreeStmt.BindDouble(5, m_searchRange.low.y);
+                if (!m_is2d)
+                    {
+                    m_modelRTreeStmt.BindDouble(6, m_searchRange.high.z);
+                    m_modelRTreeStmt.BindDouble(7, m_searchRange.low.z);
+                    }
+                m_activeRTreeStmt = &m_modelRTreeStmt;
                 return BE_SQLITE_OK;
-            Utf8CP sql = m_is2d
-                ? "SELECT r.ElementId, e.ModelId"
-                  " FROM dgn_SpatialIndex r CROSS JOIN bis_Element e ON e.Id = r.ElementId"
-                  " WHERE r.ElementId MATCH iModel_spatial_overlap_aabb_xy(?)"
-                : "SELECT r.ElementId, e.ModelId"
-                  " FROM dgn_SpatialIndex r CROSS JOIN bis_Element e ON e.Id = r.ElementId"
-                  " WHERE r.ElementId MATCH iModel_spatial_overlap_aabb(?)";
-            DbResult rc = m_rtreeStmt.Prepare(m_reader.GetDb(), sql);
-            if (rc != BE_SQLITE_OK)
-                GetTable().SetError("Failed to prepare spatial index candidate query.");
-            return rc;
+                }
+
+            BeSQLite::Statement& stmt = m_hasModelFilter ? m_rtreeModelStmt : m_rtreeStmt;
+            if (!stmt.IsPrepared())
+                {
+                Utf8String sql("SELECT r.ElementId, e.ModelId"
+                               " FROM dgn_SpatialIndex r CROSS JOIN bis_Element e ON e.Id = r.ElementId"
+                               " WHERE r.ElementId MATCH ");
+                sql.append(m_is2d ? "iModel_spatial_overlap_aabb_xy(?)" : "iModel_spatial_overlap_aabb(?)");
+                if (m_hasModelFilter)
+                    sql.append(" AND e.ModelId = ?");
+                if (stmt.Prepare(db, sql.c_str()) != BE_SQLITE_OK)
+                    {
+                    GetTable().SetError("Failed to prepare spatial index candidate query.");
+                    return BE_SQLITE_ERROR;
+                    }
+                }
+            stmt.BindBlob(1, &m_searchRange, static_cast<int>(sizeof(DRange3d)), BeSQLite::Statement::MakeCopy::Yes);
+            if (m_hasModelFilter)
+                stmt.BindUInt64(2, m_modelFilter);
+            m_activeRTreeStmt = &stmt;
+            return BE_SQLITE_OK;
             }
 
         DbResult EnsureModelLocal3dStmt()
@@ -1007,20 +1212,19 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
 
                     case Phase::RTreeScan:
                         {
-                        DbResult step = m_rtreeStmt.Step();
+                        BeSQLite::Statement& stmt = *m_activeRTreeStmt;
+                        DbResult step = stmt.Step();
                         if (step == BE_SQLITE_ROW)
                             {
-                            uint64_t const modelId = m_rtreeStmt.GetValueUInt64(1);
-                            if (m_hasModelFilter && modelId != m_modelFilter)
-                                continue;
-                            m_curElementId = m_rtreeStmt.GetValueUInt64(0);
-                            m_curModelId = modelId;
+                            m_curElementId = stmt.GetValueUInt64(0);
+                            m_curModelId = stmt.GetValueUInt64(1);
                             m_curInSpatialIndex = 1;
                             ++m_emittedCount;
                             return BE_SQLITE_OK;
                             }
-                        m_rtreeStmt.Reset();
-                        m_rtreeStmt.ClearBindings();
+                        stmt.Reset();
+                        stmt.ClearBindings();
+                        m_activeRTreeStmt = nullptr;
                         if (step != BE_SQLITE_DONE)
                             {
                             m_phase = Phase::Done;
@@ -1169,11 +1373,15 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
 
         DbResult Filter(int idxNum, const char* idxStr, int argc, DbValue* argv) final
             {
-            if (m_rtreeStmt.IsPrepared())
+            for (BeSQLite::Statement* stmt : {&m_rtreeStmt, &m_rtreeModelStmt, &m_modelRTreeStmt})
                 {
-                m_rtreeStmt.Reset();
-                m_rtreeStmt.ClearBindings();
+                if (stmt->IsPrepared())
+                    {
+                    stmt->Reset();
+                    stmt->ClearBindings();
+                    }
                 }
+            m_activeRTreeStmt = nullptr;
             if (m_modelLocal3dStmt.IsPrepared())
                 {
                 m_modelLocal3dStmt.Reset();
@@ -1293,10 +1501,9 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
 
             if (m_queryFrame.m_kind == FrameKind::Spatial3d)
                 {
-                DbResult rc = EnsureRTreeStmt();
+                DbResult rc = PrepareRTreeScan();
                 if (rc != BE_SQLITE_OK)
                     return rc;
-                m_rtreeStmt.BindBlob(1, &m_searchRange, static_cast<int>(sizeof(DRange3d)), BeSQLite::Statement::MakeCopy::Yes);
                 m_phase = Phase::RTreeScan;
                 return Advance();
                 }
@@ -1530,6 +1737,8 @@ struct Nearest3dModule final : GeometryQueryModuleBase
 
             GeometryStreamCursorReader m_reader;
             BeSQLite::Statement        m_rtreeDistStmt;
+            BeSQLite::Statement        m_rtreeDistModelStmt; // Score-ordered R-tree, ModelId filtered in SQL
+            BeSQLite::Statement        m_modelSpatialStmt;   // ModelId index driven scan of indexed elements (small models)
             BeSQLite::Statement        m_modelLocal3dStmt;
             bvector<NearestResult>     m_results;
             size_t                     m_index = 0;
@@ -1552,6 +1761,8 @@ struct Nearest3dModule final : GeometryQueryModuleBase
             DbResult Close() final
                 {
                 m_rtreeDistStmt.Finalize();
+                m_rtreeDistModelStmt.Finalize();
+                m_modelSpatialStmt.Finalize();
                 m_modelLocal3dStmt.Finalize();
                 m_reader.Reset();
                 m_results.clear();
@@ -1644,7 +1855,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                     }
 
                 GeometryQueryValue candVal;
-                if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, rangeFilterPtr, deferFlagPtr))
+                if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, rangeFilterPtr, deferFlagPtr, true))
                     {
                     if (outDeferred)
                         return true;
@@ -1892,15 +2103,15 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                                 GetTable().SetError("Geometry query interrupted.");
                                 return BE_SQLITE_INTERRUPT;
                                 }
+                            if (hasExclude && elem.m_elementId.GetValue() == excludeId)
+                                continue;
+                            if (hasModel && elem.m_modelId.GetValue() != modelFilter)
+                                continue;
                             if (++inspected > kMaxCandidateRows)
                                 {
                                 GetTable().SetError("GeomVLib.Nearest3d() exceeded candidate inspection limit.");
                                 return BE_SQLITE_ERROR;
                                 }
-                            if (hasExclude && elem.m_elementId.GetValue() == excludeId)
-                                continue;
-                            if (hasModel && elem.m_modelId.GetValue() != modelFilter)
-                                continue;
                             double lb = 0.0;
                             if (elem.m_hasRange && !elem.m_range.IsNull())
                                 {
@@ -1917,81 +2128,135 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                             }
                         }
 
-                    // Step 2: Best-first score-ordered R-tree traversal.
-                    // CROSS JOIN forces SQLite to drive from dgn_SpatialIndex in nondecreasing m_score order.
-                    if (!m_rtreeDistStmt.IsPrepared())
+                    // Step 2: Visit spatially indexed candidates in nondecreasing box lower-bound order.
+                    // Returns 1 to continue, 0 to stop (no later candidate can improve the top-k), -1 on error.
+                    auto visitIndexed = [&](uint64_t candId, uint64_t candModelId, double lowerBound) -> int
                         {
-                        DbResult rc = m_rtreeDistStmt.Prepare(db,
-                            "SELECT r.ElementId, r.MinX, r.MaxX, r.MinY, r.MaxY, r.MinZ, r.MaxZ, e.ModelId"
-                            " FROM dgn_SpatialIndex r CROSS JOIN bis_Element e ON e.Id = r.ElementId"
-                            " WHERE r.ElementId MATCH iModel_spatial_distance_aabb(?)");
-                        if (rc != BE_SQLITE_OK)
-                            {
-                            GetTable().SetError("Failed to prepare score-ordered R-tree nearest query.");
-                            return rc;
-                            }
-                        }
-                    m_rtreeDistStmt.Reset();
-                    m_rtreeDistStmt.ClearBindings();
-                    m_rtreeDistStmt.BindBlob(1, &queryBox, static_cast<int>(sizeof(DRange3d)), BeSQLite::Statement::MakeCopy::Yes);
-
-                    DbResult step = BE_SQLITE_OK;
-                    while ((step = m_rtreeDistStmt.Step()) == BE_SQLITE_ROW)
-                        {
-                        if (isInt())
-                            {
-                            m_rtreeDistStmt.Reset();
-                            m_rtreeDistStmt.ClearBindings();
-                            GetTable().SetError("Geometry query interrupted.");
-                            return BE_SQLITE_INTERRUPT;
-                            }
-
-                        DRange3d const entryBox = DRange3d::From(
-                            m_rtreeDistStmt.GetValueDouble(1),
-                            m_rtreeDistStmt.GetValueDouble(3),
-                            m_rtreeDistStmt.GetValueDouble(5),
-                            m_rtreeDistStmt.GetValueDouble(2),
-                            m_rtreeDistStmt.GetValueDouble(4),
-                            m_rtreeDistStmt.GetValueDouble(6));
-                        double const lowerBound = BoxDistance3d(queryBox, entryBox);
-
-                        // Monotone stopping condition: SQLite yields leaves in nondecreasing
-                        // BoxDistance3d order, so no subsequent leaf can beat the k-th exact distance.
+                        // Monotone stopping condition: no subsequent candidate can beat the k-th exact distance.
                         if (m_results.size() == k && lowerBound > m_results.back().m_distance + kTieEps)
-                            break;
-
+                            return 0;
+                        if (hasExclude && candId == excludeId)
+                            return 1;
                         if (++inspected > kMaxCandidateRows)
                             {
-                            m_rtreeDistStmt.Reset();
-                            m_rtreeDistStmt.ClearBindings();
-                            GetTable().SetError("GeomVLib.Nearest3d() exceeded candidate inspection limit.");
-                            return BE_SQLITE_ERROR;
+                            err = "GeomVLib.Nearest3d() exceeded candidate inspection limit.";
+                            return -1;
                             }
+                        return evalAndMaybeDefer(DgnElementId(candId), candModelId, lowerBound) ? 1 : -1;
+                        };
+                    auto readEntryBox = [](BeSQLite::Statement& stmt) -> DRange3d
+                        {
+                        return DRange3d::From(
+                            stmt.GetValueDouble(1), stmt.GetValueDouble(3), stmt.GetValueDouble(5),
+                            stmt.GetValueDouble(2), stmt.GetValueDouble(4), stmt.GetValueDouble(6));
+                        };
+                    auto failStep = [&](BeSQLite::Statement& stmt, DbResult step) -> DbResult
+                        {
+                        stmt.Reset();
+                        stmt.ClearBindings();
+                        bool const interrupted = (step == BE_SQLITE_INTERRUPT) || db.IsInterrupted() || err.ContainsI("interrupted");
+                        GetTable().SetError(!err.empty() ? err.c_str() : interrupted ? "Geometry query interrupted." : "Error stepping R-tree nearest query.");
+                        return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                        };
 
-                        uint64_t const candId = m_rtreeDistStmt.GetValueUInt64(0);
-                        uint64_t const candModelId = m_rtreeDistStmt.GetValueUInt64(7);
-                        if (hasExclude && candId == excludeId)
-                            continue;
-                        if (hasModel && candModelId != modelFilter)
-                            continue;
-
-                        if (!evalAndMaybeDefer(DgnElementId(candId), candModelId, lowerBound))
-                            {
-                            m_rtreeDistStmt.Reset();
-                            m_rtreeDistStmt.ClearBindings();
-                            bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
-                            GetTable().SetError(err.c_str());
-                            return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
-                            }
+                    bool smallModel = false;
+                    if (hasModel && !IsSmallModel(db, modelFilter, smallModel, err))
+                        {
+                        GetTable().SetError(err.c_str());
+                        return db.IsInterrupted() ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
                         }
 
-                    m_rtreeDistStmt.Reset();
-                    m_rtreeDistStmt.ClearBindings();
-                    if (step != BE_SQLITE_DONE && step != BE_SQLITE_ROW)
+                    if (smallModel)
                         {
-                        bool const interrupted = (step == BE_SQLITE_INTERRUPT) || db.IsInterrupted();
-                        GetTable().SetError(interrupted ? "Geometry query interrupted." : "Error stepping R-tree nearest query.");
-                        return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                        // Small model: read its indexed boxes via the ModelId index, then visit in lower-bound order.
+                        if (!m_modelSpatialStmt.IsPrepared()
+                            && m_modelSpatialStmt.Prepare(db,
+                                "SELECT r.ElementId, r.MinX, r.MaxX, r.MinY, r.MaxY, r.MinZ, r.MaxZ, e.ModelId"
+                                " FROM bis_Element e CROSS JOIN dgn_SpatialIndex r ON r.ElementId = e.Id"
+                                " WHERE e.ModelId = ?") != BE_SQLITE_OK)
+                            {
+                            GetTable().SetError("Failed to prepare model-scoped nearest query.");
+                            return BE_SQLITE_ERROR;
+                            }
+                        struct IndexedCandidate { double m_lowerBound; uint64_t m_elementId; uint64_t m_modelId; };
+                        bvector<IndexedCandidate> modelCandidates;
+                        m_modelSpatialStmt.Reset();
+                        m_modelSpatialStmt.ClearBindings();
+                        m_modelSpatialStmt.BindUInt64(1, modelFilter);
+                        DbResult step = BE_SQLITE_OK;
+                        while ((step = m_modelSpatialStmt.Step()) == BE_SQLITE_ROW)
+                            {
+                            if (isInt())
+                                return failStep(m_modelSpatialStmt, BE_SQLITE_INTERRUPT);
+                            modelCandidates.push_back({BoxDistance3d(queryBox, readEntryBox(m_modelSpatialStmt)),
+                                m_modelSpatialStmt.GetValueUInt64(0), m_modelSpatialStmt.GetValueUInt64(7)});
+                            }
+                        if (step != BE_SQLITE_DONE)
+                            return failStep(m_modelSpatialStmt, step);
+                        m_modelSpatialStmt.Reset();
+                        m_modelSpatialStmt.ClearBindings();
+
+                        std::sort(modelCandidates.begin(), modelCandidates.end(),
+                            [](IndexedCandidate const& x, IndexedCandidate const& y)
+                                {return x.m_lowerBound < y.m_lowerBound || (x.m_lowerBound == y.m_lowerBound && x.m_elementId < y.m_elementId);});
+                        for (IndexedCandidate const& cand : modelCandidates)
+                            {
+                            if (isInt())
+                                {
+                                GetTable().SetError("Geometry query interrupted.");
+                                return BE_SQLITE_INTERRUPT;
+                                }
+                            int const visit = visitIndexed(cand.m_elementId, cand.m_modelId, cand.m_lowerBound);
+                            if (visit == 0)
+                                break;
+                            if (visit < 0)
+                                {
+                                bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
+                                GetTable().SetError(err.c_str());
+                                return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                                }
+                            }
+                        }
+                    else
+                        {
+                        // Best-first score-ordered R-tree traversal.
+                        // CROSS JOIN forces SQLite to drive from dgn_SpatialIndex in nondecreasing m_score order.
+                        BeSQLite::Statement& stmt = hasModel ? m_rtreeDistModelStmt : m_rtreeDistStmt;
+                        if (!stmt.IsPrepared())
+                            {
+                            Utf8String sql("SELECT r.ElementId, r.MinX, r.MaxX, r.MinY, r.MaxY, r.MinZ, r.MaxZ, e.ModelId"
+                                           " FROM dgn_SpatialIndex r CROSS JOIN bis_Element e ON e.Id = r.ElementId"
+                                           " WHERE r.ElementId MATCH iModel_spatial_distance_aabb(?)");
+                            if (hasModel)
+                                sql.append(" AND e.ModelId = ?");
+                            DbResult rc = stmt.Prepare(db, sql.c_str());
+                            if (rc != BE_SQLITE_OK)
+                                {
+                                GetTable().SetError("Failed to prepare score-ordered R-tree nearest query.");
+                                return rc;
+                                }
+                            }
+                        stmt.Reset();
+                        stmt.ClearBindings();
+                        stmt.BindBlob(1, &queryBox, static_cast<int>(sizeof(DRange3d)), BeSQLite::Statement::MakeCopy::Yes);
+                        if (hasModel)
+                            stmt.BindUInt64(2, modelFilter);
+
+                        DbResult step = BE_SQLITE_OK;
+                        while ((step = stmt.Step()) == BE_SQLITE_ROW)
+                            {
+                            if (isInt())
+                                return failStep(stmt, BE_SQLITE_INTERRUPT);
+                            int const visit = visitIndexed(stmt.GetValueUInt64(0), stmt.GetValueUInt64(7), BoxDistance3d(queryBox, readEntryBox(stmt)));
+                            if (visit == 0)
+                                break;
+                            if (visit < 0)
+                                return failStep(stmt, BE_SQLITE_ERROR);
+                            }
+                        if (step != BE_SQLITE_DONE && step != BE_SQLITE_ROW)
+                            return failStep(stmt, step);
+                        stmt.Reset();
+                        stmt.ClearBindings();
                         }
                     }
                 else if (qv.m_frame.m_kind == FrameKind::ModelLocal3d)

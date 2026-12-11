@@ -61,10 +61,22 @@ static bool FlattenTo2dZZero(IGeometryR geom)
     return geom.TryTransformInPlace(flatten);
     }
 
+static bool CaptureDbMutationStamp(DgnDbR db, DbMutationStamp& outStamp)
+    {
+    uint32_t dataVersion = 0;
+    if (db.GetFileDataVersion(dataVersion) != BE_SQLITE_OK)
+        return false;
+    outStamp.m_fileDataVersion = dataVersion;
+    outStamp.m_totalModifiedRows = db.GetTotalModifiedRowCount64();
+    outStamp.m_localMutationEpoch = db.GetLocalMutationEpoch();
+    return true;
+    }
+
 static bool ClassifyAndPackIGeometry(
     IGeometryPtr geom,
     TransformCR transform,
     bool is2d,
+    bool deferPayloadSerialization,
     GeometryEntry& entry,
     Utf8StringR err)
     {
@@ -145,7 +157,11 @@ static bool ClassifyAndPackIGeometry(
                 else
                     {
                     entry.m_kind = EntryKind::CurveVector;
-                    entry.m_ogcType = OgcType::None;
+                    OgcType inferredOgc = OgcType::None;
+                    if (InferLinearCurveVectorOgcType(*cv, inferredOgc))
+                        entry.m_ogcType = inferredOgc;
+                    else
+                        entry.m_ogcType = OgcType::None;
                     }
                 }
             else
@@ -176,11 +192,15 @@ static bool ClassifyAndPackIGeometry(
             return false;
         }
 
-    BentleyGeometryFlatBuffer::GeometryToBytes(*geom, entry.m_payload);
-    if (entry.m_payload.empty())
+    entry.m_liveGeom = geom;
+    if (!deferPayloadSerialization)
         {
-        err = "Failed to serialize geometry entry to FlatBuffer.";
-        return false;
+        BentleyGeometryFlatBuffer::GeometryToBytes(*geom, entry.m_payload);
+        if (entry.m_payload.empty())
+            {
+            err = "Failed to serialize geometry entry to FlatBuffer.";
+            return false;
+            }
         }
     return true;
     }
@@ -200,25 +220,67 @@ void GeometryStreamCursorReader::Reset()
     m_partBBoxStmt.Finalize();
     m_geometryPartClassId.Invalidate();
     m_nonIndexedByModelStmt.Finalize();
+    m_hasCursorStamp = false;
+    m_cursorStamp = DbMutationStamp();
     m_spatialModelsLoaded = false;
-    m_spatialModelIds.clear();
+    m_spatialModelsHolder.reset();
     m_nonIndexedLoaded = false;
     m_nonIndexedElementsHolder.reset();
     m_nonIndexedByModel.clear();
     m_nonIndexedByModelTotal = 0;
     m_partCache.clear();
+    m_partLru.clear();
     m_partCacheBytes = 0;
     m_partBBoxCache.clear();
     m_streamDecodesCount = 0;
     m_partCacheHits = 0;
     }
 
+bool GeometryStreamCursorReader::SyncCursorMutationStamp()
+    {
+    DbMutationStamp now;
+    if (!CaptureDbMutationStamp(m_db, now))
+        return false;
+
+    if (m_hasCursorStamp && m_cursorStamp != now)
+        {
+        m_spatialModelsLoaded = false;
+        m_spatialModelsHolder.reset();
+        m_nonIndexedLoaded = false;
+        m_nonIndexedElementsHolder.reset();
+        m_nonIndexedByModel.clear();
+        m_nonIndexedByModelTotal = 0;
+        m_partCache.clear();
+        m_partLru.clear();
+        m_partCacheBytes = 0;
+        m_partBBoxCache.clear();
+        }
+    m_cursorStamp = now;
+    m_hasCursorStamp = true;
+    return true;
+    }
+
 bool GeometryStreamCursorReader::EnsureSpatialModelsLoaded(Utf8StringR err)
     {
-    if (m_spatialModelsLoaded)
+    bool const hasStamp = SyncCursorMutationStamp();
+    if (m_spatialModelsLoaded && m_spatialModelsHolder != nullptr)
         return true;
 
-    m_spatialModelIds.clear();
+    DbMutationStamp const stampBefore = m_cursorStamp;
+    if (hasStamp && m_sharedNonIndexedCache != nullptr)
+        {
+        std::lock_guard<std::mutex> lock(m_sharedNonIndexedCache->m_mutex);
+        if (m_sharedNonIndexedCache->m_spatialModelsValid
+            && m_sharedNonIndexedCache->m_stamp == stampBefore
+            && m_sharedNonIndexedCache->m_spatialModelIds != nullptr)
+            {
+            m_spatialModelsHolder = m_sharedNonIndexedCache->m_spatialModelIds;
+            m_spatialModelsLoaded = true;
+            return true;
+            }
+        }
+
+    auto loadedModels = std::make_shared<std::unordered_set<uint64_t>>();
 
     // 1. Collect all ECClassIds deriving from BisCore.GeometricModel3d using raw SQLite
     //    metadata tables (never ECSqlStatement, to avoid ECDb::Impl::m_mutex re-entrancy).
@@ -251,6 +313,7 @@ bool GeometryStreamCursorReader::EnsureSpatialModelsLoaded(Utf8StringR err)
 
     if (geomModel3dClasses.empty())
         {
+        m_spatialModelsHolder = loadedModels;
         m_spatialModelsLoaded = true;
         return true;
         }
@@ -385,19 +448,35 @@ bool GeometryStreamCursorReader::EnsureSpatialModelsLoaded(Utf8StringR err)
             isNotSpatial = !modelStmt.IsColumnNull(colIt->second) && (modelStmt.GetValueInt(colIt->second) != 0);
 
         if (modelId.IsValid() && !isTemplate && !isNotSpatial)
-            m_spatialModelIds.insert(modelId.GetValue());
+            loadedModels->insert(modelId.GetValue());
         }
 
     if (rc != BE_SQLITE_DONE)
         {
-        m_spatialModelIds.clear();
         err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
             ? "Geometry query interrupted while classifying spatial models."
             : "Database error classifying spatial models.";
         return false;
         }
 
+    m_spatialModelsHolder = loadedModels;
     m_spatialModelsLoaded = true;
+    if (hasStamp && m_sharedNonIndexedCache != nullptr)
+        {
+        DbMutationStamp stampAfter;
+        if (CaptureDbMutationStamp(m_db, stampAfter) && stampAfter == stampBefore)
+            {
+            std::lock_guard<std::mutex> lock(m_sharedNonIndexedCache->m_mutex);
+            if (m_sharedNonIndexedCache->m_stamp != stampAfter)
+                {
+                m_sharedNonIndexedCache->m_stamp = stampAfter;
+                m_sharedNonIndexedCache->m_elementsValid = false;
+                m_sharedNonIndexedCache->m_elements.reset();
+                }
+            m_sharedNonIndexedCache->m_spatialModelIds = loadedModels;
+            m_sharedNonIndexedCache->m_spatialModelsValid = true;
+            }
+        }
     return true;
     }
 
@@ -407,7 +486,7 @@ bool GeometryStreamCursorReader::IsModelSpatiallyLocated(DgnModelId modelId, Utf
         return false;
     if (!EnsureSpatialModelsLoaded(err))
         return false;
-    return m_spatialModelIds.find(modelId.GetValue()) != m_spatialModelIds.end();
+    return m_spatialModelsHolder != nullptr && m_spatialModelsHolder->find(modelId.GetValue()) != m_spatialModelsHolder->end();
     }
 
 bool GeometryStreamCursorReader::EnsureElem3dMetaStmt(Utf8StringR err)
@@ -678,7 +757,7 @@ bool GeometryStreamCursorReader::ReadPartLocalBBox(
     auto partIt = m_partCache.find(partKey);
     if (partIt != m_partCache.end())
         {
-        outLocalBox = partIt->second->m_localBox;
+        outLocalBox = partIt->second->m_part->m_localBox;
         outHasBox = !outLocalBox.IsNull();
         return true;
         }
@@ -884,6 +963,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
     TransformCR baseTransform,
     bool is2d,
     bool allowPartInstances,
+    bool deferPayloadSerialization,
     Utf8CP pathPrefix,
     bvector<PartDefinition>& ioParts,
     std::unordered_map<uint64_t, uint32_t>& ioPartIndexById,
@@ -891,7 +971,8 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
     InterruptCheck const& isInterrupted,
     Utf8StringR err,
     SpatialRangeFilter const* rangeFilter,
-    bool* outDeferredByBudget)
+    bool* outDeferredByBudget,
+    EntryFilter const* entryFilter)
     {
     GeometryStreamIO::Reader reader(m_db);
     // Always populate a valid category so Reader::Get(egOp, geomParams) never calls
@@ -915,6 +996,34 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
         {
         return rangeFilter != nullptr && !worldBox.IsNull() && !rangeFilter->m_queryBox.IsNull()
             && BoxDistance3d(rangeFilter->m_queryBox, worldBox) > rangeFilter->m_maxDistance;
+        };
+
+    auto matchesTopLevelEntryFilter = [&](uint64_t subCatId, uint32_t geomClass) -> bool
+        {
+        if (entryFilter == nullptr || !allowPartInstances)
+            return true;
+        if (entryFilter->m_hasSubCategoryId && subCatId != entryFilter->m_subCategoryId)
+            return false;
+        if (entryFilter->m_hasGeometryClass && geomClass != entryFilter->m_geometryClass)
+            return false;
+        return true;
+        };
+
+    auto partMatchesEntryFilter = [&](PartDefinition const& part, uint64_t instSubCatId, uint32_t instGeomClass) -> bool
+        {
+        if (entryFilter == nullptr || !allowPartInstances)
+            return true;
+        for (GeometryEntry const& pe : part.m_entries)
+            {
+            uint64_t const resolvedSubCat = (pe.m_subCategoryId != 0) ? pe.m_subCategoryId : instSubCatId;
+            uint32_t const resolvedClass = pe.m_hasExplicitGeometryClass ? pe.m_geometryClass : instGeomClass;
+            if (entryFilter->m_hasSubCategoryId && resolvedSubCat != entryFilter->m_subCategoryId)
+                continue;
+            if (entryFilter->m_hasGeometryClass && resolvedClass != entryFilter->m_geometryClass)
+                continue;
+            return true;
+            }
+        return false;
         };
 
     auto checkEntryBudget = [&]() -> bool
@@ -1029,13 +1138,30 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 if (!checkEntryBudget())
                     return false;
 
+                size_t const thisEntrySeq = entrySeq++;
+                uint64_t const instSubCatId = geomParams.GetSubCategoryId().GetValueUnchecked();
+                uint32_t const instGeomClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+
                 uint32_t partIdx = UINT32_MAX;
                 if (it != ioPartIndexById.end())
                     {
                     partIdx = it->second;
+                    if (!partMatchesEntryFilter(ioParts[partIdx], instSubCatId, instGeomClass))
+                        {
+                        hasCurrentSubRange = false;
+                        break;
+                        }
                     }
                 else
                     {
+                    std::shared_ptr<PartDefinition> cachedPart;
+                    if (!ReadPartDefinition(partId, cachedPart, isInterrupted, err, deferPayloadSerialization))
+                        return false;
+                    if (!partMatchesEntryFilter(*cachedPart, instSubCatId, instGeomClass))
+                        {
+                        hasCurrentSubRange = false;
+                        break;
+                        }
                     if (ioParts.size() >= kMaxPartDefinitionsPerValue)
                         {
                         if (outDeferredByBudget != nullptr)
@@ -1043,9 +1169,6 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                         err = "Referenced GeometryPart count exceeds budget.";
                         return false;
                         }
-                    std::shared_ptr<PartDefinition> cachedPart;
-                    if (!ReadPartDefinition(partId, cachedPart, isInterrupted, err))
-                        return false;
                     partIdx = static_cast<uint32_t>(ioParts.size());
                     ioPartIndexById.emplace(partId.GetValue(), partIdx);
                     ioParts.push_back(*cachedPart);
@@ -1054,11 +1177,11 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 GeometryEntry inst;
                 inst.m_kind = EntryKind::PartInstance;
                 inst.m_partIndex = partIdx;
-                inst.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
-                inst.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                inst.m_subCategoryId = instSubCatId;
+                inst.m_geometryClass = instGeomClass;
                 inst.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
                 inst.m_transform = instTransform;
-                inst.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
+                inst.m_entryPath.Sprintf("%s%zu", pathPrefix, thisEntrySeq);
                 if (hasCurrentSubRange)
                     {
                     inst.m_hasSubRange = TransformRange(baseTransform, currentSubRange, inst.m_subRange);
@@ -1091,16 +1214,24 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                     hasCurrentSubRange = false;
                     break;
                     }
+                size_t const thisEntrySeq = entrySeq++;
+                uint64_t const subCatId = geomParams.GetSubCategoryId().GetValueUnchecked();
+                uint32_t const geomClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                if (!matchesTopLevelEntryFilter(subCatId, geomClass))
+                    {
+                    hasCurrentSubRange = false;
+                    break;
+                    }
                 if (!checkEntryBudget())
                     return false;
 
                 GeometryEntry entry;
                 entry.m_kind = EntryKind::BRepEntity;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
-                entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_subCategoryId = subCatId;
+                entry.m_geometryClass = geomClass;
                 entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
                 entry.m_transform = baseTransform;
-                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
+                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, thisEntrySeq);
                 if (egOp.m_data == nullptr || egOp.m_dataSize == 0)
                     {
                     err = "Empty ParasolidBRep payload in GeometryStream.";
@@ -1124,16 +1255,24 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                     hasCurrentSubRange = false;
                     break;
                     }
+                size_t const thisEntrySeq = entrySeq++;
+                uint64_t const subCatId = geomParams.GetSubCategoryId().GetValueUnchecked();
+                uint32_t const geomClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                if (!matchesTopLevelEntryFilter(subCatId, geomClass))
+                    {
+                    hasCurrentSubRange = false;
+                    break;
+                    }
                 if (!checkEntryBudget())
                     return false;
                 // Do NOT call Reader::Get(egOp, TextStringR) / TextString::Create(m_db),
                 // which would access DgnDb fonts/caches. Record non-mathematical metadata cleanly.
                 GeometryEntry entry;
                 entry.m_kind = EntryKind::TextString;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
-                entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_subCategoryId = subCatId;
+                entry.m_geometryClass = geomClass;
                 entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
-                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
+                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, thisEntrySeq);
                 if (hasCurrentSubRange)
                     entry.m_hasSubRange = TransformRange(baseTransform, currentSubRange, entry.m_subRange);
                 outEntries.push_back(std::move(entry));
@@ -1148,14 +1287,22 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                     hasCurrentSubRange = false;
                     break;
                     }
+                size_t const thisEntrySeq = entrySeq++;
+                uint64_t const subCatId = geomParams.GetSubCategoryId().GetValueUnchecked();
+                uint32_t const geomClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                if (!matchesTopLevelEntryFilter(subCatId, geomClass))
+                    {
+                    hasCurrentSubRange = false;
+                    break;
+                    }
                 if (!checkEntryBudget())
                     return false;
                 GeometryEntry entry;
                 entry.m_kind = EntryKind::Image;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
-                entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_subCategoryId = subCatId;
+                entry.m_geometryClass = geomClass;
                 entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
-                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
+                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, thisEntrySeq);
                 if (hasCurrentSubRange)
                     entry.m_hasSubRange = TransformRange(baseTransform, currentSubRange, entry.m_subRange);
                 outEntries.push_back(std::move(entry));
@@ -1175,6 +1322,14 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                 DRange3d subWorldBox = DRange3d::NullRange();
                 bool const hasSubWorldBox = hasCurrentSubRange && TransformRange(baseTransform, currentSubRange, subWorldBox);
                 if (hasSubWorldBox && isPrunedByFilter(subWorldBox))
+                    {
+                    hasCurrentSubRange = false;
+                    break;
+                    }
+                size_t const thisEntrySeq = entrySeq++;
+                uint64_t const subCatId = geomParams.GetSubCategoryId().GetValueUnchecked();
+                uint32_t const geomClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                if (!matchesTopLevelEntryFilter(subCatId, geomClass))
                     {
                     hasCurrentSubRange = false;
                     break;
@@ -1212,11 +1367,11 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
                     }
 
                 GeometryEntry entry;
-                entry.m_subCategoryId = geomParams.GetSubCategoryId().GetValueUnchecked();
-                entry.m_geometryClass = static_cast<uint32_t>(geomParams.GetGeometryClass());
+                entry.m_subCategoryId = subCatId;
+                entry.m_geometryClass = geomClass;
                 entry.m_hasExplicitGeometryClass = hasExplicitGeometryClass;
-                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, entrySeq++);
-                if (!ClassifyAndPackIGeometry(igeom, baseTransform, is2d, entry, err))
+                entry.m_entryPath.Sprintf("%s%zu", pathPrefix, thisEntrySeq);
+                if (!ClassifyAndPackIGeometry(igeom, baseTransform, is2d, deferPayloadSerialization, entry, err))
                     return false;
                 if (hasSubWorldBox && !entry.m_hasSubRange)
                     {
@@ -1245,13 +1400,46 @@ bool GeometryStreamCursorReader::ReadPartDefinition(
     DgnGeometryPartId partId,
     std::shared_ptr<PartDefinition>& outPart,
     InterruptCheck const& isInterrupted,
-    Utf8StringR err)
+    Utf8StringR err,
+    bool deferPayloadSerialization)
     {
-    auto it = m_partCache.find(partId.GetValue());
+    uint64_t const partKey = partId.GetValue();
+    auto it = m_partCache.find(partKey);
     if (it != m_partCache.end())
         {
         ++m_partCacheHits;
-        outPart = it->second;
+        m_partLru.splice(m_partLru.begin(), m_partLru, it->second);
+        if (!deferPayloadSerialization)
+            {
+            for (GeometryEntry& pe : it->second->m_part->m_entries)
+                {
+                if (pe.m_payload.empty() && pe.m_liveGeom.IsValid())
+                    {
+                    size_t const before = pe.EstimateMemoryBytes();
+                    BentleyGeometryFlatBuffer::GeometryToBytes(*pe.m_liveGeom, pe.m_payload);
+                    if (pe.m_payload.empty())
+                        {
+                        err = "Failed to serialize cached GeometryPart entry to FlatBuffer.";
+                        return false;
+                        }
+                    size_t const after = pe.EstimateMemoryBytes();
+                    if (after > before)
+                        {
+                        size_t const delta = after - before;
+                        it->second->m_bytes += delta;
+                        m_partCacheBytes += delta;
+                        }
+                    }
+                }
+            while (m_partLru.size() > 1 && m_partCacheBytes > kMaxCursorCacheBytes)
+                {
+                auto const& victim = m_partLru.back();
+                m_partCacheBytes = (m_partCacheBytes >= victim.m_bytes) ? (m_partCacheBytes - victim.m_bytes) : 0;
+                m_partCache.erase(victim.m_partId);
+                m_partLru.pop_back();
+                }
+            }
+        outPart = it->second->m_part;
         return true;
         }
 
@@ -1324,6 +1512,7 @@ bool GeometryStreamCursorReader::ReadPartDefinition(
                 Transform::FromIdentity(),
                 false,
                 false, // nested GeometryPartInstance inside GeometryPart is unsupported
+                deferPayloadSerialization,
                 "",
                 unusedParts,
                 unusedMap,
@@ -1342,16 +1531,18 @@ bool GeometryStreamCursorReader::ReadPartDefinition(
             }
         }
 
-    size_t partBytes = part->EstimateMemoryBytes();
+    size_t const partBytes = part->EstimateMemoryBytes();
     if (partBytes <= kMaxCursorCacheBytes)
         {
-        if (m_partCacheBytes + partBytes > kMaxCursorCacheBytes)
+        while (!m_partLru.empty() && m_partCacheBytes + partBytes > kMaxCursorCacheBytes)
             {
-            // Evict cache cleanly to stay strictly within cursor memory budget.
-            m_partCache.clear();
-            m_partCacheBytes = 0;
+            auto const& victim = m_partLru.back();
+            m_partCacheBytes = (m_partCacheBytes >= victim.m_bytes) ? (m_partCacheBytes - victim.m_bytes) : 0;
+            m_partCache.erase(victim.m_partId);
+            m_partLru.pop_back();
             }
-        m_partCache.emplace(partId.GetValue(), part);
+        m_partLru.push_front(PartCacheEntry{partKey, partBytes, part});
+        m_partCache.emplace(partKey, m_partLru.begin());
         m_partCacheBytes += partBytes;
         }
 
@@ -1365,10 +1556,16 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
     InterruptCheck const& isInterrupted,
     Utf8StringR err,
     SpatialRangeFilter const* rangeFilter,
-    bool* outDeferredByBudget)
+    bool* outDeferredByBudget,
+    bool deferPayloadSerialization,
+    EntryFilter const* entryFilter)
     {
     if (outDeferredByBudget != nullptr)
         *outDeferredByBudget = false;
+
+    // Part caches are validated once per element read rather than per part lookup;
+    // no writes can occur on this connection while a single element is decoded.
+    SyncCursorMutationStamp();
 
     outValue = GeometryQueryValue();
     outValue.m_frame = meta.m_frame;
@@ -1526,6 +1723,7 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
             meta.m_hasPlacement ? meta.m_placementTransform : Transform::FromIdentity(),
             !meta.m_is3d,
             true,
+            deferPayloadSerialization,
             "",
             outValue.m_parts,
             partIndexById,
@@ -1533,7 +1731,8 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
             isInterrupted,
             err,
             rangeFilter,
-            outDeferredByBudget))
+            outDeferredByBudget,
+            entryFilter))
         return false;
 
     // Infer OGC root type when element contains a single lossless OGC primitive.
@@ -1574,19 +1773,20 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElements(
     InterruptCheck const& isInterrupted,
     Utf8StringR err)
     {
+    bool const hasStamp = SyncCursorMutationStamp();
     if (m_nonIndexedLoaded && m_nonIndexedElementsHolder != nullptr)
         {
         outList = m_nonIndexedElementsHolder.get();
         return true;
         }
 
-    // Reuse per-DgnDb cache on read-only connections when SQLite's PRAGMA data_version matches.
-    uint32_t dataVersion = 0;
-    bool const canUseSharedCache = m_sharedNonIndexedCache != nullptr && m_db.IsReadonly() && (m_db.GetFileDataVersion(dataVersion) == BE_SQLITE_OK);
-    if (canUseSharedCache)
+    DbMutationStamp const stampBefore = m_cursorStamp;
+    if (hasStamp && m_sharedNonIndexedCache != nullptr)
         {
         std::lock_guard<std::mutex> lock(m_sharedNonIndexedCache->m_mutex);
-        if (m_sharedNonIndexedCache->m_valid && m_sharedNonIndexedCache->m_fileDataVersion == dataVersion && m_sharedNonIndexedCache->m_elements != nullptr)
+        if (m_sharedNonIndexedCache->m_elementsValid
+            && m_sharedNonIndexedCache->m_stamp == stampBefore
+            && m_sharedNonIndexedCache->m_elements != nullptr)
             {
             m_nonIndexedElementsHolder = m_sharedNonIndexedCache->m_elements;
             m_nonIndexedLoaded = true;
@@ -1625,7 +1825,7 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElements(
             return false;
             }
         DgnModelId modelId = stmt.GetValueId<DgnModelId>(1);
-        if (m_spatialModelIds.find(modelId.GetValue()) == m_spatialModelIds.end())
+        if (m_spatialModelsHolder == nullptr || m_spatialModelsHolder->find(modelId.GetValue()) == m_spatialModelsHolder->end())
             continue;
 
         if (loaded->size() >= kMaxCandidateRows)
@@ -1649,15 +1849,20 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElements(
 
     m_nonIndexedElementsHolder = loaded;
     m_nonIndexedLoaded = true;
-    if (canUseSharedCache)
+    if (hasStamp && m_sharedNonIndexedCache != nullptr)
         {
-        uint32_t currentVersion = 0;
-        if (m_db.GetFileDataVersion(currentVersion) == BE_SQLITE_OK && currentVersion == dataVersion)
+        DbMutationStamp stampAfter;
+        if (CaptureDbMutationStamp(m_db, stampAfter) && stampAfter == stampBefore)
             {
             std::lock_guard<std::mutex> lock(m_sharedNonIndexedCache->m_mutex);
+            if (m_sharedNonIndexedCache->m_stamp != stampAfter)
+                {
+                m_sharedNonIndexedCache->m_stamp = stampAfter;
+                m_sharedNonIndexedCache->m_spatialModelsValid = false;
+                m_sharedNonIndexedCache->m_spatialModelIds.reset();
+                }
             m_sharedNonIndexedCache->m_elements = loaded;
-            m_sharedNonIndexedCache->m_fileDataVersion = currentVersion;
-            m_sharedNonIndexedCache->m_valid = true;
+            m_sharedNonIndexedCache->m_elementsValid = true;
             }
         }
     outList = m_nonIndexedElementsHolder.get();
@@ -1672,6 +1877,7 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElementsForModel(
     {
     static bvector<NonIndexedSpatialElement> const s_empty;
     outList = &s_empty;
+    bool const hasStamp = SyncCursorMutationStamp();
 
     uint64_t const modelKey = modelId.GetValue();
     auto cached = m_nonIndexedByModel.find(modelKey);
@@ -1683,21 +1889,19 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElementsForModel(
 
     if (!EnsureSpatialModelsLoaded(err))
         return false;
-    if (m_spatialModelIds.find(modelKey) == m_spatialModelIds.end())
+    if (m_spatialModelsHolder == nullptr || m_spatialModelsHolder->find(modelKey) == m_spatialModelsHolder->end())
         return true;
 
-    // Adopt the read-only shared cache if another query already populated it for this data_version.
-    if (!m_nonIndexedLoaded && m_sharedNonIndexedCache != nullptr && m_db.IsReadonly())
+    // Adopt the shared cache if another query already populated it for this mutation stamp.
+    if (!m_nonIndexedLoaded && hasStamp && m_sharedNonIndexedCache != nullptr)
         {
-        uint32_t dataVersion = 0;
-        if (m_db.GetFileDataVersion(dataVersion) == BE_SQLITE_OK)
+        std::lock_guard<std::mutex> lock(m_sharedNonIndexedCache->m_mutex);
+        if (m_sharedNonIndexedCache->m_elementsValid
+            && m_sharedNonIndexedCache->m_stamp == m_cursorStamp
+            && m_sharedNonIndexedCache->m_elements != nullptr)
             {
-            std::lock_guard<std::mutex> lock(m_sharedNonIndexedCache->m_mutex);
-            if (m_sharedNonIndexedCache->m_valid && m_sharedNonIndexedCache->m_fileDataVersion == dataVersion && m_sharedNonIndexedCache->m_elements != nullptr)
-                {
-                m_nonIndexedElementsHolder = m_sharedNonIndexedCache->m_elements;
-                m_nonIndexedLoaded = true;
-                }
+            m_nonIndexedElementsHolder = m_sharedNonIndexedCache->m_elements;
+            m_nonIndexedLoaded = true;
             }
         }
 
