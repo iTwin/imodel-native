@@ -14,6 +14,7 @@
 #include <ECPresentation/Rules/InstanceLabelOverride.h>
 
 #include <ECDb/ECInstanceId.h>
+#include <atomic>
 
 BEGIN_BENTLEY_ECPRESENTATION_NAMESPACE
 
@@ -1242,7 +1243,7 @@ private:
     bvector<std::shared_ptr<Category const>> m_categories;
     bvector<Field*> m_fields;
     bmap<ECPropertiesFieldKey, ECPropertiesField*> m_fieldsMap;
-    mutable Nullable<size_t> m_totalFieldsCount;
+    mutable std::atomic<size_t> m_totalFieldsCount;
     int m_sortingFieldIndex;
     SortDirection m_sortDirection;
     int m_requestedContentFlags;

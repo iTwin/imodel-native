@@ -221,21 +221,24 @@ BentleyStatus GraphStatementCache::DiscoverRelationshipsForClass(bvector<Applica
 +---------------+---------------+---------------+---------------+---------------+------*/
 BentleyStatus GraphStatementCache::GetApplicableRelationships(bvector<ApplicableRelationship>& out, ECN::ECClassId entityClassId)
     {
-    BeMutexHolder holder(m_mutex);
-
-    auto it = m_relDiscoveryCache.find(entityClassId);
-    if (it != m_relDiscoveryCache.end())
         {
-        out = it->second;
-        return SUCCESS;
+        BeMutexHolder holder(m_mutex);
+        auto it = m_relDiscoveryCache.find(entityClassId);
+        if (it != m_relDiscoveryCache.end())
+            {
+            out = it->second;
+            return SUCCESS;
+            }
         }
 
+    // Discover outside m_mutex so m_mutex is never held while calling into ECDb/schema caches.
     bvector<ApplicableRelationship> discovered;
     if (SUCCESS != DiscoverRelationshipsForClass(discovered, entityClassId))
         return ERROR; // never cache a failure - it would turn a transient error into permanent data loss
 
-    m_relDiscoveryCache[entityClassId] = discovered;
-    out = std::move(discovered);
+    BeMutexHolder holder(m_mutex);
+    auto insertResult = m_relDiscoveryCache.emplace(entityClassId, std::move(discovered));
+    out = insertResult.first->second;
     return SUCCESS;
     }
 
@@ -713,6 +716,31 @@ BentleyStatus GraphStatementCache::BuildEndTableSql(GraphStatementEntry& entry,
             }
         }
 
+    // Restrict to the exact classes mapped to this partition when multiple partitions share the
+    // same table hierarchy, so a sibling or derived class's unrelated property in this shared column is ignored.
+    if (fkEntityClassIdCol != nullptr && !fkEntityClassIdCol->IsVirtual() &&
+        fkView.HasOverlappingPartition(partition, true, true) && !partition.GetMappedClassIds().empty())
+        {
+        bset<ECClassId> const& mappedClassIds = partition.GetMappedClassIds();
+        if (mappedClassIds.size() == 1)
+            {
+            sql += Utf8PrintfString(" AND et.[%s]=%s", fkEntityClassIdCol->GetName().c_str(), mappedClassIds.begin()->ToString().c_str());
+            }
+        else
+            {
+            sql += Utf8PrintfString(" AND et.[%s] IN (", fkEntityClassIdCol->GetName().c_str());
+            bool first = true;
+            for (ECClassId mappedClassId : mappedClassIds)
+                {
+                if (!first)
+                    sql += ",";
+                sql += mappedClassId.ToString();
+                first = false;
+                }
+            sql += ")";
+            }
+        }
+
     // Relationship class filter (for TPH: multiple rel hierarchies in same table)
     if (!navRelClassIdCol.IsVirtual())
         {
@@ -745,19 +773,11 @@ BentleyStatus GraphStatementCache::BuildEndTableSql(GraphStatementEntry& entry,
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-BentleyStatus GraphStatementCache::GetOrBuildEntryUnsafe(GraphStatementEntry const*& out, ApplicableRelationship const& rel, TraversalDirection dir,
-                                                         size_t partitionIdx, bool navRelClassIdFallback)
+BentleyStatus GraphStatementCache::BuildEntry(GraphStatementEntry& out, ApplicableRelationship const& rel, TraversalDirection dir,
+                                              size_t partitionIdx, bool navRelClassIdFallback,
+                                              ForeignKeyPartitionView const* preloadedFkView)
     {
-    out = nullptr;
-    GraphStatementKey key{rel.m_relClass->GetId(), rel.m_thisEnd, dir, partitionIdx, navRelClassIdFallback};
-    auto it = m_entries.find(key);
-    if (it != m_entries.end())
-        {
-        out = &it->second;
-        return SUCCESS;
-        }
-
-    GraphStatementEntry entry;
+    out = GraphStatementEntry();
     BentleyStatus status = ERROR;
 
     if (rel.m_mapType == ClassMap::Type::RelationshipLinkTable)
@@ -767,11 +787,18 @@ BentleyStatus GraphStatementCache::GetOrBuildEntryUnsafe(GraphStatementEntry con
         if (relMap == nullptr)
             LOG.errorv("InstanceGraph: no relationship class map for '%s'.", rel.m_relClass->GetFullName());
         else
-            status = BuildLinkTableSql(entry, *relMap, dir);
+            status = BuildLinkTableSql(out, *relMap, dir);
         }
     else if (rel.m_mapType == ClassMap::Type::RelationshipEndTable)
         {
-        auto fkView = ForeignKeyPartitionView::CreateReadonly(m_ecdb.Schemas().Main(), *rel.m_relClass);
+        std::unique_ptr<ForeignKeyPartitionView> ownedFkView;
+        ForeignKeyPartitionView const* fkView = preloadedFkView;
+        if (fkView == nullptr)
+            {
+            ownedFkView = ForeignKeyPartitionView::CreateReadonly(m_ecdb.Schemas().Main(), *rel.m_relClass);
+            fkView = ownedFkView.get();
+            }
+
         if (fkView == nullptr)
             LOG.errorv("InstanceGraph: no foreign key partition view for '%s'.", rel.m_relClass->GetFullName());
         else
@@ -785,7 +812,7 @@ BentleyStatus GraphStatementCache::GetOrBuildEntryUnsafe(GraphStatementEntry con
                 return ERROR;
                 }
 
-            status = BuildEndTableSql(entry, *partitions[partitionIdx], *fkView, *rel.m_relClass, dir, navRelClassIdFallback);
+            status = BuildEndTableSql(out, *partitions[partitionIdx], *fkView, *rel.m_relClass, dir, navRelClassIdFallback);
             }
         }
     else
@@ -800,13 +827,11 @@ BentleyStatus GraphStatementCache::GetOrBuildEntryUnsafe(GraphStatementEntry con
         // traversal would only repeat the same work and the same log output. Traversal skips
         // unsupported relationships instead of failing altogether.
         LOG.warningv("InstanceGraph: relationship '%s' cannot be traversed and is skipped.", rel.m_relClass->GetFullName());
-        entry = GraphStatementEntry();
-        entry.m_unsupported = true;
-        entry.m_direction = dir;
+        out = GraphStatementEntry();
+        out.m_unsupported = true;
+        out.m_direction = dir;
         }
 
-    auto insertResult = m_entries.emplace(key, std::move(entry));
-    out = &insertResult.first->second;
     return SUCCESS;
     }
 
@@ -816,15 +841,28 @@ BentleyStatus GraphStatementCache::GetOrBuildEntryUnsafe(GraphStatementEntry con
 BentleyStatus GraphStatementCache::GetOrBuildEntry(GraphStatementEntry& out, ApplicableRelationship const& rel, TraversalDirection dir,
                                                    size_t partitionIdx, bool navRelClassIdFallback)
     {
-    BeMutexHolder holder(m_mutex);
+    GraphStatementKey const key{rel.m_relClass->GetId(), rel.m_thisEnd, dir, partitionIdx, navRelClassIdFallback};
+        {
+        BeMutexHolder holder(m_mutex);
+        auto it = m_entries.find(key);
+        if (it != m_entries.end())
+            {
+            out = it->second; // copy out: the cache may be cleared while the caller steps the statement
+            return SUCCESS;
+            }
+        }
 
-    GraphStatementEntry const* entry = nullptr;
-    if (SUCCESS != GetOrBuildEntryUnsafe(entry, rel, dir, partitionIdx, navRelClassIdFallback))
+    // Build outside m_mutex so m_mutex is never held while calling into ECDb/schema caches.
+    GraphStatementEntry builtEntry;
+    if (SUCCESS != BuildEntry(builtEntry, rel, dir, partitionIdx, navRelClassIdFallback))
         return ERROR;
 
-    out = *entry; // copy out: the cache may be cleared while the caller steps the statement
+    BeMutexHolder holder(m_mutex);
+    auto insertResult = m_entries.emplace(key, std::move(builtEntry));
+    out = insertResult.first->second;
     return SUCCESS;
     }
+
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
@@ -839,27 +877,64 @@ BentleyStatus GraphStatementCache::GetEndTableEntries(bvector<GraphStatementEntr
         return ERROR;
         }
 
-    size_t partitionCount = 0;
+    ECClassId const relClassId = rel.m_relClass->GetId();
         {
-        auto fkView = ForeignKeyPartitionView::CreateReadonly(m_ecdb.Schemas().Main(), *rel.m_relClass);
-        if (fkView == nullptr)
+        BeMutexHolder holder(m_mutex);
+        auto countIt = m_endTablePartitionCounts.find(relClassId);
+        if (countIt != m_endTablePartitionCounts.end())
             {
-            // Not traversable, but not a reason to fail the whole traversal.
-            LOG.warningv("InstanceGraph: no foreign key partition view for '%s'. The relationship is skipped.", rel.m_relClass->GetFullName());
-            return SUCCESS;
-            }
+            size_t const cachedCount = countIt->second;
+            bool allEntriesCached = true;
+            out.reserve(cachedCount);
+            for (size_t i = 0; i < cachedCount; ++i)
+                {
+                GraphStatementKey const key{relClassId, rel.m_thisEnd, dir, i, navRelClassIdFallback};
+                auto entryIt = m_entries.find(key);
+                if (entryIt == m_entries.end())
+                    {
+                    allEntriesCached = false;
+                    out.clear();
+                    break;
+                    }
+                out.push_back(entryIt->second);
+                }
 
-        partitionCount = fkView->GetPartitions(true /*onlyPhysical*/, true /*onlyConcrete*/).size();
+            if (allEntriesCached)
+                return SUCCESS;
+            }
+        }
+
+    // Load and build entries outside m_mutex to preserve lock ordering with ECDb's internal mutex.
+    std::unique_ptr<ForeignKeyPartitionView> fkView = ForeignKeyPartitionView::CreateReadonly(m_ecdb.Schemas().Main(), *rel.m_relClass);
+    if (fkView == nullptr)
+        {
+        // Not traversable, but not a reason to fail the whole traversal.
+        LOG.warningv("InstanceGraph: no foreign key partition view for '%s'. The relationship is skipped.", rel.m_relClass->GetFullName());
+        BeMutexHolder holder(m_mutex);
+        m_endTablePartitionCounts[relClassId] = 0;
+        return SUCCESS;
+        }
+
+    size_t const partitionCount = fkView->GetPartitions(true /*onlyPhysical*/, true /*onlyConcrete*/).size();
+    bvector<GraphStatementEntry> builtEntries;
+    builtEntries.reserve(partitionCount);
+    for (size_t i = 0; i < partitionCount; ++i)
+        {
+        GraphStatementEntry entry;
+        if (SUCCESS != BuildEntry(entry, rel, dir, i, navRelClassIdFallback, fkView.get()))
+            return ERROR;
+
+        builtEntries.push_back(std::move(entry));
         }
 
     BeMutexHolder holder(m_mutex);
+    m_endTablePartitionCounts[relClassId] = partitionCount;
+    out.reserve(partitionCount);
     for (size_t i = 0; i < partitionCount; ++i)
         {
-        GraphStatementEntry const* entry = nullptr;
-        if (SUCCESS != GetOrBuildEntryUnsafe(entry, rel, dir, i, navRelClassIdFallback))
-            return ERROR;
-
-        out.push_back(*entry);
+        GraphStatementKey const key{relClassId, rel.m_thisEnd, dir, i, navRelClassIdFallback};
+        auto insertResult = m_entries.emplace(key, std::move(builtEntries[i]));
+        out.push_back(insertResult.first->second);
         }
 
     return SUCCESS;

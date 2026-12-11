@@ -55,6 +55,8 @@ interface TestAspectProps extends ElementAspectProps {
   structArr?: Array<{ label: string } | null>;
   structProp?: { label?: string, num?: number | string };
   longArr?: Array<number | string>;
+  binProp?: Uint8Array | string;
+  guidProp?: Uint8Array | string;
 }
 
 interface HookCall {
@@ -162,6 +164,13 @@ describe("bulk element aspects", () => {
     return value;
   }
 
+  /** Sets an element's LastMod to a fixed past time, so that a later change to it is observable regardless of the clock resolution. */
+  function backdateLastMod(elementId: Id64String): string {
+    expect(db.executeSql(`UPDATE bis_Element SET LastMod=julianday('2000-01-01') WHERE Id=${elementId}`)).to.equal(DbResult.BE_SQLITE_OK);
+    db.saveChanges();
+    return lastMod(elementId);
+  }
+
   describe("insertElementAspects", () => {
     it("inserts unique and multi aspects and returns their ids in input order", () => {
       const e1 = insertOwner();
@@ -265,6 +274,20 @@ describe("bulk element aspects", () => {
         expect(Array.from(stmt.getValue(1).getBlob())).to.deep.equal(Array.from(guid));
       }
       stmt.dispose();
+    });
+
+    it("rejects a long string with an embedded NUL and a malformed base64 binary string", () => {
+      const e1 = insertOwner();
+      db.saveChanges();
+      const expectThrows = (props: Partial<TestAspectProps>, message: RegExp) => {
+        expect(() => db.insertElementAspects([{ ...multiProps(e1, "m"), ...props }])).to.throw(message);
+        db.abandonChanges();
+      };
+      for (const longProp of ["12\0abc", "12\0", "0x1f\0zz"])
+        expectThrows({ longProp }, /Expected long for property/);
+      for (const binProp of ["encoding=base64;AQ!D", "encoding=base64;AQ==AQID", "encoding=base64;AQIDB", "encoding=base64;AQID\0AQ"])
+        expectThrows({ binProp }, /Invalid base64 string for property/);
+      expectThrows({ guidProp: "encoding=base64;AAECAwQFBgcICQoLDA0ODw=\0" }, /Invalid base64 string for property/);
     });
 
     it("keeps a null struct array entry as a null element", () => {
@@ -404,10 +427,7 @@ describe("bulk element aspects", () => {
       const e2 = insertOwner();
       const [multiId] = db.insertElementAspects([multiProps(e1, "m1", 1)]);
       db.saveChanges();
-      const before = lastMod(e2);
-      for (const start = Date.now(); Date.now() - start < 5;) {
-        // wait, so that LastMod can change
-      }
+      const before = backdateLastMod(e2);
       db.updateElementAspects([{ ...multiProps(e2, "m1-new"), id: multiId }], true);
       expect(readAspect(multiId)).to.deep.include({ element: e1, strProp: "m1-new", intProp: 1 });
       expect(lastMod(e2)).to.not.equal(before);
@@ -525,10 +545,7 @@ describe("bulk element aspects", () => {
   it("updates the LastMod of each owning element", () => {
     const e1 = insertOwner();
     db.saveChanges();
-    const before = lastMod(e1);
-    for (const start = Date.now(); Date.now() - start < 5;) {
-      // wait, so that LastMod can change
-    }
+    const before = backdateLastMod(e1);
     db.insertElementAspects([multiProps(e1, "m1")]);
     expect(lastMod(e1)).to.not.equal(before);
   });

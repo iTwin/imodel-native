@@ -917,7 +917,6 @@ DbResult PragmaValidatePersistedMappings::Read(PragmaManager::RowSet& rowSet, EC
     };
 
     bvector<CapturedIssue> issues;
-    BeMutexHolder lock(ecdb.GetImpl().GetMutex());
     BeEventScope issueScope;
     intptr_t const validationThreadId = BeThreadUtilities::GetCurrentThreadId();
     ecdb.GetImpl().Issues().OnIssueObserved().AddListener(issueScope,
@@ -927,9 +926,8 @@ DbResult PragmaValidatePersistedMappings::Read(PragmaManager::RowSet& rowSet, EC
             issues.push_back({severity, category.m_stringId, type.m_stringId, id.m_issueId, message});
         });
 
-    BentleyStatus status = ecdb.Schemas().Main().ValidatePersistedMappings(SchemaManager::SchemaImportOptions::None, true);
+    BentleyStatus status = ecdb.Schemas().Main().ValidatePersistedMappings(SchemaManager::SchemaImportOptions::None, true, DbMapValidationMode::Diagnostic);
     issueScope.CancelAll();
-    lock.unlock();
 
     auto result = std::make_unique<StaticPragmaResult>(ecdb);
     result->AppendProperty("severity", PRIMITIVETYPE_String);

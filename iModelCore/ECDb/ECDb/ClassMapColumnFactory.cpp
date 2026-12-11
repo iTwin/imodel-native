@@ -411,7 +411,7 @@ DbColumn* ClassMapColumnFactory::AllocateSharedColumn(SchemaImportContext& ctx, 
 
         }
 
-    auto* column = ReuseOrCreateSharedColumn(ctx);
+    auto* column = ReuseOrCreateSharedColumn(ctx, prop);
     return RegisterColumnMap(accessString, column);
     }
     
@@ -517,12 +517,10 @@ void ClassMapColumnFactory::EvaluateIfPropertyGoesToOverflow(uint32_t columnsReq
         }
 
     const bool hasFreedColumns = ctx.RemapManager().HasFreedColumns();
+    ECN::ECPropertyCP property = m_classMap.GetClass().GetPropertyP(propertyName);
     for (DbColumn const* sharedColumn : sharedColumns)
         {
-        if (hasFreedColumns && ctx.RemapManager().IsColumnFreed(*sharedColumn))
-            continue;
-
-        if (!IsColumnInUse(*sharedColumn) && !IsColumnUsedByAnyDerivedClass(*sharedColumn, ctx))
+        if (IsSharedColumnAvailableForProperty(*sharedColumn, property, ctx))
             requiredRemainingColumns--; //column can be reused
 
         if(requiredRemainingColumns <= 0)
@@ -737,22 +735,237 @@ ColumnMaps* ClassMapColumnFactory::GetColumnMaps() const
 //------------------------------------------------------------------------------------------
 //@bsimethod
 //-----------------------------------------------------------------------------------------
-DbColumn* ClassMapColumnFactory::ReuseOrCreateSharedColumn(SchemaImportContext& ctx) const
+DbColumn* ClassMapColumnFactory::ReuseOrCreateSharedColumn(SchemaImportContext& ctx, ECN::ECPropertyCR prop) const
     {
-    const bool hasFreedColumns = ctx.RemapManager().HasFreedColumns();
     for (DbColumn const* column : GetEffectiveTable(ctx)->GetColumns())
         {
-        if (column->IsShared() && !GetColumnMaps()->IsColumnInUse(*column))
-            {
-            if (hasFreedColumns && ctx.RemapManager().IsColumnFreed(*column))
-                continue;
-
-            if(!IsColumnUsedByAnyDerivedClass(*column, ctx))
-                return const_cast<DbColumn*>(column);
-            }
+        if (column->IsShared() && IsSharedColumnAvailableForProperty(*column, &prop, ctx))
+            return const_cast<DbColumn*>(column);
         }
 
     return GetEffectiveTable(ctx)->AddSharedColumn();
+    }
+
+//------------------------------------------------------------------------------------------
+//@bsimethod
+//-----------------------------------------------------------------------------------------
+bool ClassMapColumnFactory::IsSharedColumnAvailableForProperty(DbColumn const& column, ECN::ECPropertyCP property, SchemaImportContext& ctx) const
+    {
+    if (GetColumnMaps()->IsColumnInUse(column))
+        return false;
+
+    if (ctx.RemapManager().HasFreedColumns() && ctx.RemapManager().IsColumnFreed(column))
+        return false;
+
+    if (IsColumnUsedByAnyDerivedClass(column, ctx))
+        return false;
+
+    if (property != nullptr && property->GetIsNavigation())
+        {
+        if (IsColumnUsedByClassSharingNavigationRelationship(column, *property->GetAsNavigationProperty(), ctx))
+            return false;
+        }
+
+    if (IsColumnReservedByNavigationRelationship(column, property, ctx))
+        return false;
+
+    return true;
+    }
+
+//------------------------------------------------------------------------------------------
+// A foreign-key relationship requires every implementing class in the same table to map its
+// navigation property to the same column. Skip shared columns already occupied (either in
+// ec_PropertyMap or in newly-mapped in-memory ClassMaps) by another class that inherits a
+// navigation property for the same relationship, or by any ancestor of such a class.
+//@bsimethod
+//-----------------------------------------------------------------------------------------
+bool ClassMapColumnFactory::IsColumnUsedByClassSharingNavigationRelationship(DbColumn const& column, ECN::NavigationECPropertyCR navProp, SchemaImportContext& ctx) const
+    {
+    ECN::ECRelationshipClassCP navRel = navProp.GetRelationshipClass();
+    if (navRel == nullptr || !navRel->HasId())
+        return false;
+
+    ECN::ECClassId const navRelId = navRel->GetId();
+    bset<ECN::ECClassId> const& navRelClasses = ctx.GetNavRelationshipClassAndAncestorIds(navRelId);
+    if (navRelClasses.empty())
+        return false;
+
+    if (column.HasId())
+        {
+        CachedStatementPtr stmt = ctx.GetECDb().GetImpl().GetCachedSqliteStatement(
+            "SELECT pm.ClassId "
+            "FROM main." TABLE_PropertyMap " pm "
+            "JOIN main." TABLE_PropertyPath " pp ON pp.Id = pm.PropertyPathId "
+            "JOIN main." TABLE_Property " pmProp ON pmProp.Id = pp.RootPropertyId "
+            "WHERE pm.ColumnId = ?1 "
+            "AND (pmProp.NavigationRelationshipClassId IS NULL OR pmProp.NavigationRelationshipClassId != ?2)");
+        BeAssert(stmt.IsValid());
+        if (stmt.IsValid())
+            {
+            stmt->BindId(1, column.GetId());
+            stmt->BindId(2, navRelId);
+            while (stmt->Step() == BE_SQLITE_ROW)
+                {
+                if (navRelClasses.find(stmt->GetValueId<ECN::ECClassId>(0)) != navRelClasses.end())
+                    return true;
+                }
+            }
+        }
+
+    if (ctx.HasClassMapsToSave())
+        {
+        ECN::ECClassId const currentClassId = m_classMap.GetClass().GetId();
+        DbTable const& colTable = column.GetTable();
+        for (ECN::ECClassId candidateClassId : navRelClasses)
+            {
+            if (candidateClassId == currentClassId || !ctx.ClassMapNeedsSaving(candidateClassId))
+                continue;
+
+            ECN::ECClassCP candidateClass = ctx.GetSchemaManager().GetClass(candidateClassId);
+            if (candidateClass == nullptr)
+                continue;
+
+            ClassMap const* candidateMap = ctx.GetSchemaManager().GetClassMap(*candidateClass);
+            if (candidateMap == nullptr || candidateMap->GetMapStrategy().GetStrategy() == MapStrategy::NotMapped)
+                continue;
+
+            if (&candidateMap->GetJoinedOrPrimaryTable() != &colTable && candidateMap->GetOverflowTable() != &colTable)
+                continue;
+
+            for (PropertyMap const* propMap : candidateMap->GetPropertyMaps())
+                {
+                if (!propMap->IsData())
+                    continue;
+
+                if (propMap->GetType() == PropertyMap::Type::Navigation)
+                    {
+                    if (!propMap->GetAs<NavigationPropertyMap>().IsComplete())
+                        continue;
+
+                    if (ECN::ECRelationshipClassCP propRel = propMap->GetProperty().GetAsNavigationProperty()->GetRelationshipClass())
+                        {
+                        if (propRel->GetId() == navRelId)
+                            continue;
+                        }
+                    }
+
+                GetColumnsPropertyMapVisitor columnsVisitor;
+                propMap->AcceptVisitor(columnsVisitor);
+                for (DbColumn const* usedCol : columnsVisitor.GetColumns())
+                    {
+                    if (usedCol == &column)
+                        return true;
+                    }
+                }
+            }
+        }
+
+    return false;
+    }
+
+//------------------------------------------------------------------------------------------
+// Returns true if any derived class of m_classMap already maps a different property (not a
+// navigation property for navProp's relationship) to @p column in ec_PropertyMap.
+//@bsimethod
+//-----------------------------------------------------------------------------------------
+bool ClassMapColumnFactory::IsColumnUsedByAnyDerivedClassForOtherProperty(DbColumn const& column, ECN::NavigationECPropertyCR navProp, SchemaImportContext& ctx) const
+    {
+    if (!column.HasId())
+        return false;
+
+    ECClassCR ecClass = m_classMap.GetClass();
+    if (!ecClass.HasId())
+        return false;
+
+    ECN::ECRelationshipClassCP navRel = navProp.GetRelationshipClass();
+    if (navRel == nullptr || !navRel->HasId())
+        return IsColumnUsedByAnyDerivedClass(column, ctx);
+
+    CachedStatementPtr stmt = ctx.GetECDb().GetImpl().GetCachedSqliteStatement(
+        "SELECT EXISTS ("
+        "SELECT 1 FROM main." TABLE_PropertyMap " pm "
+        "JOIN main." TABLE_ClassHierarchyCache " ch ON ch.ClassId = pm.ClassId "
+        "JOIN main." TABLE_PropertyPath " pp ON pp.Id = pm.PropertyPathId "
+        "JOIN main." TABLE_Property " pmProp ON pmProp.Id = pp.RootPropertyId "
+        "WHERE pm.ColumnId = ?1 "
+        "AND ch.BaseClassId = ?2 "
+        "AND (pmProp.NavigationRelationshipClassId IS NULL OR pmProp.NavigationRelationshipClassId != ?3) "
+        "LIMIT 1)");
+    BeAssert(stmt.IsValid());
+    if (!stmt.IsValid())
+        return false;
+
+    stmt->BindId(1, column.GetId());
+    stmt->BindId(2, ecClass.GetId());
+    stmt->BindId(3, navRel->GetId());
+    return stmt->Step() == BE_SQLITE_ROW && stmt->GetValueBoolean(0);
+    }
+
+//------------------------------------------------------------------------------------------
+// Avoid assigning a shared column to another property when the column already backs an FK
+// relationship partition that this class or one of its derived classes will inherit.
+//@bsimethod
+//-----------------------------------------------------------------------------------------
+bool ClassMapColumnFactory::IsColumnReservedByNavigationRelationship(DbColumn const& column, ECN::ECPropertyCP property, SchemaImportContext& ctx) const
+    {
+    ECClassCR ecClass = m_classMap.GetClass();
+    if (!ecClass.HasId())
+        return false;
+
+    ECN::ECClassId const classId = ecClass.GetId();
+    ECN::ECClassId currentNavRelId;
+    if (property != nullptr && property->GetIsNavigation())
+        {
+        if (ECN::ECRelationshipClassCP navRel = property->GetAsNavigationProperty()->GetRelationshipClass())
+            currentNavRelId = navRel->GetId();
+        }
+
+    // Check in-memory partitions created/loaded during this import, whose columns may not have DB IDs yet.
+    for (FkRelationshipMappingInfo const* fkRelInfo : ctx.GetFkRelationshipMappingInfos().Get())
+        {
+        if (!fkRelInfo->HasPartitionView())
+            continue;
+
+        ECN::ECClassId const relId = fkRelInfo->GetRelationshipClass().GetId();
+        if (!relId.IsValid() || relId == currentNavRelId)
+            continue;
+
+        bool usesColumn = false;
+        for (ForeignKeyPartitionView::Partition const* partition : fkRelInfo->GetPartitionView().GetPartitions(true /*onlyPhysical*/))
+            {
+            ForeignKeyPartitionView::NavigationInfo const navCols = partition->GetNavigationColumns();
+            if (&navCols.GetIdColumn() == &column || &navCols.GetRelECClassIdColumn() == &column)
+                {
+                usesColumn = true;
+                break;
+                }
+            }
+
+        if (!usesColumn)
+            continue;
+
+        bset<ECN::ECClassId> const& reservedClasses = ctx.GetNavRelationshipClassAndAncestorIds(relId);
+        if (reservedClasses.find(classId) != reservedClasses.end())
+            return true;
+        }
+
+    // Also check persisted FK partitions not yet loaded into ctx.GetFkRelationshipMappingInfos().
+    // Persisted nav-rel IDs per column are cached on SchemaImportContext so ordinary non-navigation
+    // shared columns short-circuit in memory without querying SQLite repeatedly.
+    if (!column.HasId())
+        return false;
+
+    for (ECN::ECClassId relId : ctx.GetPersistedNavRelationshipIdsForColumn(column.GetId()))
+        {
+        if (relId == currentNavRelId)
+            continue;
+
+        bset<ECN::ECClassId> const& reservedClasses = ctx.GetNavRelationshipClassAndAncestorIds(relId);
+        if (reservedClasses.find(classId) != reservedClasses.end())
+            return true;
+        }
+
+    return false;
     }
 
 //------------------------------------------------------------------------------------------

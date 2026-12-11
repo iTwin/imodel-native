@@ -342,6 +342,7 @@ struct ECSchemaBackedInstanceReadContext: public ECInstanceReadContext
 private:
     ECSchemaCR m_schema;
     SchemaKey m_key;
+    mutable bset<Utf8String, CompareIUtf8Ascii> m_loggedMismatchSchemaNames; // Keyed by requested full schema name (e.g. "MySchema.01.00.00") against m_schema.
 public:
     ECSchemaBackedInstanceReadContext(ECSchemaCR schema, IStandaloneEnablerLocaterP standaloneEnablerLocater, IPrimitiveTypeResolver const* typeResolver)
         : m_schema(schema), ECInstanceReadContext(standaloneEnablerLocater, &schema, typeResolver), m_key(schema.GetSchemaKey())
@@ -355,6 +356,16 @@ public:
             return ECObjectsStatus::Success;
             }
 
+        if (m_key.GetName().EqualsI(key.GetName()))
+            {
+            schema = &m_schema;
+            Utf8String fullName = key.GetFullSchemaName();
+            if (m_loggedMismatchSchemaNames.insert(fullName).second)
+                LOG.warningv("ECSchemaBackedInstanceReadContext - Instance XML references %s, which is not version-compatible with %s; using the loaded schema.",
+                    fullName.c_str(), m_schema.GetFullSchemaName().c_str());
+            return ECObjectsStatus::Success;
+            }
+
         auto& references = m_schema.GetReferencedSchemas();
         auto it = references.Find(key, matchType);
         if (it != references.end())
@@ -363,7 +374,10 @@ public:
             return ECObjectsStatus::Success;
             }
 
-        LOG.errorv("ECSchemaBackedInstanceReadContext - Custom attribute schema %s not found in referenced schemas of %s.", key.GetFullSchemaName().c_str(), m_schema.GetFullSchemaName().c_str());
+        Utf8String fullName = key.GetFullSchemaName();
+        if (m_loggedMismatchSchemaNames.insert(fullName).second)
+            LOG.errorv("ECSchemaBackedInstanceReadContext - Custom attribute schema %s not found in referenced schemas of %s.",
+                fullName.c_str(), m_schema.GetFullSchemaName().c_str());
 
         return ECObjectsStatus::SchemaNotFound;
         }

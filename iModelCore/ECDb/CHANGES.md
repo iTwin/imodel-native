@@ -7,6 +7,29 @@ This document including important changes to syntax or file format.
 | Profile | `4.0.0.5` |
 | ECSQL   | `2.0.4.2` |
 
+## `12/09/2026`: Schema upgrade fixes for read-only shared-column property deletion, custom-attribute schema references, and foreign-key class-deletion diagnostics
+* `SchemaWriter::DeleteProperty` now passes `ECSQLOPTIONS ReadonlyPropertiesAreUpdatable` when nulling shared-column values so deleting a read-only `ECProperty` mapped to a shared column succeeds.
+* `SchemaWriter::DeleteInstances` now reports a foreign-key-specific `ECDb_0382` error when deleting an `ECClass` fails with `BE_SQLITE_CONSTRAINT_FOREIGNKEY`.
+* `SchemaReader::LoadCAFromDb` checks `ECSchema::IsSchemaReferenced` before attaching custom attributes and logs a warning instead of triggering a debug assertion or silently dropping them; `SchemaWriter::UpdateCustomAttributes` replaces pre-existing `ec_CustomAttribute` rows on `OpCode::New` instead of failing with a `UNIQUE` constraint violation.
+* `SchemaWriter::UpdateSchema` now defers `ec_SchemaReference` deletions until after class and custom-attribute updates and retains any reference still depended on by persisted schema items.
+* Profile and ECSql versions are unchanged.
+
+## `12/07/2026`: Foreign-key relationship shared-column alignment and split-partition querying
+* Schema import now avoids placing a mixin- or relationship-shared navigation property into a shared column already used by another class sharing that foreign-key relationship, and skips columns reserved by an existing foreign-key partition when allocating unrelated properties.
+* Foreign-key relationships whose navigation properties were split across multiple columns in the same table hierarchy (for example across independent schema imports or in older iModels) now load and query reliably in both ECSQL and `InstanceGraph` by scoping each overlapping partition to its mapped `ECClassId`s so unrelated shared-column values do not produce phantom rows.
+* Schema remapping cleans virtual `RelECClassId` property maps only alongside shared navigation `Id` columns, preventing partial cleanup of non-shared foreign-key navigation properties.
+* `DbMapValidator` now reports `ECDb_0754` when a foreign-key partition view fails to load (Error during schema import and diagnostic validation; Warning during `AfterSchemaChangeSetApplied`) and reports `ECDb_0755` as a diagnostic Warning in `PRAGMA validate_persisted_mappings` when a foreign-key relationship splits across multiple columns in one table hierarchy. `PRAGMA validate_persisted_mappings` clears the ECDb cache before reloading `DbSchema` so live statements and writers cannot retain stale pointers.
+
+## `12/01/2026`: `InstanceWriter` rejects long, id and class name strings with an embedded NUL and malformed base64 binary strings
+* A string for a `long` property must now be entirely a decimal or `"0x"` hex integer, including any characters after an embedded NUL. Previously, only the part before the first NUL was checked, so `"12\u0000abc"` was written as 12. Such strings now fail with `Expected long for property ...`.
+* The same applies to id strings: `ECInstanceId`/`id`, `ECClassId`, a navigation property given as an id string or as an object's `Id`/`id`, `RelECClassId`, and a relationship's `SourceECInstanceId`/`TargetECInstanceId`. Previously, `"0x1\u0000abc"` was used as id `0x1`. Such strings now fail with the existing `Value supplied is not a valid decimal ...` errors. This also applies to `InstanceWriter::TryGetId`, `TryGetClassId` and `TryGetInstanceKey`.
+* A class name with an embedded NUL, in `className`, `classFullName`, `relClassName`, or an `ECClassId`, `SourceECClassId`, `TargetECClassId` or `RelECClassId` converted from a class name, is no longer found. Previously, the part before the NUL was looked up. Such names now fail with `Failed to find class with name: ...`.
+* A string `SourceECClassId` or `TargetECClassId` must now be entirely a decimal or `"0x"` hex id unless `ConvertClassIdsToClassNames` is set, like `ECClassId` and `RelECClassId`. Previously, it was parsed leniently, so `"12abc"` was read as 12 and a class name as 0. Such strings now fail with `Value supplied is not a valid decimal or hexadecimal value ...`. With `UseJsNames`, `sourceClassName` and `targetClassName` are now looked up as class names; an unknown name fails with `Failed to find class with name: ...`.
+* An empty string is no longer accepted as an id in any of the places above. Previously, it was bound as an invalid id, which is written as NULL. It now fails with the same `Value supplied is not a valid decimal ...` errors, or `Failed to find class with name: ...` where a class name is accepted.
+* An `"encoding=base64;..."` string for a binary property must now be entirely valid base64: characters of the standard alphabet, with at most two `'='` padding characters at the end. Previously, decoding stopped silently at the first invalid character, so a truncated or empty blob was written. Such strings now fail with `Invalid base64 string for property ...`. This also applies to `BeGuid` and GeometryStream properties.
+* `JsValueRef::GetBinary` and `BeJsConst::GetBinary` are unchanged and still decode up to the first invalid character. The new `BeJsConst::isMalformedBase64String` and `Base64Utilities::IsValid` check a base64 string. `BeJsValue::From` now copies a malformed base64 string as the string, and copies strings with an embedded NUL in full.
+* Profile and ECSql versions are unchanged.
+
 ## `11/23/2026`: Schema upgrades safely map lazily loaded subclasses
 * Mapping a derived class during schema import can lazily load additional subclasses and grow the base class's derived-class list. The mapper now iterates a stable copy of that list, preventing an access violation during schema upgrades.
 * Profile and ECSql versions are unchanged.
