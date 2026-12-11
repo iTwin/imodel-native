@@ -251,6 +251,8 @@ struct SchemaImportContext final
         TransformData m_transformData;
         RemapManager m_remapManager;
         bvector<Utf8String> m_mappingDecisions;
+        mutable bmap<DbColumnId, bvector<ECN::ECClassId>> m_persistedNavRelIdsByColumn;
+        mutable bmap<ECN::ECClassId, bset<ECN::ECClassId>> m_navRelClassAndAncestorIds;
         bool m_semanticRebasing;
         bool m_dataDeletionRefused = false;
 
@@ -262,6 +264,7 @@ struct SchemaImportContext final
                 m_builtinSchemaNames(ProfileManager::GetECDbSchemaNames()),
 				m_remapManager(ecdb){}
         bool AllowDataTransform();
+        bool HasClassMapsToSave() const { return !m_classMapsToSave.empty(); }
         bool ClassMapNeedsSaving(ECN::ECClassId classId) const { return m_classMapsToSave.find(classId) != m_classMapsToSave.end(); }
         bool IsSemanticRebasing() const { return m_semanticRebasing; }
         bool MaintainsDataTables() const { return !Enum::Contains(m_options, SchemaManager::SchemaImportOptions::DoNotCreateOrUpdateDataTables); }
@@ -284,6 +287,12 @@ struct SchemaImportContext final
         SchemaPolicies& GetSchemaPoliciesR() { return m_schemaPolicies; }
         TransformData& GetDataTransform() {return m_transformData; }
         void AddClassMapForSaving(ECN::ECClassId classId) { m_classMapsToSave.insert(classId); }
+
+        //! Returns the cached list of navigation relationship class IDs whose persisted property maps use @p columnId.
+        bvector<ECN::ECClassId> const& GetPersistedNavRelationshipIdsForColumn(DbColumnId columnId) const;
+        //! Returns the cached set of all classes that declare/inherit a navigation property for @p navRelId, plus all their ancestors.
+        bset<ECN::ECClassId> const& GetNavRelationshipClassAndAncestorIds(ECN::ECClassId navRelId) const;
+        void ClearPersistedNavColumnCache() { m_persistedNavRelIdsByColumn.clear(); }
 
         //! Records a column mapping decision for failure diagnostics. Only the most recent MAX_MAPPING_DECISIONS entries are kept.
         void AddMappingDecision(Utf8String&& decision)
