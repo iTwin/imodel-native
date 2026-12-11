@@ -825,6 +825,8 @@ int64_t  Db::GetLastInsertRowId() const {return sqlite3_last_insert_rowid(GetSql
 int      Db::GetModifiedRowCount() const {return sqlite3_changes(GetSqlDb());}
 int      Db::GetTotalModifiedRowCount() const { return sqlite3_total_changes(GetSqlDb()); }
 int64_t  Db::GetTotalModifiedRowCount64() const { return sqlite3_total_changes64(GetSqlDb()); }
+uint64_t Db::GetLocalMutationEpoch() const { return m_dbFile ? m_dbFile->GetLocalMutationEpoch() : 0; }
+void     Db::BumpLocalMutationEpoch() const { if (m_dbFile) m_dbFile->BumpLocalMutationEpoch(); }
 void     SnappyFromBlob::Finish() {m_blobIO.Close();}
 
 Utf8String ProfileVersion::ToJson() const { return ToString("{\"major\":%" PRIu16 ",\"minor\":%" PRIu16 ",\"sub1\":%" PRIu16 ",\"sub2\":%" PRIu16 "}"); }
@@ -1722,6 +1724,7 @@ void DbFile::DeactivateSavepoints(DbTxnIter pos, bool isCommit) {
         (*it)->_OnDeactivate(isCommit);
 
     m_txns.erase(pos, m_txns.end());
+    BumpLocalMutationEpoch();
 }
 
 /*---------------------------------------------------------------------------------**//**

@@ -75,6 +75,7 @@ bool Ogc3DLength(PreparedGeometry const& a, double& outLength, InterruptCheck co
 // --- Strict Native Engineering Solid Operations (iModel_*) ---
 
 bool NativeIsSolid(PreparedGeometry const& input, bool& outIsSolid, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool NativeIsSolidMode(PreparedGeometry const& input, Utf8StringCR mode, bool& outIsSolid, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeIsOgc(PreparedGeometry const& input, bool& outIsOgc, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeEntryCount(PreparedGeometry const& input, size_t& outCount, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeCanFootprint(PreparedGeometry const& input, bool& outCanFootprint, InterruptCheck const& isInterrupted, Utf8StringR err);

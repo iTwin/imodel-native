@@ -26,7 +26,7 @@ struct CapabilityEntry
 bvector<CapabilityEntry> const& GetCapabilities();
 
 //! Register all geometry query scalar functions, R-tree match functions, GeomVLib virtual tables,
-//! experimental ECSQL gates, and ConcurrentQuery worker exclusions on the primary DgnDb connection.
+//! and experimental ECSQL gates on the primary DgnDb connection.
 void RegisterGeometryQueryExtensions(DgnDbR db);
 
 } // namespace GeometryQuery

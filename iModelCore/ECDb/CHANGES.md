@@ -30,7 +30,7 @@ This document including important changes to syntax or file format.
 * Profile and ECSql versions are unchanged.
 
 ## `12/02/2026`: Generic experimental virtual-schema and SQL-function gates in `ECSqlConfig`
-* `ECSqlConfig` now exposes `GetExperimentalVirtualSchemas()`, `GetExperimentalFunctions()`, and `GetWorkerExcludedFunctions()` so registering layers (such as `iModelPlatform`'s `GeomVLib` spatial queries) can gate virtual-table schemas and SQL functions behind `PRAGMA experimental_features_enabled=true` / `ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES` and keep primary-only functions off ConcurrentQuery workers without hardcoding names in `ECDb`.
+* `ECSqlConfig` now exposes `GetExperimentalVirtualSchemas()` and `GetExperimentalFunctions()` so registering layers (such as `iModelPlatform`'s `GeomVLib` spatial queries) can gate virtual-table schemas and SQL functions behind `PRAGMA experimental_features_enabled=true` / `ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES` without hardcoding names in `ECDb`.
 * Profile and ECSql versions are unchanged.
 
 ## `12/01/2026`: `InstanceWriter` rejects long, id and class name strings with an embedded NUL and malformed base64 binary strings

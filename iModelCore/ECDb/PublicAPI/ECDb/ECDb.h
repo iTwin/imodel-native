@@ -7,7 +7,9 @@
 #include <BeSQLite/BeSQLite.h>
 #include <BeSQLite/ChangeSet.h>
 #include <ECObjects/ECObjectsAPI.h>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 BEGIN_BENTLEY_SQLITE_EC_NAMESPACE
 
 struct SchemaManager;
@@ -120,15 +122,41 @@ struct ECSqlConfig {
             }
             void Clear() {m_disabledFuncList.clear();}
     };
+    struct SqlNameSet {
+        private:
+            std::unordered_set<std::string> m_names;
+            static std::string NormalizeLowerAscii(Utf8StringCR name) {
+                std::string lowered(name.c_str(), name.size());
+                for (char& ch : lowered) {
+                    if (ch >= 'A' && ch <= 'Z')
+                        ch = static_cast<char>(ch - 'A' + 'a');
+                }
+                return lowered;
+            }
+        public:
+            SqlNameSet() = default;
+            SqlNameSet(const SqlNameSet&) = delete;
+            SqlNameSet& operator=(const SqlNameSet&) = delete;
+            void Add(Utf8StringCR name) { m_names.insert(NormalizeLowerAscii(name)); }
+            void Remove(Utf8StringCR name) {
+                if (!m_names.empty())
+                    m_names.erase(NormalizeLowerAscii(name));
+            }
+            bool Exists(Utf8StringCR name) const {
+                if (m_names.empty())
+                    return false;
+                return m_names.find(NormalizeLowerAscii(name)) != m_names.end();
+            }
+            void Clear() { m_names.clear(); }
+    };
     private:
         DisableSqlFunctions m_disabledFunctions;
-        DisableSqlFunctions m_experimentalFunctions;
-        DisableSqlFunctions m_experimentalVirtualSchemas;
-        DisableSqlFunctions m_workerExcludedFunctions;
         bool m_experimentalFeaturesEnabled;
         bool m_validateWriteValues;
         bool m_purgeUnusedColumns;
         mutable std::unordered_map<OptimizationOptions, bool> m_optimisationOptionsMap;
+        SqlNameSet m_experimentalFunctions;
+        SqlNameSet m_experimentalVirtualSchemas;
 
     public:
         ECSqlConfig(): m_experimentalFeaturesEnabled(false), m_validateWriteValues(false), m_purgeUnusedColumns(false) {
@@ -138,12 +166,10 @@ struct ECSqlConfig {
         ECSqlConfig(const ECSqlConfig&)=delete;
         ECSqlConfig& operator=(const ECSqlConfig&)=delete;
         DisableSqlFunctions& GetDisableFunctions() {return m_disabledFunctions;}
-        DisableSqlFunctions& GetExperimentalFunctions() {return m_experimentalFunctions;}
-        DisableSqlFunctions const& GetExperimentalFunctions() const {return m_experimentalFunctions;}
-        DisableSqlFunctions& GetExperimentalVirtualSchemas() {return m_experimentalVirtualSchemas;}
-        DisableSqlFunctions const& GetExperimentalVirtualSchemas() const {return m_experimentalVirtualSchemas;}
-        DisableSqlFunctions& GetWorkerExcludedFunctions() {return m_workerExcludedFunctions;}
-        DisableSqlFunctions const& GetWorkerExcludedFunctions() const {return m_workerExcludedFunctions;}
+        SqlNameSet& GetExperimentalFunctions() {return m_experimentalFunctions;}
+        SqlNameSet const& GetExperimentalFunctions() const {return m_experimentalFunctions;}
+        SqlNameSet& GetExperimentalVirtualSchemas() {return m_experimentalVirtualSchemas;}
+        SqlNameSet const& GetExperimentalVirtualSchemas() const {return m_experimentalVirtualSchemas;}
         bool GetOptimizationOption(OptimizationOptions option) const {return m_optimisationOptionsMap[option];}
         void SetOptimizationOption(OptimizationOptions option, bool flag) {m_optimisationOptionsMap[option] = flag;}
         bool GetExperimentalFeaturesEnabled() const { return m_experimentalFeaturesEnabled; }

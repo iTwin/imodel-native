@@ -9,6 +9,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <list>
+#include <unordered_map>
 
 BEGIN_BENTLEY_DGN_NAMESPACE
 
@@ -16,9 +18,11 @@ namespace GeometryQuery {
 
 namespace {
 
-void DestroyPreparedGeometry(void* ptr)
+using SharedPreparedGeometry = std::shared_ptr<PreparedGeometry>;
+
+void DestroySharedPreparedGeometry(void* ptr)
     {
-    delete static_cast<PreparedGeometry*>(ptr);
+    delete static_cast<SharedPreparedGeometry*>(ptr);
     }
 
 void SetOperationError(DbFunction::Context& ctx, Utf8StringCR err)
@@ -44,27 +48,339 @@ InterruptCheck MakeInterruptCheck(DbFunction::Context& ctx)
     }
 
 //=======================================================================================
-// RAII helper for SQLite auxdata caching of PreparedGeometry arguments.
+// 128-bit dual-lane hash + exact byte-compare thread_local LRU caches.
 //
-// SQLite's sqlite3_set_auxdata may immediately invoke the destructor for non-constant
-// expressions, so newly parsed PreparedGeometry values are kept alive by this guard for
-// the duration of _ComputeScalar and handed to SetAuxData only on scope exit (after any
-// lazy PolyfaceIndexedHeapRangeTree has also been built).
+// SQLite's sqlite3_get_auxdata only retains state for expressions that are SQL-constant
+// across the entire query; outer-join columns (e.g. zone.Geometry) and nested derived
+// expressions (e.g. iModel_tessellate(pipe.Geometry, 0.01)) miss auxdata on every inner
+// row. These bounded thread-local caches eliminate repeated FlatBuffer decoding, BVH
+// construction, and tessellation/footprint/OGC derivation across inner-loop rows with
+// zero lock contention, zero heap allocations on hits, and zero hash-collision risk.
+//=======================================================================================
+struct Hash128
+{
+    uint64_t m_h1 = 14695981039346656037ull;
+    uint64_t m_h2 = 0x9e3779b97f4a7c15ull;
+
+    void MixBytes(void const* data, size_t len)
+        {
+        Byte const* p = static_cast<Byte const*>(data);
+        size_t i = 0;
+        for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t))
+            {
+            uint64_t word = 0;
+            std::memcpy(&word, p + i, sizeof(uint64_t));
+            m_h1 = (m_h1 ^ word) * 1099511628211ull;
+            m_h2 = (m_h2 ^ (word + 0x517cc1b727220a95ull)) * 0xbf58476d1ce4e5b9ull;
+            }
+        for (; i < len; ++i)
+            {
+            m_h1 = (m_h1 ^ static_cast<uint64_t>(p[i])) * 1099511628211ull;
+            m_h2 = (m_h2 ^ static_cast<uint64_t>(p[i])) * 0x94d049bb133111ebull;
+            }
+        m_h1 ^= static_cast<uint64_t>(len);
+        m_h2 ^= (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ull);
+        }
+
+    void MixUInt64(uint64_t v)
+        {
+        MixBytes(&v, sizeof(v));
+        }
+};
+
+static uint64_t CanonicalDoubleBits(double v)
+    {
+    double const norm = (v == 0.0) ? 0.0 : v;
+    uint64_t bits = 0;
+    std::memcpy(&bits, &norm, sizeof(bits));
+    return bits;
+    }
+
+class PreparedGeometryLruCache
+{
+public:
+    static constexpr size_t kMaxEntries    = 32;
+    static constexpr size_t kMaxItemBytes  = 4 * 1024 * 1024;
+    static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
+
+    std::shared_ptr<PreparedGeometry> Lookup(Byte const* bytes, size_t len, Hash128 const& hash)
+        {
+        auto bucketIt = m_buckets.find(hash.m_h1);
+        if (bucketIt == m_buckets.end())
+            return nullptr;
+
+        for (auto const& listIt : bucketIt->second)
+            {
+            if (listIt->m_h2 == hash.m_h2
+                && listIt->m_blob.size() == len
+                && std::memcmp(listIt->m_blob.data(), bytes, len) == 0)
+                {
+                m_lru.splice(m_lru.begin(), m_lru, listIt);
+                return listIt->m_prepared;
+                }
+            }
+        return nullptr;
+        }
+
+    //! Admission filter: a blob is only copied into the cache the second time its hash is seen
+    //! within the recent window, so per-row unique values (the common scan case) never pay for a copy.
+    bool ShouldAdmit(Hash128 const& hash)
+        {
+        for (uint64_t const recent : m_recentHashes)
+            {
+            if (recent == hash.m_h1)
+                return true;
+            }
+        m_recentHashes[m_recentNext] = hash.m_h1;
+        m_recentNext = (m_recentNext + 1) % kRecentWindow;
+        return false;
+        }
+
+    void Insert(Byte const* bytes, size_t len, Hash128 const& hash, std::shared_ptr<PreparedGeometry> const& prepared)
+        {
+        if (prepared == nullptr || len == 0 || len > kMaxItemBytes)
+            return;
+
+        // Weight covers the retained blob copy plus the decoded value; decoded IGeometry and lazily built
+        // acceleration structures are approximated as one more copy of the decoded value.
+        size_t const weight = len + 2 * prepared->m_value.EstimateMemoryBytes();
+        if (weight > kMaxTotalBytes)
+            return;
+
+        while (!m_lru.empty() && (m_lru.size() >= kMaxEntries || m_totalBytes + weight > kMaxTotalBytes))
+            EvictBack();
+
+        Node node;
+        node.m_h1 = hash.m_h1;
+        node.m_h2 = hash.m_h2;
+        node.m_blob.assign(bytes, bytes + len);
+        node.m_prepared = prepared;
+        node.m_weight = weight;
+        m_lru.push_front(std::move(node));
+        m_buckets[hash.m_h1].push_back(m_lru.begin());
+        m_totalBytes += weight;
+        }
+
+private:
+    struct Node
+        {
+        uint64_t                          m_h1 = 0;
+        uint64_t                          m_h2 = 0;
+        bvector<Byte>                     m_blob;
+        std::shared_ptr<PreparedGeometry> m_prepared;
+        size_t                            m_weight = 0;
+        };
+    using ListType = std::list<Node>;
+    using ListIt   = ListType::iterator;
+
+    void EvictBack()
+        {
+        ListIt victim = std::prev(m_lru.end());
+        uint64_t const h1 = victim->m_h1;
+        size_t const bytes = victim->m_weight;
+        auto bucketIt = m_buckets.find(h1);
+        if (bucketIt != m_buckets.end())
+            {
+            auto& vec = bucketIt->second;
+            for (size_t i = 0; i < vec.size(); ++i)
+                {
+                if (vec[i] == victim)
+                    {
+                    vec[i] = vec.back();
+                    vec.pop_back();
+                    break;
+                    }
+                }
+            if (vec.empty())
+                m_buckets.erase(bucketIt);
+            }
+        m_totalBytes = (m_totalBytes >= bytes) ? (m_totalBytes - bytes) : 0;
+        m_lru.erase(victim);
+        }
+
+    static constexpr size_t kRecentWindow = 64;
+
+    ListType                                m_lru;
+    std::unordered_map<uint64_t, bvector<ListIt>> m_buckets;
+    size_t                                  m_totalBytes = 0;
+    uint64_t                                m_recentHashes[kRecentWindow] = {};
+    size_t                                  m_recentNext = 0;
+};
+
+PreparedGeometryLruCache& GetThreadPreparedGeometryCache()
+    {
+    static thread_local PreparedGeometryLruCache s_cache;
+    return s_cache;
+    }
+
+enum class DerivedOp : uint8_t
+{
+    ToOgc      = 1,
+    Footprint  = 2,
+    Tessellate = 3,
+};
+
+class DerivedGeometryLruCache
+{
+public:
+    static constexpr size_t kMaxEntries    = 32;
+    static constexpr size_t kMaxItemBytes  = 4 * 1024 * 1024;
+    static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
+
+    static Hash128 ComputeHash(DerivedOp op, uint8_t nArgs, Utf8CP rep, size_t repLen, uint64_t tolBits, Byte const* blob, size_t blobLen)
+        {
+        Hash128 h;
+        uint64_t const tag = (static_cast<uint64_t>(op) << 8) | static_cast<uint64_t>(nArgs);
+        h.MixUInt64(tag);
+        h.MixUInt64(tolBits);
+        if (repLen > 0 && rep != nullptr)
+            h.MixBytes(rep, repLen);
+        h.MixBytes(blob, blobLen);
+        return h;
+        }
+
+    bvector<Byte> const* Lookup(
+        DerivedOp op,
+        uint8_t nArgs,
+        Utf8CP rep,
+        size_t repLen,
+        uint64_t tolBits,
+        Byte const* blob,
+        size_t blobLen,
+        Hash128 const& hash)
+        {
+        auto bucketIt = m_buckets.find(hash.m_h1);
+        if (bucketIt == m_buckets.end())
+            return nullptr;
+
+        for (auto const& listIt : bucketIt->second)
+            {
+            if (listIt->m_h2 == hash.m_h2
+                && listIt->m_op == op
+                && listIt->m_nArgs == nArgs
+                && listIt->m_tolBits == tolBits
+                && listIt->m_rep.size() == repLen
+                && (repLen == 0 || std::memcmp(listIt->m_rep.c_str(), rep, repLen) == 0)
+                && listIt->m_inputBlob.size() == blobLen
+                && std::memcmp(listIt->m_inputBlob.data(), blob, blobLen) == 0)
+                {
+                m_lru.splice(m_lru.begin(), m_lru, listIt);
+                return &listIt->m_outputBlob;
+                }
+            }
+        return nullptr;
+        }
+
+    void Insert(
+        DerivedOp op,
+        uint8_t nArgs,
+        Utf8CP rep,
+        size_t repLen,
+        uint64_t tolBits,
+        Byte const* blob,
+        size_t blobLen,
+        Hash128 const& hash,
+        bvector<Byte>&& outputBlob)
+        {
+        if (blobLen == 0 || blobLen > kMaxItemBytes || outputBlob.empty() || outputBlob.size() > kMaxItemBytes)
+            return;
+        size_t const entryWeight = blobLen + repLen + outputBlob.size();
+        if (entryWeight > kMaxTotalBytes)
+            return;
+
+        while (!m_lru.empty() && (m_lru.size() >= kMaxEntries || m_totalBytes + entryWeight > kMaxTotalBytes))
+            EvictBack();
+
+        Node node;
+        node.m_h1 = hash.m_h1;
+        node.m_h2 = hash.m_h2;
+        node.m_op = op;
+        node.m_nArgs = nArgs;
+        node.m_tolBits = tolBits;
+        if (repLen > 0 && rep != nullptr)
+            node.m_rep.assign(rep, repLen);
+        node.m_inputBlob.assign(blob, blob + blobLen);
+        node.m_outputBlob = std::move(outputBlob);
+        node.m_weight = entryWeight;
+        m_lru.push_front(std::move(node));
+        m_buckets[hash.m_h1].push_back(m_lru.begin());
+        m_totalBytes += entryWeight;
+        }
+
+private:
+    struct Node
+        {
+        uint64_t      m_h1 = 0;
+        uint64_t      m_h2 = 0;
+        DerivedOp     m_op = DerivedOp::ToOgc;
+        uint8_t       m_nArgs = 0;
+        uint64_t      m_tolBits = 0;
+        Utf8String    m_rep;
+        bvector<Byte> m_inputBlob;
+        bvector<Byte> m_outputBlob;
+        size_t        m_weight = 0;
+        };
+    using ListType = std::list<Node>;
+    using ListIt   = ListType::iterator;
+
+    void EvictBack()
+        {
+        ListIt victim = std::prev(m_lru.end());
+        uint64_t const h1 = victim->m_h1;
+        size_t const weight = victim->m_weight;
+        auto bucketIt = m_buckets.find(h1);
+        if (bucketIt != m_buckets.end())
+            {
+            auto& vec = bucketIt->second;
+            for (size_t i = 0; i < vec.size(); ++i)
+                {
+                if (vec[i] == victim)
+                    {
+                    vec[i] = vec.back();
+                    vec.pop_back();
+                    break;
+                    }
+                }
+            if (vec.empty())
+                m_buckets.erase(bucketIt);
+            }
+        m_totalBytes = (m_totalBytes >= weight) ? (m_totalBytes - weight) : 0;
+        m_lru.erase(victim);
+        }
+
+    ListType                                      m_lru;
+    std::unordered_map<uint64_t, bvector<ListIt>> m_buckets;
+    size_t                                        m_totalBytes = 0;
+};
+
+DerivedGeometryLruCache& GetThreadDerivedGeometryCache()
+    {
+    static thread_local DerivedGeometryLruCache s_cache;
+    return s_cache;
+    }
+
+//=======================================================================================
+// RAII helper for PreparedGeometry argument loading.
+//
+// 1. SQLite auxdata (retained only for SQL-constant arguments) is checked first, so constant
+//    query geometries are decoded once per statement without hashing on every row.
+// 2. Blobs up to 4 MB then use the thread-local PreparedGeometryLruCache so outer-join columns
+//    and nested derived expressions reuse decoded IGeometry values and range trees. A blob is
+//    admitted to the cache only when it recurs, so per-row unique values are never copied.
 //=======================================================================================
 struct PreparedArgGuard : NonCopyableClass
 {
     DbFunction::Context&              m_ctx;
     int                               m_argIndex = -1;
-    PreparedGeometry*                 m_ptr      = nullptr;
-    std::unique_ptr<PreparedGeometry> m_owned;
-    bool                              m_commitOnExit = false;
+    std::shared_ptr<PreparedGeometry> m_shared;
+    bool                              m_offerAuxData = false;
 
     PreparedArgGuard(DbFunction::Context& ctx, int argIndex) : m_ctx(ctx), m_argIndex(argIndex) {}
 
     ~PreparedArgGuard()
         {
-        if (m_commitOnExit && m_owned != nullptr)
-            m_ctx.SetAuxData(m_argIndex, m_owned.release(), &DestroyPreparedGeometry);
+        if (m_offerAuxData && m_shared != nullptr)
+            m_ctx.SetAuxData(m_argIndex, new SharedPreparedGeometry(m_shared), &DestroySharedPreparedGeometry);
         }
 
     bool Load(DbValue const& val, Utf8StringR err)
@@ -82,20 +398,41 @@ struct PreparedArgGuard : NonCopyableClass
 
         if (void* existing = m_ctx.GetAuxData(m_argIndex))
             {
-            m_ptr = static_cast<PreparedGeometry*>(existing);
+            m_shared = *static_cast<SharedPreparedGeometry*>(existing);
             return true;
             }
 
-        m_owned = PreparedGeometry::CreateFromBlob(val.GetValueBlob(), val.GetValueBytes(), err);
-        if (m_owned == nullptr)
-            return false;
+        int const rawLen = val.GetValueBytes();
+        Byte const* rawBytes = static_cast<Byte const*>(val.GetValueBlob());
+        bool const cacheable = rawLen > 0 && rawBytes != nullptr && static_cast<size_t>(rawLen) <= PreparedGeometryLruCache::kMaxItemBytes;
+        Hash128 hash;
+        if (cacheable)
+            {
+            hash.MixBytes(rawBytes, static_cast<size_t>(rawLen));
+            if (auto cached = GetThreadPreparedGeometryCache().Lookup(rawBytes, static_cast<size_t>(rawLen), hash))
+                {
+                m_shared = std::move(cached);
+                m_offerAuxData = true;
+                return true;
+                }
+            }
 
-        m_ptr = m_owned.get();
-        m_commitOnExit = true;
+        auto created = PreparedGeometry::CreateFromBlob(rawBytes, rawLen, err);
+        if (created == nullptr)
+            return false;
+        m_shared = std::shared_ptr<PreparedGeometry>(std::move(created));
+        m_offerAuxData = true;
+
+        if (cacheable)
+            {
+            auto& cache = GetThreadPreparedGeometryCache();
+            if (cache.ShouldAdmit(hash))
+                cache.Insert(rawBytes, static_cast<size_t>(rawLen), hash, m_shared);
+            }
         return true;
         }
 
-    PreparedGeometry const* Get() const {return m_ptr;}
+    PreparedGeometry const* Get() const {return m_shared.get();}
 };
 
 bool TryGetFiniteDouble(DbValue const& val, double& outValue, Utf8CP argName, Utf8StringR err)
@@ -826,6 +1163,26 @@ struct Func_iModel_to_ogc final : ScalarFunction
             ctx.SetResultError(err.c_str());
             return;
             }
+
+        Utf8CP const repPtr = args[1].GetValueText();
+        size_t const repLen = repPtr != nullptr ? std::strlen(repPtr) : 0;
+        uint64_t const tolBits = CanonicalDoubleBits(chordTolerance);
+        int const inLen = (args[0].GetValueType() == DbValueType::BlobVal) ? args[0].GetValueBytes() : 0;
+        Byte const* inBytes = (inLen > 0) ? static_cast<Byte const*>(args[0].GetValueBlob()) : nullptr;
+        bool const canCache = inBytes != nullptr && static_cast<size_t>(inLen) <= DerivedGeometryLruCache::kMaxItemBytes;
+        Hash128 cacheHash;
+        if (canCache)
+            {
+            cacheHash = DerivedGeometryLruCache::ComputeHash(
+                DerivedOp::ToOgc, static_cast<uint8_t>(nArgs), repPtr, repLen, tolBits, inBytes, static_cast<size_t>(inLen));
+            if (bvector<Byte> const* cached = GetThreadDerivedGeometryCache().Lookup(
+                DerivedOp::ToOgc, static_cast<uint8_t>(nArgs), repPtr, repLen, tolBits, inBytes, static_cast<size_t>(inLen), cacheHash))
+                {
+                ctx.SetResultBlob(cached->data(), static_cast<int>(cached->size()), Context::CopyData::Yes);
+                return;
+                }
+            }
+
         PreparedArgGuard g(ctx, 0);
         if (!g.Load(args[0], err))
             {
@@ -833,12 +1190,23 @@ struct Func_iModel_to_ogc final : ScalarFunction
             return;
             }
         GeometryQueryValue outVal;
-        if (!ConvertToOgc(*g.Get(), Utf8String(args[1].GetValueText()), chordTolerance, outVal, MakeInterruptCheck(ctx), err))
+        if (!ConvertToOgc(*g.Get(), Utf8String(repPtr != nullptr ? repPtr : ""), chordTolerance, outVal, MakeInterruptCheck(ctx), err))
             {
             SetOperationError(ctx, err);
             return;
             }
-        SetSerializedGeometryResult(ctx, outVal);
+        bvector<Byte> outBytes;
+        if (!outVal.Serialize(outBytes, err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultBlob(outBytes.data(), static_cast<int>(outBytes.size()), Context::CopyData::Yes);
+        if (canCache)
+            {
+            GetThreadDerivedGeometryCache().Insert(
+                DerivedOp::ToOgc, static_cast<uint8_t>(nArgs), repPtr, repLen, tolBits, inBytes, static_cast<size_t>(inLen), cacheHash, std::move(outBytes));
+            }
         }
 };
 
@@ -862,6 +1230,24 @@ struct Func_iModel_footprint final : ScalarFunction
             ctx.SetResultError(err.c_str());
             return;
             }
+
+        uint64_t const tolBits = CanonicalDoubleBits(chordTolerance);
+        int const inLen = (args[0].GetValueType() == DbValueType::BlobVal) ? args[0].GetValueBytes() : 0;
+        Byte const* inBytes = (inLen > 0) ? static_cast<Byte const*>(args[0].GetValueBlob()) : nullptr;
+        bool const canCache = inBytes != nullptr && static_cast<size_t>(inLen) <= DerivedGeometryLruCache::kMaxItemBytes;
+        Hash128 cacheHash;
+        if (canCache)
+            {
+            cacheHash = DerivedGeometryLruCache::ComputeHash(
+                DerivedOp::Footprint, static_cast<uint8_t>(nArgs), nullptr, 0, tolBits, inBytes, static_cast<size_t>(inLen));
+            if (bvector<Byte> const* cached = GetThreadDerivedGeometryCache().Lookup(
+                DerivedOp::Footprint, static_cast<uint8_t>(nArgs), nullptr, 0, tolBits, inBytes, static_cast<size_t>(inLen), cacheHash))
+                {
+                ctx.SetResultBlob(cached->data(), static_cast<int>(cached->size()), Context::CopyData::Yes);
+                return;
+                }
+            }
+
         PreparedArgGuard g(ctx, 0);
         if (!g.Load(args[0], err))
             {
@@ -874,7 +1260,18 @@ struct Func_iModel_footprint final : ScalarFunction
             SetOperationError(ctx, err);
             return;
             }
-        SetSerializedGeometryResult(ctx, outVal);
+        bvector<Byte> outBytes;
+        if (!outVal.Serialize(outBytes, err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultBlob(outBytes.data(), static_cast<int>(outBytes.size()), Context::CopyData::Yes);
+        if (canCache)
+            {
+            GetThreadDerivedGeometryCache().Insert(
+                DerivedOp::Footprint, static_cast<uint8_t>(nArgs), nullptr, 0, tolBits, inBytes, static_cast<size_t>(inLen), cacheHash, std::move(outBytes));
+            }
         }
 };
 
@@ -898,6 +1295,24 @@ struct Func_iModel_tessellate final : ScalarFunction
             ctx.SetResultError(err.c_str());
             return;
             }
+
+        uint64_t const tolBits = CanonicalDoubleBits(chordTolerance);
+        int const inLen = (args[0].GetValueType() == DbValueType::BlobVal) ? args[0].GetValueBytes() : 0;
+        Byte const* inBytes = (inLen > 0) ? static_cast<Byte const*>(args[0].GetValueBlob()) : nullptr;
+        bool const canCache = inBytes != nullptr && static_cast<size_t>(inLen) <= DerivedGeometryLruCache::kMaxItemBytes;
+        Hash128 cacheHash;
+        if (canCache)
+            {
+            cacheHash = DerivedGeometryLruCache::ComputeHash(
+                DerivedOp::Tessellate, 2, nullptr, 0, tolBits, inBytes, static_cast<size_t>(inLen));
+            if (bvector<Byte> const* cached = GetThreadDerivedGeometryCache().Lookup(
+                DerivedOp::Tessellate, 2, nullptr, 0, tolBits, inBytes, static_cast<size_t>(inLen), cacheHash))
+                {
+                ctx.SetResultBlob(cached->data(), static_cast<int>(cached->size()), Context::CopyData::Yes);
+                return;
+                }
+            }
+
         PreparedArgGuard g(ctx, 0);
         if (!g.Load(args[0], err))
             {
@@ -910,7 +1325,18 @@ struct Func_iModel_tessellate final : ScalarFunction
             SetOperationError(ctx, err);
             return;
             }
-        SetSerializedGeometryResult(ctx, outVal);
+        bvector<Byte> outBytes;
+        if (!outVal.Serialize(outBytes, err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultBlob(outBytes.data(), static_cast<int>(outBytes.size()), Context::CopyData::Yes);
+        if (canCache)
+            {
+            GetThreadDerivedGeometryCache().Insert(
+                DerivedOp::Tessellate, 2, nullptr, 0, tolBits, inBytes, static_cast<size_t>(inLen), cacheHash, std::move(outBytes));
+            }
         }
 };
 
@@ -919,17 +1345,29 @@ struct Func_iModel_tessellate final : ScalarFunction
 //=======================================================================================
 struct Func_iModel_is_solid final : ScalarFunction
 {
-    Func_iModel_is_solid() : ScalarFunction("iModel_is_solid", 1, DbValueType::IntegerVal) {}
+    explicit Func_iModel_is_solid(int nArgs) : ScalarFunction("iModel_is_solid", nArgs, DbValueType::IntegerVal) {}
 
     void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
         {
         if (CheckInterrupted(ctx))
             return;
-        if (args[0].IsNull())
+        if (args[0].IsNull() || (nArgs == 2 && args[1].IsNull()))
             {
             ctx.SetResultNull();
             return;
             }
+
+        Utf8String modeStr("any");
+        if (nArgs == 2)
+            {
+            if (args[1].GetValueType() != DbValueType::TextVal)
+                {
+                ctx.SetResultError("iModel_is_solid expects a mode string ('any', 'exact', or 'volume') as its second argument.");
+                return;
+                }
+            modeStr.AssignOrClear(args[1].GetValueText());
+            }
+
         Utf8String err;
         PreparedArgGuard g(ctx, 0);
         if (!g.Load(args[0], err))
@@ -938,7 +1376,7 @@ struct Func_iModel_is_solid final : ScalarFunction
             return;
             }
         bool isSolid = false;
-        if (!NativeIsSolid(*g.Get(), isSolid, MakeInterruptCheck(ctx), err))
+        if (!NativeIsSolidMode(*g.Get(), modeStr, isSolid, MakeInterruptCheck(ctx), err))
             {
             SetOperationError(ctx, err);
             return;
@@ -1355,7 +1793,7 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"iModel_to_ogc",          "function", "(geom, representation [, chordTolerance])",  "Explicit conversion to OGC ('exact'/'lossless', 'linearize', or 'footprint').", "explicit_tolerance", "experimental"},
         {"iModel_footprint",       "function", "(geom [, chordTolerance])",                  "Explicit 2D XY occupied-area footprint polygon/multipolygon preserving holes.", "explicit_tolerance", "experimental"},
         {"iModel_tessellate",      "function", "(geom, chordTolerance)",                     "Explicit boundary tessellation of solids, surfaces, or BReps into Polyface meshes.", "explicit_tolerance", "experimental"},
-        {"iModel_is_solid",        "function", "(geom)",                                     "Returns 1 iff value represents valid closed solid(s) supported by native solid operations.", "exact", "experimental"},
+        {"iModel_is_solid",        "function", "(geom [, mode])",                            "Returns 1 iff value represents valid closed solid(s) for the requested mode ('any' default, 'exact' polyhedral for iModel_solid_*, or 'volume' single solid for iModel_volume).", "exact", "experimental"},
         {"iModel_is_ogc",          "function", "(geom)",                                     "Returns 1 iff value is empty or all resolved entries are lossless OGC primitives (Point, MultiPoint, LineString, Polygon).", "exact", "experimental"},
         {"iModel_entry_count",     "function", "(geom)",                                     "Returns the number of resolved geometry entries after GeometryPart expansion (0 for empty).", "metadata", "experimental"},
         {"iModel_can_footprint",   "function", "(geom)",                                     "Returns 1 iff value is empty or all resolved entries support iModel_footprint (solids, meshes, surfaces, BReps, areal curves/polygons).", "exact", "experimental"},
@@ -1410,7 +1848,8 @@ void RegisterGeometryQueryExtensions(DgnDbR db)
         new Func_iModel_footprint(1),
         new Func_iModel_footprint(2),
         new Func_iModel_tessellate(),
-        new Func_iModel_is_solid(),
+        new Func_iModel_is_solid(1),
+        new Func_iModel_is_solid(2),
         new Func_iModel_is_ogc(),
         new Func_iModel_entry_count(),
         new Func_iModel_can_footprint(),
@@ -1429,7 +1868,6 @@ void RegisterGeometryQueryExtensions(DgnDbR db)
 
     auto& ecsqlConfig = db.GetECSqlConfig();
     auto& expFuncs = ecsqlConfig.GetExperimentalFunctions();
-    auto& workerExcluded = ecsqlConfig.GetWorkerExcludedFunctions();
 
     for (DbFunction* func : s_stFuncs)
         {
@@ -1441,21 +1879,18 @@ void RegisterGeometryQueryExtensions(DgnDbR db)
         {
         db.AddFunction(*func);
         expFuncs.Add(func->GetName());
-        // Until P8 (ConcurrentQuery support), exclude new iModel_* geometry functions from the
-        // worker ^imodel_\w* copy so ConcurrentQuery fails all geometry queries cleanly.
-        workerExcluded.Add(func->GetName());
         }
 
     for (RTreeMatchFunction* matchFunc : s_matchFuncs)
         {
         db.AddRTreeMatchFunction(*matchFunc);
         expFuncs.Add(matchFunc->GetName());
-        workerExcluded.Add(matchFunc->GetName());
         }
 
-    ecsqlConfig.GetExperimentalVirtualSchemas().Add("GeomVLib");
     DbResult const vtabRc = RegisterGeometryQueryVTabs(db);
-    if (vtabRc != BE_SQLITE_OK)
+    if (vtabRc == BE_SQLITE_OK)
+        ecsqlConfig.GetExperimentalVirtualSchemas().Add("GeomVLib");
+    else
         LOG.errorv("One or more GeomVLib virtual table modules failed to register (DbResult=%d).", static_cast<int>(vtabRc));
     }
 
