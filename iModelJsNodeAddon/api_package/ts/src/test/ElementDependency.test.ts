@@ -726,15 +726,17 @@ describe("elementDependency", () => {
     assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
     assert.equal(getEdgeStatus(edeId), edgeStatusFailed);
 
-    // The edge is already marked as failed, so the fatal error writes nothing and the tracker ends up empty
+    // The edge is already marked as failed, so the fatal error writes nothing and the tracker ends up empty,
+    // but the failed edits are still in the open transaction and must report as unsaved until abandoned.
     mockTxn.errorToReport = { fatal: true };
     updateElement(db, e1id, "fatal");
     assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
-    assert.isFalse(db.hasUnsavedChanges());
+    assert.isTrue(db.hasUnsavedChanges());
 
     // Undo has to abandon the failed changes first, otherwise its own save fails and the undo is lost
     mockTxn.errorToReport = undefined;
     assert.equal(db.reverseTxns(1), IModelStatus.Success);
+    assert.isFalse(db.hasUnsavedChanges());
     assert.isTrue(db.isRedoPossible());
     assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
     assert.isUndefined(db.getElement({ id: e1id }).userLabel);
@@ -814,6 +816,71 @@ describe("elementDependency", () => {
     assert.isTrue(db.isRedoPossible());
     assert.equal(db.reinstateTxn(), IModelStatus.Success);
     assert.equal(db.getElement({ id: e1id }).userLabel, "to be undone");
+    db.closeFile();
+  });
+
+  it("should not advance undo or redo when abandoning a failed propagation fails", () => {
+    const writeDbFileName = copyFile("elementDependencyRollbackFailure.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const runSql = (sql: string) => {
+      const stmt = new iModelJsNative.SqliteStatement();
+      stmt.prepare(db, sql);
+      assert.equal(stmt.step(), DbResult.BE_SQLITE_DONE);
+      stmt.dispose();
+    };
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    updateElement(db, e1id, "v1");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    updateElement(db, e1id, "v2");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    assert.equal(db.reverseTxns(1), IModelStatus.Success);
+    const txnIdBefore = db.getCurrentTxnId();
+    const redoRangeBefore = db.getNextReinstateTxnRange();
+
+    mockTxn.errorToReport = { fatal: true };
+    updateElement(db, e1id, "fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    // Close the SQLite transaction underneath BeSQLite so AbandonFailedSave's ROLLBACK fails.
+    runSql("ROLLBACK");
+
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    assert.equal(db.reverseTxns(1), IModelStatus.SQLiteError);
+    assert.equal(db.getCurrentTxnId(), txnIdBefore);
+    assert.deepEqual(db.getNextReinstateTxnRange(), redoRangeBefore);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    assert.equal(db.reinstateTxn(), IModelStatus.SQLiteError);
+    assert.equal(db.getCurrentTxnId(), txnIdBefore);
+    assert.deepEqual(db.getNextReinstateTxnRange(), redoRangeBefore);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    // Restore a SQLite transaction so abandoning can finish and history operations work again.
+    runSql("BEGIN");
+    mockTxn.errorToReport = undefined;
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.isFalse(db.hasUnsavedChanges());
+
+    assert.equal(db.reinstateTxn(), IModelStatus.Success);
+    assert.equal(db.getElement({ id: e1id }).userLabel, "v2");
+    assert.equal(db.reverseTxns(1), IModelStatus.Success);
+    assert.equal(db.getElement({ id: e1id }).userLabel, "v1");
     db.closeFile();
   });
 });

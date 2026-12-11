@@ -687,6 +687,9 @@ public:
     // return true if there are any non-reversed txns in the db
     DGNPLATFORM_EXPORT bool HasPendingTxns() const;
 
+    //! Returns true if there are uncommitted changes in the tracker or from a failed propagation.
+    bool HasChanges() const override {return ChangeTracker::HasChanges() || m_propagationFailed;}
+
     //! Returns true if there are uncommitted OR committed changes.
     bool HasLocalChanges() const {return HasChanges() || HasPendingTxns();}
 

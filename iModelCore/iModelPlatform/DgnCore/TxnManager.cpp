@@ -1390,7 +1390,7 @@ ChangeTracker::OnCommitStatus TxnManager::AbandonFailedSave() {
     }
 
     // If the rollback fails, the changes stay in the open transaction and still have to be abandoned.
-    DbResult rc = m_dgndb.ExecuteSql("ROLLBACK");
+    DbResult rc = m_dgndb.TryExecuteSql("ROLLBACK");
     if (BE_SQLITE_OK != rc) {
         LOG.errorv("failed to roll back the changes of a failed propagation: %s", BeSQLiteLib::GetErrorName(rc));
         return OnCommitStatus::PropagateChangesFailed;
@@ -3041,8 +3041,13 @@ DgnDbStatus TxnManager::ReverseTxnRange(TxnRange const& txnRange) {
         m_dgndb.ThrowException("operation failed: pull merge in progress.", BE_SQLITE_ERROR);
     }
 
-    if (HasChanges() || m_propagationFailed) // after a failed propagation, the changes may no longer be in the tracker
-        m_dgndb.AbandonChanges();
+    if (HasChanges()) {
+        auto rc = m_dgndb.AbandonChanges();
+        if (BE_SQLITE_OK != rc) {
+            LOG.errorv("ReverseTxnRange: AbandonChanges failed: %s", BeSQLiteLib::GetErrorName(rc));
+            return DgnDbStatus::SQLiteError;
+        }
+    }
 
     for (TxnId curr = QueryPreviousTxnId(txnRange.GetLast()); curr.IsValid() && curr >= txnRange.GetFirst(); curr = QueryPreviousTxnId(curr)) {
         auto rc = ApplyTxnChanges(curr, TxnAction::Reverse);
@@ -3206,8 +3211,13 @@ DgnDbStatus TxnManager::ReinstateTxn(TxnRange const& revTxn) {
     BeAssert(m_curr == revTxn.GetFirst());
     BeAssert(!m_reversedTxn.empty());
 
-    if (HasChanges() || m_propagationFailed) // after a failed propagation, the changes may no longer be in the tracker
-        m_dgndb.AbandonChanges();
+    if (HasChanges()) {
+        auto rc = m_dgndb.AbandonChanges();
+        if (BE_SQLITE_OK != rc) {
+            LOG.errorv("ReinstateTxn: AbandonChanges failed: %s", BeSQLiteLib::GetErrorName(rc));
+            return DgnDbStatus::SQLiteError;
+        }
+    }
 
     TxnId last = QueryPreviousTxnId(revTxn.GetLast());
     for (TxnId curr = revTxn.GetFirst(); curr.IsValid() && curr <= last; curr = QueryNextTxnId(curr)) {

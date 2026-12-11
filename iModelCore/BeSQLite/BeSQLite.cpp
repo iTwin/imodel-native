@@ -3940,7 +3940,10 @@ DbResult Db::AbandonChanges()
     if (nullptr == txn)
         return  BE_SQLITE_ERROR;
 
-    txn->Cancel();
+    DbResult res = txn->Cancel();
+    if (BE_SQLITE_OK != res)
+        return res;
+
     return txn->Begin();
     }
 
