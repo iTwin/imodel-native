@@ -1735,6 +1735,11 @@ DbResult DbFile::StopSavepoint(Savepoint& txn, bool isCommit, Utf8CP operation) 
     SaveCachedBlvs(isCommit);
 
     m_inCommit = true;
+    // Reset on every way out, including exceptions thrown by the tracker.
+    struct ResetInCommit {
+        bool& m_flag;
+        ~ResetInCommit() { m_flag = false; }
+    } resetInCommit{m_inCommit};
 
     // Don't check m_tracker->HasChanges - may have dynamic changes to rollback
     ChangeTracker::OnCommitStatus trackerStatus = (m_tracker.IsValid()) ? m_tracker->_OnCommit(isCommit, operation) : ChangeTracker::OnCommitStatus::Commit;
@@ -3935,7 +3940,10 @@ DbResult Db::AbandonChanges()
     if (nullptr == txn)
         return  BE_SQLITE_ERROR;
 
-    txn->Cancel();
+    DbResult res = txn->Cancel();
+    if (BE_SQLITE_OK != res)
+        return res;
+
     return txn->Begin();
     }
 
