@@ -452,7 +452,6 @@ static void runUmdh(BeGTestHost& host, GtestOptions options)
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-extern "C"
 int main(int argc, char **argv)
     {
     GtestOptions options;

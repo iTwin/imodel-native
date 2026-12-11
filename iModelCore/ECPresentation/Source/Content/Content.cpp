@@ -9,6 +9,7 @@
 #include "ContentHelpers.h"
 #include "../Shared/ValueHelpers.h"
 #include "../Shared/ECSchemaHelper.h"
+#include <limits>
 
 const int ContentDescriptor::Property::DEFAULT_PRIORITY = 0;
 
@@ -119,7 +120,7 @@ Utf8String ContentDescriptor::Field::ArrayTypeDescription::CreateTypeName(TypeDe
 ContentDescriptor::ContentDescriptor(IConnectionCR connection, PresentationRuleSetCR ruleset, RulesetVariables rulesetVariables, INavNodeKeysContainerCR inputKeys, Utf8CP preferredDisplayType, int requestedContentFlags, int usedContentFlags)
     : m_connectionId(connection.GetId()), m_ruleset(&ruleset), m_rulesetVariables(rulesetVariables), m_inputKeys(&inputKeys),
     m_preferredDisplayType(preferredDisplayType), m_requestedContentFlags(requestedContentFlags), m_contentFlags(usedContentFlags), m_unitSystem(UnitSystem::Undefined),
-    m_sortingFieldIndex(-1), m_sortDirection(SortDirection::Ascending), m_usesModifiedRuleset(false)
+    m_totalFieldsCount(std::numeric_limits<size_t>::max()), m_sortingFieldIndex(-1), m_sortDirection(SortDirection::Ascending), m_usesModifiedRuleset(false)
     {
     }
 
@@ -130,7 +131,7 @@ ContentDescriptor::ContentDescriptor(ContentDescriptorCR other)
     : m_preferredDisplayType(other.m_preferredDisplayType), m_classes(other.m_classes), m_specificationClasses(other.m_specificationClasses),
     m_fieldsFilterExpression(other.m_fieldsFilterExpression), m_instanceFilter(other.m_instanceFilter), m_contentFlags(other.m_contentFlags), m_requestedContentFlags(other.m_requestedContentFlags),
     m_sortingFieldIndex(other.m_sortingFieldIndex), m_sortDirection(other.m_sortDirection), m_connectionId(other.m_connectionId), m_inputKeys(other.m_inputKeys),
-    m_selectionInfo(other.m_selectionInfo), m_categories(other.m_categories), m_totalFieldsCount(other.m_totalFieldsCount), m_unitSystem(other.m_unitSystem),
+    m_selectionInfo(other.m_selectionInfo), m_categories(other.m_categories), m_totalFieldsCount(other.m_totalFieldsCount.load(std::memory_order_relaxed)), m_unitSystem(other.m_unitSystem),
     m_ruleset(other.m_ruleset), m_rulesetVariables(other.m_rulesetVariables), m_usesModifiedRuleset(other.m_usesModifiedRuleset), m_exclusiveIncludePaths(other.m_exclusiveIncludePaths)
     {
     for (Field const* field : other.m_fields)
@@ -208,9 +209,13 @@ static size_t CountFields(bvector<ContentDescriptor::Field*> const& fields)
 +---------------+---------------+---------------+---------------+---------------+------*/
 size_t ContentDescriptor::GetTotalFieldsCount() const
     {
-    if (m_totalFieldsCount.IsNull())
-        m_totalFieldsCount = CountFields(m_fields);
-    return m_totalFieldsCount.Value();
+    size_t count = m_totalFieldsCount.load(std::memory_order_relaxed);
+    if (std::numeric_limits<size_t>::max() == count)
+        {
+        count = CountFields(m_fields);
+        m_totalFieldsCount.store(count, std::memory_order_relaxed);
+        }
+    return count;
     }
 
 #ifdef ENABLE_DEPRECATED_DISTINCT_VALUES_SUPPORT
