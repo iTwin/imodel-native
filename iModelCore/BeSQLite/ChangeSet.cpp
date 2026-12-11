@@ -1021,8 +1021,11 @@ int ApplyChangesArgs::ConflictCallback(void* pCtx, int cause, SqlChangesetIterP 
 int ApplyChangesArgs::FilterChangeCallback(void* pCtx, SqlChangesetIterP iter) {
     const auto changeStream = (ChangeStream*)pCtx;
     Changes::Change change(iter, true);
-    if (changeStream->m_args && changeStream->m_args->HasFilterChange()){
-        return (int)(((ChangeStream*)pCtx)->m_args)->FilterChange(change)  ;
+    // A row has to pass both filters: the args choose the part of the stream this apply is for, and
+    // the stream may have rules of its own for its rows.
+    if (changeStream->m_args && changeStream->m_args->HasFilterChange()) {
+        if (changeStream->m_args->FilterChange(change) == ChangeStream::FilterChangeAction::Skip)
+            return (int)ChangeStream::FilterChangeAction::Skip;
     }
     return (int)changeStream->_FilterChange(change);
 }
