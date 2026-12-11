@@ -284,7 +284,7 @@ int                     direction
                 surface->vParams.numPoles :
                 surface->uParams.numPoles;
 
-    for (i=0; i < numCurves; i++, surfPoleP += major, surfWtP += major)
+    for (i=0; i < numCurves; i++, surfPoleP += major)
         {
         if (SUCCESS != (status = bspconv_getCurveFromSurface (&curve, surface, direction, i)))
             goto wrapup;
@@ -338,6 +338,9 @@ int                     direction
             for (crvWP = endW = curve.weights, srfWP=surfWtP, endW += numPoles;
                  crvWP < endW; srfWP += minor, crvWP++)
                 *srfWP = *crvWP;
+
+        if (surfWtP)
+            surfWtP += major;
 
         bspcurv_freeCurve (&curve);
         }

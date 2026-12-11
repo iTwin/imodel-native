@@ -74,7 +74,7 @@ int                 dimension
         for (i=0; i<3; i++)
             rotMatrixP->GetRow (rows[i], i);
 
-    for ( ; poleP < endP; poleP+=3, weightP++)
+    for ( ; poleP < endP; poleP+=3)
         {
         previousValue = currentValue;
         if (NULL != rotMatrixP)
@@ -83,7 +83,7 @@ int                 dimension
             currentValue = poleP[dimension];
 
         if (curveP->rational)
-            currentValue /= *weightP;
+            currentValue /= *weightP++;
 
         if (poleP > (double *) curveP->poles)
             {

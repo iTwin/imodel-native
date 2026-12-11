@@ -17,6 +17,7 @@ struct SchemaDbEntry final
     {
     public:
         ECN::ECSchemaPtr m_cachedSchema = nullptr;    //Contain ECSchema which might be not complete
+        ECN::ECInstanceReadContextPtr m_caReadContext;
         int m_typeCountInSchema = -1; //This is read from Db
         uint32_t m_loadedTypeCount = 0; //Every time a class or enum or KOQ is loaded from db for this schema it is incremented
         bool m_isKnownBad = false; //This is set to true if we know that this schema is not valid. This is used to avoid loading it again
@@ -26,6 +27,12 @@ struct SchemaDbEntry final
             {}
 
         ECN::ECSchemaId GetId() const { return m_cachedSchema->GetId(); }
+        ECN::ECInstanceReadContextR GetOrCreateCAReadContext()
+            {
+            if (m_caReadContext.IsNull())
+                m_caReadContext = ECN::ECInstanceReadContext::CreateContext(*m_cachedSchema);
+            return *m_caReadContext;
+            }
         bool IsFullyLoaded() const { return m_typeCountInSchema == m_loadedTypeCount; }
         bool IsKnownBad() const { return m_isKnownBad; }
         void SetKnownBad() { m_isKnownBad = true; }
