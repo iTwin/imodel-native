@@ -330,3 +330,92 @@ ECSqlBinder* ECSqlParameterMap::AddBinder(ECSqlPrepareContext& ctx, ParameterExp
     // parameterExp.GetParameterIndex() can differ from m_binders.size() when parameters appear in both SELECT
     // and FROM (e.g. table-valued functions or FROM subqueries) or across GROUP BY/HAVING and ORDER BY.
     const int binderIndex = (int) m_binders.size();
+
+    if (binderP->HasToCallOnBeforeStep())
+        m_bindersToCallOnStep.push_back(binderP);
+
+    if (binderP->HasToCallOnClearBindings())
+        m_bindersToCallOnClearBindings.push_back(binderP);
+
+    //insert name to index mapping.
+    if (parameterExp.IsNamedParameter())
+        m_nameToIndexMapping[parameterExp.GetParameterName()] = binderIndex;
+
+    return binderP;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+ECSqlStatus ECSqlParameterMap::OnBeforeFirstStep()
+    {
+    for (ECSqlBinder* binder : m_bindersToCallOnStep)
+        {
+        ECSqlStatus stat = binder->OnBeforeFirstStep();
+        if (!stat.IsSuccess())
+            return stat;
+        }
+
+    return ECSqlStatus::Success;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+void ECSqlParameterMap::OnClearBindings()
+    {
+    for (ECSqlBinder* binder : m_bindersToCallOnClearBindings)
+        {
+        binder->OnClearBindings();
+        }
+    }
+
+//****************** ArrayConstraintValidator **************************
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+//static
+ECSqlStatus ArrayConstraintValidator::Validate(ECDbCR ecdb, ECSqlTypeInfo const& expected, uint32_t actualArrayLength)
+    {
+    if (expected.GetArrayMinOccurs() != nullptr && actualArrayLength < expected.GetArrayMinOccurs().Value())
+        {
+        if (expected.GetPropertyMap() == nullptr)
+            LOG.errorv("Array to be bound to the array parameter must at least have %" PRIu32 " element(s) as defined in the respective ECProperty.", expected.GetArrayMinOccurs().Value());
+        else
+            {
+            ECN::ECPropertyCR prop = expected.GetPropertyMap()->GetProperty();
+            LOG.errorv("Array to be bound to the array parameter must at least have %" PRIu32 " element(s) as defined in ECProperty '%s.%s'.",
+                       expected.GetArrayMinOccurs().Value(), prop.GetClass().GetFullName(), prop.GetName().c_str());
+            }
+
+        return ECSqlStatus::Error;
+        }
+
+    return ValidateMaximum(ecdb, expected, actualArrayLength);
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+//static
+ECSqlStatus ArrayConstraintValidator::ValidateMaximum(ECDbCR ecdb, ECSqlTypeInfo const& expected, uint32_t actualArrayLength)
+    {
+    if (expected.GetArrayMaxOccurs() != nullptr && actualArrayLength > expected.GetArrayMaxOccurs().Value())
+        {
+        if (expected.GetPropertyMap() == nullptr)
+            LOG.errorv("Array to be bound to the array parameter must at most have %" PRIu32 " element(s) as defined in the respective ECProperty.", expected.GetArrayMaxOccurs().Value());
+        else
+            {
+            ECN::ECPropertyCR prop = expected.GetPropertyMap()->GetProperty();
+            LOG.errorv("Array to be bound to the array parameter must at most have %" PRIu32 " element(s) as defined in ECProperty '%s.%s'.",
+                       expected.GetArrayMaxOccurs().Value(), prop.GetClass().GetFullName(), prop.GetName().c_str());
+            }
+
+        return ECSqlStatus::Error;
+        }
+
+    return ECSqlStatus::Success;
+    }
+
+END_BENTLEY_SQLITE_EC_NAMESPACE

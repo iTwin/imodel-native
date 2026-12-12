@@ -137,6 +137,7 @@ struct QueryAdaptorCache final {
             uint32_t m_maxEntries;
             uint32_t m_maxCursors;
             std::chrono::seconds m_cursorIdleTimeout;
+            uint64_t m_syncedConfigGeneration = 0;
             bool m_hasAttachedData = false;
     public:
         QueryAdaptorCache(CachedConnection& conn);
@@ -204,6 +205,8 @@ struct CachedConnection final : std::enable_shared_from_this<CachedConnection> {
         ConnectionCache& m_cache;
         ECDb m_db;
         recursive_mutex_t m_mutexReq;
+        mutex_t m_stepMutex;
+        bool m_stepping = false;
         std::unique_ptr<RunnableRequestBase> m_request;
         std::vector<std::string> m_pendingRestarts;
         // Owned routing metadata may be inspected while the worker mutates its statement cache.
@@ -211,6 +214,7 @@ struct CachedConnection final : std::enable_shared_from_this<CachedConnection> {
         bool m_clearCursorsOnCompletion = false;
         uint16_t m_id;
         uint64_t m_dataVersion = 0;
+        uint64_t m_syncedConfigGeneration = 0;
         QueryAdaptorCache m_adaptorCache;
         QueryRetryHandler::Ptr m_retryHandler;
         void UpdateSqlFunctions(ConnectionAction);
@@ -227,10 +231,14 @@ struct CachedConnection final : std::enable_shared_from_this<CachedConnection> {
         QueryAdaptorCache const& GetAdaptorCache() const { return m_adaptorCache; }
         QueryAdaptorCache& GetAdaptorCacheR() { return m_adaptorCache; }
         ~CachedConnection();
-        void SyncAttachDbs();
+        void SyncAttachDbs(std::vector<AttachFileInfo> const* preloadedPrimaryAttachDbs = nullptr);
         ECDB_EXPORT void Execute(std::function<void(QueryAdaptorCache&,RunnableRequestBase&)>, std::unique_ptr<RunnableRequestBase>, std::unique_ptr<RunnableRequestBase>* completedRequest = nullptr);
         void Reset(bool detachDbs);
         void InterruptIf(std::function<bool(RunnableRequestBase const&)>,bool cancel);
+        void SetStepping(bool stepping);
+        void InterruptDb();
+        uint64_t GetSyncedConfigGeneration() const { return m_syncedConfigGeneration; }
+        void SetSyncedConfigGeneration(uint64_t gen) { m_syncedConfigGeneration = gen; }
         bool IsSync() const { return m_id == 0; }
         ECDb const& GetPrimaryDb() const;
         ECDb const& GetDb() const {return m_db; }
@@ -268,6 +276,7 @@ struct ConnectionCache final {
         bool m_observerOpenFailed = false;
         ECDb const& m_primaryDb;
         recursive_mutex_t m_mutex;
+        recursive_mutex_t m_primaryQueryMutex;
         uint32_t m_poolSize;
         uint64_t m_primaryAttachFileHash = 0;
         uint32_t m_primaryDataVersion = 0; // guarded by m_versionMutex
@@ -282,6 +291,7 @@ struct ConnectionCache final {
         // Only read-only, worker-only managers may auto-shutdown. Blocks primary use atomically with that decision.
         ECDB_EXPORT bool TryBlockPrimaryConnectionForShutdown();
         ECDb const& GetPrimaryDb() const { return m_primaryDb; }
+        recursive_mutex_t& GetPrimaryQueryMutex() { return m_primaryQueryMutex; }
         ECDB_EXPORT std::shared_ptr<CachedConnection> GetConnection(RunnableRequestBase&);
         ECDB_EXPORT CachedConnection* TryGetSyncConnection();
         // Lazily creates and returns the shared schema-source connection, or nullptr if it cannot be
@@ -309,7 +319,7 @@ struct RunnableRequestBase {
         std::chrono::time_point<std::chrono::steady_clock> m_submittedOn;
         RunnableRequestQueue& m_queue;
         QueryQuota m_quota;
-        std::atomic_bool m_cancelled;
+        std::shared_ptr<std::atomic_bool> m_cancelled;
         uint32_t m_executorId;
         uint32_t m_connId;
         std::atomic_bool m_interrupted;
@@ -330,7 +340,7 @@ struct RunnableRequestBase {
         }
         RunnableRequestBase(RunnableRequestQueue& queue, QueryRequest::Ptr request, QueryQuota quota, uint32_t id)
             :m_queue(queue), m_request(std::move(request)), m_id(id), m_isCompleted(false),m_dequeuedOn(0s),m_isDequeued(false), m_interrupted(false),
-             m_quota(quota), m_submittedOn(std::chrono::steady_clock::now()), m_cancelled(false), m_executorId(0), m_connId(0),m_prepareTime(0){}
+             m_quota(quota), m_submittedOn(std::chrono::steady_clock::now()), m_cancelled(std::make_shared<std::atomic_bool>(false)), m_executorId(0), m_connId(0),m_prepareTime(0){}
         virtual ~RunnableRequestBase(){}
         QueryRequest const& GetRequest() const {return *m_request;}
         uint32_t GetId() const {return m_id; }
@@ -353,9 +363,10 @@ struct RunnableRequestBase {
         bool IsCompleted() const {return m_isCompleted.load(); }
         RunnableRequestQueue& GetQueue() { return m_queue;}
         bool IsInterrupted() const { return m_interrupted; }
-        void Cancel() { m_cancelled.store(true); }
+        void Cancel() { m_cancelled->store(true, std::memory_order_release); }
         bool IsReady() const { return GetTotalTime() >= m_request->GetDelay(); }
-        bool IsCancelled () const {return m_cancelled.load(); }
+        bool IsCancelled () const {return m_cancelled->load(std::memory_order_acquire); }
+        std::shared_ptr<std::atomic_bool> GetCancelFlag() const { return m_cancelled; }
         bool IsTimeExceeded() const { return m_quota.MaxTimeAllowed() == 0s ? false : GetTotalTime() >  std::chrono::duration_cast<std::chrono::milliseconds>(m_quota.MaxTimeAllowed());}
         bool IsMemoryExceeded(std::string const& result) const { return m_quota.MaxMemoryAllowed() == 0 ? false : result.size() > m_quota.MaxMemoryAllowed(); }
         bool IsTimeOrMemoryExceeded(std::string const& result) const { return IsTimeExceeded() || IsMemoryExceeded(result);}
@@ -388,7 +399,7 @@ struct RunnableRequestWithPromise final : RunnableRequestBase  {
     public:
         RunnableRequestWithPromise(RunnableRequestQueue& queue, QueryRequest::Ptr request, QueryQuota quota, uint32_t id): RunnableRequestBase(queue, std::move(request), quota, id){}
         virtual ~RunnableRequestWithPromise(){}
-        ECDB_EXPORT QueryResponse::Future GetFuture();
+        ECDB_EXPORT QueryResponse::Future GetFuture(ConnectionCache* conns = nullptr);
 };
 
 //=======================================================================================
@@ -440,7 +451,7 @@ struct RunnableRequestQueue final {
     public:
         ECDB_EXPORT explicit RunnableRequestQueue(ECDbCR ecdb);
         ~RunnableRequestQueue() { Stop();}
-        bool CancelRequest(uint32_t id);
+        bool CancelRequest(uint32_t id, ConnectionCache* conns = nullptr);
         ECDbCR GetECDb() const { return m_ecdb; }
         void RemoveIf (std::function<bool(RunnableRequestBase&)> predicate);
         State GetState() const { return m_state.load(); }

@@ -117,7 +117,7 @@ struct EntryFilter
 struct GeometryStreamCursorReader : NonCopyableClass
 {
 private:
-    DgnDbR                         m_db;
+    BeSQLite::EC::ECDbR            m_db;
     BeSQLite::SnappyFromMemory     m_snappy;
 
     // Cursor-owned non-cached raw SQLite statements (lazily prepared on first use).
@@ -201,13 +201,13 @@ private:
 
 public:
     explicit GeometryStreamCursorReader(
-        DgnDbR db,
+        BeSQLite::EC::ECDbR db,
         std::shared_ptr<SharedNonIndexedSpatialCache> sharedNonIndexedCache = nullptr)
         : m_db(db), m_sharedNonIndexedCache(std::move(sharedNonIndexedCache))
         {}
     ~GeometryStreamCursorReader() {Reset();}
 
-    DgnDbR GetDb() const {return m_db;}
+    BeSQLite::EC::ECDbR GetDb() const {return m_db;}
 
     //! Clear all statements and transient cursor caches.
     void Reset();

@@ -7,6 +7,13 @@ This document including important changes to syntax or file format.
 | Profile | `4.0.0.5` |
 | ECSQL   | `2.0.4.2` |
 
+## `12/12/2026`: ConcurrentQuery extension hooks, dynamic `ECSqlConfig` sync, CTE `ECSQLOPTIONS` inheritance, and active-step interrupt/timeout handling
+* `ConcurrentQueryMgr::RegisterExtensionHooks` now lets higher layers (such as `iModelPlatform`'s `GeomVLib` spatial queries) register keyed per-connection initialization hooks (`Worker`, `SchemaSource`, `Observer`) and RAII worker-thread contexts without layering violations or duplicate registrations across schema imports.
+* `ECSqlConfig` is now synchronized across threads with a monotonic generation counter; `QueryAdaptorCache` tracks the synced generation, propagates dynamic settings from the primary `ECDb` to worker and schema-source connections, invalidates cached statements when primary config changes, and prevents experimental primary-DB SQL functions from leaking ungated onto workers.
+* `OptionsExp::FindLocalOrInheritedOption` now inherits statement-level `ECSQLOPTIONS` (such as `ENABLE_EXPERIMENTAL_FEATURES`) from an enclosing `CommonTableExp`'s main `SELECT` (including ConcurrentQuery's single-subquery pagination wrapper) into CTE blocks unless overridden locally.
+* `ConcurrentQueryMgr` now interrupts active worker steps via `sqlite3_interrupt` on both cancellation and `QueryMonitor` time-limit checks (guarded by `StepScope`), clears any residual SQLite interrupt flag before worker `Savepoint` release, preserves `QueryResponse::Status::Partial` on time-limit interruption, reads SQLite step errors from the primary connection on `usePrimaryConn` requests (with `m_primaryQueryMutex` guarding concurrent attachment polls), and isolates primary `ECDb` SQL-function/hook lookups onto dedicated leaf mutexes to avoid `Shutdown` deadlocks.
+* Profile and ECSql versions are unchanged.
+
 ## `12/09/2026`: Schema upgrade fixes for read-only shared-column property deletion, custom-attribute schema references, and foreign-key class-deletion diagnostics
 * `SchemaWriter::DeleteProperty` now passes `ECSQLOPTIONS ReadonlyPropertiesAreUpdatable` when nulling shared-column values so deleting a read-only `ECProperty` mapped to a shared column succeeds.
 * `SchemaWriter::DeleteInstances` now reports a foreign-key-specific `ECDb_0382` error when deleting an `ECClass` fails with `BE_SQLITE_CONSTRAINT_FOREIGNKEY`.

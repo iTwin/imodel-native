@@ -4,10 +4,12 @@
 *--------------------------------------------------------------------------------------------*/
 
 #include "../TestFixture/DgnDbTestFixtures.h"
+#include <ECDb/ConcurrentQueryManager.h>
 #include <GeomSerialization/GeomSerializationApi.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 USING_NAMESPACE_BENTLEY_DGN
 USING_NAMESPACE_BENTLEY_SQLITE
@@ -2325,5 +2327,187 @@ TEST_F(GeometryQueryTests, PerformanceAndParserReviewFixes)
         "SELECT ST_AsText(?) FROM BisCore.Subject LIMIT 1 ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
     check.BindBlob(1, tampered.data(), static_cast<int>(tampered.size()), IECSqlBinder::MakeCopy::Yes);
     EXPECT_EQ(BE_SQLITE_ERROR, check.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// End-to-end ConcurrentQuery worker execution for GeomVLib, ST_*, and iModel_* queries:
+// opt-in gating, CTE ECSQLOPTIONS inheritance, dynamic PRAGMA invalidation, multi-worker
+// concurrency, and read-only DgnDb execution (frontend RPC backend path).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, ConcurrentQueryWorkerEndToEndAndMultiThread)
+    {
+    SetupSeedProject();
+
+    PhysicalModelPtr model = DgnDbTestUtils::InsertPhysicalModel(*m_db, "CQGeomModel");
+    ASSERT_TRUE(model.IsValid());
+    DgnCategoryId catId = InsertCategory("CQGeomCategory");
+    ASSERT_TRUE(catId.IsValid());
+
+    DgnElementId boxSmall = InsertSolidBox(*model, catId, DPoint3d::From(1.0, 1.0, 1.0), DPoint3d::From(2.0, 2.0, 2.0));
+    DgnElementId boxLarge = InsertSolidBox(*model, catId, DPoint3d::From(10.0, 10.0, 2.0), DPoint3d::From(4.0, 4.0, 4.0));
+    DgnElementId meshBox = InsertPolyfaceBox(*model, catId, DPoint3d::From(20.0, 0.0, 1.0), DPoint3d::From(2.0, 2.0, 2.0), true);
+    DgnElementId lineId = InsertLineElement(*model, catId, DPoint3d::From(0.0, 0.0, 0.0), DPoint3d::From(5.0, 0.0, 0.0));
+    ASSERT_TRUE(boxSmall.IsValid() && boxLarge.IsValid() && meshBox.IsValid() && lineId.IsValid());
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+
+    auto runWorker = [](DgnDbR db, Utf8CP ecsql, ECSqlParams params = ECSqlParams()) -> QueryResponse::Ptr
+        {
+        QueryResponse::Ptr response;
+        ConcurrentQueryMgr::WithInstance(db, [&](ConcurrentQueryMgr& mgr)
+            {
+            auto req = ECSqlRequest::MakeRequest(ecsql, params);
+            req->SetUsePrimaryConnection(false);
+            response = mgr.Enqueue(std::move(req)).Get();
+            });
+        return response;
+        };
+
+    // 1. Experimental gate enforced on worker connections by default.
+    {
+    auto r = runWorker(*m_db, "SELECT ElementId FROM GeomVLib.ElementGeometry(?)", ECSqlParams().BindId(1, boxSmall));
+    EXPECT_EQ(QueryResponse::Status::Error_ECSql_PreparedFailed, r->GetStatus()) << r->GetError();
+
+    auto rFn = runWorker(*m_db, "SELECT ST_AsText(ST_GeomFromText('POINT(1 2)')) FROM BisCore.Subject LIMIT 1");
+    EXPECT_EQ(QueryResponse::Status::Error_ECSql_PreparedFailed, rFn->GetStatus()) << rFn->GetError();
+    }
+
+    // 2. WITH CTE + ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES executes on worker thread.
+    {
+    Utf8CP const cteSql =
+        "WITH g AS (SELECT ElementId, Geometry FROM GeomVLib.ElementGeometry(?)) "
+        "SELECT g.ElementId, iModel_volume(g.Geometry), iModel_surface_area(g.Geometry), ST_AsText(iModel_footprint(g.Geometry)) "
+        "FROM g ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES";
+    auto r = runWorker(*m_db, cteSql, ECSqlParams().BindId(1, boxSmall));
+    ASSERT_EQ(QueryResponse::Status::Done, r->GetStatus()) << r->GetError();
+    BeJsDocument rows(r->GetAsConst<ECSqlResponse>().asJsonString());
+    ASSERT_EQ(1u, rows.size());
+    EXPECT_NEAR(8.0, rows[0][1].asDouble(), 1e-6);
+    EXPECT_NEAR(24.0, rows[0][2].asDouble(), 1e-6);
+    EXPECT_FALSE(rows[0][3].asString().empty());
+    }
+
+    // 3. Spatial index TVFs (Candidates3d, Nearest3d), GeometryEntries, and Capabilities on worker.
+    {
+    auto rCand = runWorker(*m_db,
+        "SELECT ElementId FROM GeomVLib.Candidates3d(iModel_bbox(0, 0, 0, 3, 3, 3), 0.0) "
+        "ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES");
+    ASSERT_EQ(QueryResponse::Status::Done, rCand->GetStatus()) << rCand->GetError();
+    BeJsDocument rows(rCand->GetAsConst<ECSqlResponse>().asJsonString());
+    EXPECT_GE(rows.size(), 1u);
+
+    auto rNear = runWorker(*m_db,
+        "SELECT n.ElementId, n.Distance FROM GeomVLib.ElementGeometry(?) g, "
+        "GeomVLib.Nearest3d(iModel_in_frame(ST_GeomFromText('POINT Z(1 1 1)'), g.FrameId), 2, NULL, ?, 0.01) n "
+        "ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES",
+        ECSqlParams().BindId(1, boxSmall).BindId(2, model->GetModelId()));
+    ASSERT_EQ(QueryResponse::Status::Done, rNear->GetStatus()) << rNear->GetError();
+    BeJsDocument nearRows(rNear->GetAsConst<ECSqlResponse>().asJsonString());
+    ASSERT_EQ(2u, nearRows.size());
+    EXPECT_NEAR(0.0, nearRows[0][1].asDouble(), 1e-6);
+
+    auto rEntries = runWorker(*m_db,
+        "SELECT EntryPath, NativeType, iModel_volume(Geometry) FROM GeomVLib.GeometryEntries(?) "
+        "ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES",
+        ECSqlParams().BindId(1, meshBox));
+    ASSERT_EQ(QueryResponse::Status::Done, rEntries->GetStatus()) << rEntries->GetError();
+    BeJsDocument entryRows(rEntries->GetAsConst<ECSqlResponse>().asJsonString());
+    ASSERT_EQ(1u, entryRows.size());
+    EXPECT_NEAR(8.0, entryRows[0][2].asDouble(), 1e-5);
+
+    auto rCaps = runWorker(*m_db,
+        "SELECT COUNT(*) FROM GeomVLib.Capabilities(NULL) ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES");
+    ASSERT_EQ(QueryResponse::Status::Done, rCaps->GetStatus()) << rCaps->GetError();
+    BeJsDocument capRows(rCaps->GetAsConst<ECSqlResponse>().asJsonString());
+    ASSERT_EQ(1u, capRows.size());
+    EXPECT_GT(capRows[0][0].asInt(), 25);
+    }
+
+    // 4. Primary PRAGMA experimental_features_enabled toggles worker access and invalidates cache.
+    {
+    {
+        ECSqlStatement pragmaOn;
+        ASSERT_EQ(ECSqlStatus::Success, pragmaOn.Prepare(*m_db, "PRAGMA experimental_features_enabled=true"));
+        ASSERT_EQ(BE_SQLITE_ROW, pragmaOn.Step());
+    }
+    auto rEnabled = runWorker(*m_db,
+        "SELECT iModel_volume(Geometry) FROM GeomVLib.ElementGeometry(?)",
+        ECSqlParams().BindId(1, boxLarge));
+    ASSERT_EQ(QueryResponse::Status::Done, rEnabled->GetStatus()) << rEnabled->GetError();
+    BeJsDocument rows(rEnabled->GetAsConst<ECSqlResponse>().asJsonString());
+    ASSERT_EQ(1u, rows.size());
+    EXPECT_NEAR(64.0, rows[0][0].asDouble(), 1e-6);
+
+    {
+        ECSqlStatement pragmaOff;
+        ASSERT_EQ(ECSqlStatus::Success, pragmaOff.Prepare(*m_db, "PRAGMA experimental_features_enabled=false"));
+        ASSERT_EQ(BE_SQLITE_ROW, pragmaOff.Step());
+    }
+    auto rDisabled = runWorker(*m_db,
+        "SELECT iModel_volume(Geometry) FROM GeomVLib.ElementGeometry(?)",
+        ECSqlParams().BindId(1, boxLarge));
+    EXPECT_EQ(QueryResponse::Status::Error_ECSql_PreparedFailed, rDisabled->GetStatus())
+        << "Disabling experimental features must invalidate cached worker statements";
+    }
+
+    // 5. Multi-worker concurrent execution (16 parallel requests).
+    ConcurrentQueryMgr::WithInstance(*m_db, [&](ConcurrentQueryMgr& mgr)
+        {
+        std::vector<QueryResponse::Future> futures;
+        futures.reserve(16);
+        for (int i = 0; i < 16; ++i)
+            {
+            DgnElementId const targetId = (i % 2 == 0) ? boxSmall : boxLarge;
+            auto params = ECSqlParams().BindId(1, targetId);
+            auto req = ECSqlRequest::MakeRequest(
+                "WITH g AS (SELECT Geometry FROM GeomVLib.ElementGeometry(?)) "
+                "SELECT iModel_volume(g.Geometry), iModel_surface_area(g.Geometry), "
+                "ST_Area(iModel_footprint(g.Geometry)) FROM g ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES",
+                params);
+            req->SetUsePrimaryConnection(false);
+            futures.push_back(mgr.Enqueue(std::move(req)));
+            }
+
+        for (int i = 0; i < 16; ++i)
+            {
+            auto r = futures[i].Get();
+            ASSERT_EQ(QueryResponse::Status::Done, r->GetStatus()) << "index " << i << ": " << r->GetError();
+            BeJsDocument rows(r->GetAsConst<ECSqlResponse>().asJsonString());
+            ASSERT_EQ(1u, rows.size());
+            double const expectedVol = (i % 2 == 0) ? 8.0 : 64.0;
+            double const expectedArea = (i % 2 == 0) ? 24.0 : 96.0;
+            double const expectedFootprintArea = (i % 2 == 0) ? 4.0 : 16.0;
+            EXPECT_NEAR(expectedVol, rows[0][0].asDouble(), 1e-6);
+            EXPECT_NEAR(expectedArea, rows[0][1].asDouble(), 1e-6);
+            EXPECT_NEAR(expectedFootprintArea, rows[0][2].asDouble(), 1e-6);
+            }
+        });
+
+    ConcurrentQueryMgr::Shutdown(*m_db);
+
+    // 6. Read-only DgnDb (mirrors frontend IModelConnection.createQueryReader -> IModelReadRpcImpl).
+    {
+    BeFileName const dbPath(m_db->GetDbFileName());
+    m_db->CloseDb();
+    m_db = nullptr;
+
+    DbResult openStatus = BE_SQLITE_ERROR;
+    DgnDbPtr roDb = DgnDb::OpenIModelDb(&openStatus, dbPath, DgnDb::OpenParams(Db::OpenMode::Readonly));
+    ASSERT_EQ(BE_SQLITE_OK, openStatus);
+    ASSERT_TRUE(roDb.IsValid());
+
+    auto r = runWorker(*roDb,
+        "SELECT iModel_volume(Geometry), iModel_surface_area(Geometry) FROM GeomVLib.ElementGeometry(?) "
+        "ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES",
+        ECSqlParams().BindId(1, boxSmall));
+    ASSERT_EQ(QueryResponse::Status::Done, r->GetStatus()) << r->GetError();
+    BeJsDocument rows(r->GetAsConst<ECSqlResponse>().asJsonString());
+    ASSERT_EQ(1u, rows.size());
+    EXPECT_NEAR(8.0, rows[0][0].asDouble(), 1e-6);
+    EXPECT_NEAR(24.0, rows[0][1].asDouble(), 1e-6);
+
+    ConcurrentQueryMgr::Shutdown(*roDb);
+    roDb->CloseDb();
     }
     }

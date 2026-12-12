@@ -26,8 +26,12 @@ struct CapabilityEntry
 bvector<CapabilityEntry> const& GetCapabilities();
 
 //! Register all geometry query scalar functions, R-tree match functions, GeomVLib virtual tables,
-//! and experimental ECSQL gates on the primary DgnDb connection.
-void RegisterGeometryQueryExtensions(DgnDbR db);
+//! and experimental ECSQL gates on an ECDb connection (primary DgnDb or ConcurrentQuery secondary connection).
+void RegisterGeometryQueryExtensions(BeSQLite::EC::ECDbR db);
+
+//! Register ConcurrentQuery extension hooks on the primary DgnDb so secondary worker/schema connections
+//! receive geometry query extensions and worker threads safely manage Parasolid error handling.
+void RegisterGeometryQueryConcurrentQueryHooks(BeSQLite::EC::ECDbR primaryDb);
 
 } // namespace GeometryQuery
 

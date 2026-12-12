@@ -7,11 +7,55 @@
 #include <DgnPlatform/DgnPlatform.h>
 #include <DgnPlatform/ElementGeometry.h>
 #include <GeomSerialization/GeomLibsFlatBufferApi.h>
+#include <cstring>
 #include <functional>
 
 BEGIN_BENTLEY_DGN_NAMESPACE
 
 namespace GeometryQuery {
+
+//=======================================================================================
+// 128-bit dual-lane FNV/Murmur-style hash & canonical double-bit helper for thread-local
+// geometry LRU caches (always paired with exact key equality comparison).
+//=======================================================================================
+struct Hash128
+{
+    uint64_t m_h1 = 14695981039346656037ull;
+    uint64_t m_h2 = 0x9e3779b97f4a7c15ull;
+
+    void MixBytes(void const* data, size_t len)
+        {
+        Byte const* p = static_cast<Byte const*>(data);
+        size_t i = 0;
+        for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t))
+            {
+            uint64_t word = 0;
+            std::memcpy(&word, p + i, sizeof(uint64_t));
+            m_h1 = (m_h1 ^ word) * 1099511628211ull;
+            m_h2 = (m_h2 ^ (word + 0x517cc1b727220a95ull)) * 0xbf58476d1ce4e5b9ull;
+            }
+        for (; i < len; ++i)
+            {
+            m_h1 = (m_h1 ^ static_cast<uint64_t>(p[i])) * 1099511628211ull;
+            m_h2 = (m_h2 ^ static_cast<uint64_t>(p[i])) * 0x94d049bb133111ebull;
+            }
+        m_h1 ^= static_cast<uint64_t>(len);
+        m_h2 ^= (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ull);
+        }
+
+    void MixUInt64(uint64_t v)
+        {
+        MixBytes(&v, sizeof(v));
+        }
+};
+
+inline uint64_t CanonicalDoubleBits(double v)
+    {
+    double const norm = (v == 0.0) ? 0.0 : v;
+    uint64_t bits = 0;
+    std::memcpy(&bits, &norm, sizeof(bits));
+    return bits;
+    }
 
 // Explicit resource caps for primary-connection work bounding.
 static constexpr size_t kMaxSerializedValueBytes     = 64u * 1024u * 1024u;

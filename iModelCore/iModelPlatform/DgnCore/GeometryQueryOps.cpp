@@ -7,9 +7,11 @@
 #include <Geom/capi/polygon3d_capi.h>
 #include <Vu/VuApi.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -909,7 +911,15 @@ static bool FacetBRepAtLocalOrigin(
 
     auto facetOnce = [&](IFacetOptionsCR curOpts) -> PolyfaceHeaderPtr
         {
-        PolyfaceHeaderPtr m = T_HOST.GetBRepGeometryAdmin()._FacetEntity(entity, curOpts);
+        PolyfaceHeaderPtr m;
+        try
+            {
+            m = T_HOST.GetBRepGeometryAdmin()._FacetEntity(entity, curOpts);
+            }
+        catch (std::exception const&)
+            {
+            return nullptr;
+            }
         if (!m.IsValid())
             return nullptr;
         if (attemptCompressIfUnclosed && isSolid)
@@ -1823,6 +1833,55 @@ static bool ComputeSolidPairDistance(
     return true;
     }
 
+// Per-ConcurrentQuery-worker RAII slot for the read-only Parasolid worker thread error handler.
+// Null on the main thread (PlatformLib forbids creating a worker error handler on the main thread)
+// and lazily initialized on the first BRep op on a worker so non-BRep queries pay zero overhead.
+// NOTE: A cleaner long-term solution in imodel-native-internal would provide self-guarded worker
+// marks/partitions if mutable BRep operations are ever needed on query workers.
+struct GeometryQueryWorkerBRepContext final
+{
+    RefCountedPtr<IRefCounted> m_errorHandler;
+
+    static GeometryQueryWorkerBRepContext*& CurrentSlot()
+        {
+        thread_local GeometryQueryWorkerBRepContext* s_current = nullptr;
+        return s_current;
+        }
+
+    GeometryQueryWorkerBRepContext()
+        {
+        BeAssert(CurrentSlot() == nullptr);
+        CurrentSlot() = this;
+        }
+
+    ~GeometryQueryWorkerBRepContext()
+        {
+        m_errorHandler = nullptr;
+        CurrentSlot() = nullptr;
+        }
+
+    void EnsureInitialized()
+        {
+        if (m_errorHandler.IsValid())
+            return;
+        if (T_HOST.GetBRepGeometryAdmin()._IsSessionStarted())
+            m_errorHandler = T_HOST.GetBRepGeometryAdmin()._CreateWorkerThreadErrorHandler();
+        }
+};
+
+static void EnsureWorkerBRepErrorHandler()
+    {
+    if (auto* ctx = GeometryQueryWorkerBRepContext::CurrentSlot())
+        ctx->EnsureInitialized();
+    }
+
+static Transform ComputeBRepTotalTransform(ResolvedEntryRef const& ref)
+    {
+    return ref.m_isPart
+        ? Transform::FromProduct(ref.m_transform, ref.m_entry->m_source->m_transform)
+        : ref.m_entry->m_source->m_transform;
+    }
+
 static bool RestoreBRepForEntry(ResolvedEntryRef const& ref, IBRepEntityPtr& outEntity, Utf8StringR err)
     {
     auto const& payload = ref.m_entry->m_source->m_payload;
@@ -1831,21 +1890,344 @@ static bool RestoreBRepForEntry(ResolvedEntryRef const& ref, IBRepEntityPtr& out
         err = "Empty BRep payload.";
         return false;
         }
-    outEntity = GeometryStreamIO::Reader::ReadBRepEntity(payload.data(), payload.size());
+    try
+        {
+        EnsureWorkerBRepErrorHandler();
+        outEntity = GeometryStreamIO::Reader::ReadBRepEntity(payload.data(), payload.size());
+        EnsureWorkerBRepErrorHandler();
+        }
+    catch (std::exception const& ex)
+        {
+        err.Sprintf("BRep geometry kernel failed while restoring BRepEntity: %s", ex.what());
+        return false;
+        }
     if (!outEntity.IsValid())
         {
         err = "BRep geometry kernel is unavailable or failed to restore BRepEntity on this host.";
         return false;
         }
-    Transform totalXform = ref.m_isPart
-        ? Transform::FromProduct(ref.m_transform, ref.m_entry->m_source->m_transform)
-        : ref.m_entry->m_source->m_transform;
+    Transform totalXform = ComputeBRepTotalTransform(ref);
     if (!totalXform.IsIdentity())
         outEntity->PreMultiplyEntityTransformInPlace(totalXform);
     return true;
     }
 
+struct BRepMassProperties
+{
+    IBRepEntity::EntityType m_entityType        = IBRepEntity::EntityType::Invalid;
+    bool                    m_hasSolidMassProps = false;
+    double                  m_solidVolume       = 0.0;
+    double                  m_solidArea         = 0.0;
+    bool                    m_hasSheetArea      = false;
+    double                  m_sheetArea         = 0.0;
+};
+
+enum class BRepPropRequest : uint8_t
+{
+    EntityTypeOnly = 0, // iModel_is_solid(..., 'any')
+    SolidMassProps = 1, // iModel_is_solid(..., 'volume') and iModel_volume(...)
+    SurfaceArea    = 2, // iModel_surface_area(...) (Solid via _GetVolumeProperties, Sheet via _GetAreaProperties)
+};
+
+// Bounded thread_local LRU cache of BRep entity classification & exact mass properties keyed by
+// (exact serialized BRep payload, exact normalized 3x4 world transform). Avoids restoring and
+// calling Parasolid _GetVolumeProperties 3x per row for queries combining iModel_is_solid,
+// iModel_volume, and iModel_surface_area without retaining any live kernel handles.
+class BRepPropertiesLruCache
+{
+public:
+    static constexpr size_t kMaxEntries    = 32;
+    static constexpr size_t kMaxItemBytes  = 2u * 1024u * 1024u;
+    static constexpr size_t kMaxTotalBytes = 8u * 1024u * 1024u;
+
+    using TransformBits = std::array<uint64_t, 12>;
+
+    static bool TryBuildKey(TransformCR xform, bvector<Byte> const& payload, TransformBits& outBits, Hash128& outHash)
+        {
+        if (payload.empty() || payload.size() > kMaxItemBytes)
+            return false;
+        size_t k = 0;
+        for (int r = 0; r < 3; ++r)
+            {
+            for (int c = 0; c < 4; ++c)
+                {
+                double const v = xform.form3d[r][c];
+                if (!std::isfinite(v))
+                    return false;
+                outBits[k++] = CanonicalDoubleBits(v);
+                }
+            }
+        outHash = Hash128();
+        outHash.MixBytes(outBits.data(), sizeof(outBits));
+        outHash.MixBytes(payload.data(), payload.size());
+        return true;
+        }
+
+    BRepMassProperties* Lookup(bvector<Byte> const& payload, TransformBits const& xformBits, Hash128 const& hash)
+        {
+        auto bucketIt = m_buckets.find(hash.m_h1);
+        if (bucketIt == m_buckets.end())
+            return nullptr;
+        for (auto const& listIt : bucketIt->second)
+            {
+            if (listIt->m_h2 == hash.m_h2
+                && listIt->m_xformBits == xformBits
+                && listIt->m_payload.size() == payload.size()
+                && std::memcmp(listIt->m_payload.data(), payload.data(), payload.size()) == 0)
+                {
+                m_lru.splice(m_lru.begin(), m_lru, listIt);
+                return &listIt->m_props;
+                }
+            }
+        return nullptr;
+        }
+
+    void Upsert(bvector<Byte> const& payload, TransformBits const& xformBits, Hash128 const& hash, BRepMassProperties const& props)
+        {
+        if (BRepMassProperties* existing = Lookup(payload, xformBits, hash))
+            {
+            existing->m_entityType = props.m_entityType;
+            if (props.m_hasSolidMassProps)
+                {
+                existing->m_hasSolidMassProps = true;
+                existing->m_solidVolume = props.m_solidVolume;
+                existing->m_solidArea = props.m_solidArea;
+                }
+            if (props.m_hasSheetArea)
+                {
+                existing->m_hasSheetArea = true;
+                existing->m_sheetArea = props.m_sheetArea;
+                }
+            return;
+            }
+
+        size_t const weight = payload.size() + sizeof(Node);
+        if (payload.empty() || payload.size() > kMaxItemBytes || weight > kMaxTotalBytes)
+            return;
+
+        while (!m_lru.empty() && (m_lru.size() >= kMaxEntries || m_totalBytes + weight > kMaxTotalBytes))
+            EvictBack();
+
+        Node node;
+        node.m_h1 = hash.m_h1;
+        node.m_h2 = hash.m_h2;
+        node.m_xformBits = xformBits;
+        node.m_payload = payload;
+        node.m_props = props;
+        node.m_weight = weight;
+        m_lru.push_front(std::move(node));
+        m_buckets[hash.m_h1].push_back(m_lru.begin());
+        m_totalBytes += weight;
+        }
+
+private:
+    struct Node
+        {
+        uint64_t           m_h1 = 0;
+        uint64_t           m_h2 = 0;
+        TransformBits      m_xformBits = {};
+        bvector<Byte>      m_payload;
+        BRepMassProperties m_props;
+        size_t             m_weight = 0;
+        };
+    using ListType = std::list<Node>;
+    using ListIt   = ListType::iterator;
+
+    void EvictBack()
+        {
+        ListIt victim = std::prev(m_lru.end());
+        uint64_t const h1 = victim->m_h1;
+        size_t const weight = victim->m_weight;
+        auto bucketIt = m_buckets.find(h1);
+        if (bucketIt != m_buckets.end())
+            {
+            auto& vec = bucketIt->second;
+            for (size_t i = 0; i < vec.size(); ++i)
+                {
+                if (vec[i] == victim)
+                    {
+                    vec[i] = vec.back();
+                    vec.pop_back();
+                    break;
+                    }
+                }
+            if (vec.empty())
+                m_buckets.erase(bucketIt);
+            }
+        m_totalBytes = (m_totalBytes >= weight) ? (m_totalBytes - weight) : 0;
+        m_lru.erase(victim);
+        }
+
+    ListType                                      m_lru;
+    std::unordered_map<uint64_t, bvector<ListIt>> m_buckets;
+    size_t                                        m_totalBytes = 0;
+};
+
+static BRepPropertiesLruCache& GetThreadBRepPropertiesCache()
+    {
+    static thread_local BRepPropertiesLruCache s_cache;
+    return s_cache;
+    }
+
+static bool BRepPropsSatisfyRequest(BRepMassProperties const& props, BRepPropRequest req)
+    {
+    switch (req)
+        {
+        case BRepPropRequest::EntityTypeOnly:
+            return true;
+        case BRepPropRequest::SolidMassProps:
+            return props.m_entityType != IBRepEntity::EntityType::Solid || props.m_hasSolidMassProps;
+        case BRepPropRequest::SurfaceArea:
+            if (props.m_entityType == IBRepEntity::EntityType::Solid)
+                return props.m_hasSolidMassProps;
+            if (props.m_entityType == IBRepEntity::EntityType::Sheet)
+                return props.m_hasSheetArea;
+            return true;
+        }
+    return false;
+    }
+
+static bool GetOrComputeBRepProperties(
+    ResolvedEntryRef const& ref,
+    BRepPropRequest req,
+    BRepMassProperties& outProps,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outProps = BRepMassProperties();
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+
+    auto const& payload = ref.m_entry->m_source->m_payload;
+    if (payload.empty())
+        {
+        err = "Empty BRep payload.";
+        return false;
+        }
+
+    Transform const totalXform = ComputeBRepTotalTransform(ref);
+    BRepPropertiesLruCache::TransformBits xformBits = {};
+    Hash128 hash;
+    bool const cacheable = BRepPropertiesLruCache::TryBuildKey(totalXform, payload, xformBits, hash);
+    if (cacheable)
+        {
+        if (BRepMassProperties* cached = GetThreadBRepPropertiesCache().Lookup(payload, xformBits, hash))
+            {
+            if (BRepPropsSatisfyRequest(*cached, req))
+                {
+                outProps = *cached;
+                return true;
+                }
+            }
+        }
+
+    IBRepEntityPtr entity;
+    if (!RestoreBRepForEntry(ref, entity, err))
+        return false;
+
+    auto const entityType = entity->GetEntityType();
+    outProps.m_entityType = entityType;
+
+    if (req == BRepPropRequest::EntityTypeOnly)
+        {
+        if (cacheable)
+            GetThreadBRepPropertiesCache().Upsert(payload, xformBits, hash, outProps);
+        return true;
+        }
+
+    if (req == BRepPropRequest::SolidMassProps)
+        {
+        if (entityType != IBRepEntity::EntityType::Solid)
+            {
+            if (cacheable)
+                GetThreadBRepPropertiesCache().Upsert(payload, xformBits, hash, outProps);
+            return true;
+            }
+        if (!CheckInterrupt(isInterrupted, err))
+            return false;
+        double volume = 0.0, area = 0.0, iXY = 0.0, iXZ = 0.0, iYZ = 0.0;
+        DPoint3d centroid, moments;
+        try
+            {
+            if (SUCCESS != T_HOST.GetBRepGeometryAdmin()._GetVolumeProperties(*entity, volume, area, centroid, moments, iXY, iXZ, iYZ, 1.0e-6)
+                || !std::isfinite(volume) || !std::isfinite(area))
+                {
+                err = "Host BRepGeometryAdmin failed to compute BRep volume properties.";
+                return false;
+                }
+            }
+        catch (std::exception const& ex)
+            {
+            err.Sprintf("BRep volume computation failed: %s", ex.what());
+            return false;
+            }
+        outProps.m_hasSolidMassProps = true;
+        outProps.m_solidVolume = std::fabs(volume);
+        outProps.m_solidArea = std::fabs(area);
+        if (cacheable)
+            GetThreadBRepPropertiesCache().Upsert(payload, xformBits, hash, outProps);
+        return true;
+        }
+
+    // BRepPropRequest::SurfaceArea
+    if (entityType != IBRepEntity::EntityType::Solid && entityType != IBRepEntity::EntityType::Sheet)
+        {
+        if (cacheable)
+            GetThreadBRepPropertiesCache().Upsert(payload, xformBits, hash, outProps);
+        return true;
+        }
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+    try
+        {
+        double area = 0.0, iXY = 0.0, iXZ = 0.0, iYZ = 0.0;
+        DPoint3d centroid, moments;
+        if (entityType == IBRepEntity::EntityType::Solid)
+            {
+            // Use _GetVolumeProperties for solids instead of _GetAreaProperties: Parasolid's
+            // _GetAreaProperties converts solids via ConvertSolidToSheet (global PK_MARK_create),
+            // which is not thread-safe on concurrent query workers, whereas _GetVolumeProperties
+            // evaluates exact surface area directly via read-only mass properties.
+            double volume = 0.0;
+            if (SUCCESS != T_HOST.GetBRepGeometryAdmin()._GetVolumeProperties(*entity, volume, area, centroid, moments, iXY, iXZ, iYZ, 1.0e-6)
+                || !std::isfinite(volume) || !std::isfinite(area))
+                {
+                err = "Host BRepGeometryAdmin failed to compute BRep solid surface area properties.";
+                return false;
+                }
+            outProps.m_hasSolidMassProps = true;
+            outProps.m_solidVolume = std::fabs(volume);
+            outProps.m_solidArea = std::fabs(area);
+            }
+        else
+            {
+            double perimeter = 0.0;
+            if (SUCCESS != T_HOST.GetBRepGeometryAdmin()._GetAreaProperties(*entity, area, perimeter, centroid, moments, iXY, iXZ, iYZ, 1.0e-6)
+                || !std::isfinite(area))
+                {
+                err = "Host BRepGeometryAdmin failed to compute BRep sheet surface area properties.";
+                return false;
+                }
+            outProps.m_hasSheetArea = true;
+            outProps.m_sheetArea = std::fabs(area);
+            }
+        }
+    catch (std::exception const& ex)
+        {
+        err.Sprintf("BRep surface area computation failed: %s", ex.what());
+        return false;
+        }
+    if (cacheable)
+        GetThreadBRepPropertiesCache().Upsert(payload, xformBits, hash, outProps);
+    return true;
+    }
+
 } // anonymous namespace
+
+std::shared_ptr<void> CreateGeometryQueryWorkerContext()
+    {
+    return std::make_shared<GeometryQueryWorkerBRepContext>();
+    }
 
 //=======================================================================================
 // Public Operations
@@ -3158,6 +3540,8 @@ bool ComputeFootprint(
             IBRepEntityPtr entity;
             if (!RestoreBRepForEntry(ref, entity, err))
                 return false;
+            if (!CheckInterrupt(isInterrupted, err))
+                return false;
             IFacetOptionsPtr opts = IFacetOptions::Create();
             opts->SetChordTolerance(effectiveTol);
             opts->SetMaxPerFace(3);
@@ -3535,6 +3919,8 @@ bool TessellateGeometry(
                 return false;
             IBRepEntityPtr entity;
             if (!RestoreBRepForEntry(ref, entity, err))
+                return false;
+            if (!CheckInterrupt(isInterrupted, err))
                 return false;
             IFacetOptionsPtr opts = createTriOpts(effectiveTol);
             if (!FacetBRepAtLocalOrigin(*entity, ref.m_worldBox, *opts, true, true, mesh))
@@ -4242,24 +4628,27 @@ bool NativeIsSolidMode(
             }
         else if (kind == EntryKind::BRepEntity)
             {
-            IBRepEntityPtr entity;
+            BRepMassProperties props;
             if (checkMode == SolidCheckMode::Volume)
                 {
                 Utf8String brepErr;
-                if (!RestoreBRepForEntry(ref, entity, brepErr))
+                if (!GetOrComputeBRepProperties(ref, BRepPropRequest::SolidMassProps, props, isInterrupted, brepErr))
+                    {
+                    if (isInterrupted && isInterrupted())
+                        {
+                        err = brepErr;
+                        return false;
+                        }
                     return true;
-                if (entity->GetEntityType() != IBRepEntity::EntityType::Solid)
-                    return true;
-                double volume = 0.0, area = 0.0, iXY = 0.0, iXZ = 0.0, iYZ = 0.0;
-                DPoint3d centroid, moments;
-                if (SUCCESS != T_HOST.GetBRepGeometryAdmin()._GetVolumeProperties(*entity, volume, area, centroid, moments, iXY, iXZ, iYZ, 1.0e-6))
+                    }
+                if (props.m_entityType != IBRepEntity::EntityType::Solid || !props.m_hasSolidMassProps)
                     return true;
                 }
             else
                 {
-                if (!RestoreBRepForEntry(ref, entity, err))
+                if (!GetOrComputeBRepProperties(ref, BRepPropRequest::EntityTypeOnly, props, isInterrupted, err))
                     return false;
-                if (entity->GetEntityType() != IBRepEntity::EntityType::Solid)
+                if (props.m_entityType != IBRepEntity::EntityType::Solid)
                     return true;
                 }
             }
@@ -4356,22 +4745,15 @@ bool NativeVolume(PreparedGeometry const& input, double& outVolume, InterruptChe
 
     if (kind == EntryKind::BRepEntity)
         {
-        IBRepEntityPtr entity;
-        if (!RestoreBRepForEntry(ref, entity, err))
+        BRepMassProperties props;
+        if (!GetOrComputeBRepProperties(ref, BRepPropRequest::SolidMassProps, props, isInterrupted, err))
             return false;
-        if (entity->GetEntityType() != IBRepEntity::EntityType::Solid)
+        if (props.m_entityType != IBRepEntity::EntityType::Solid || !props.m_hasSolidMassProps)
             {
             err = "iModel_volume rejected BRepEntity: entity is not a solid body.";
             return false;
             }
-        double volume = 0.0, area = 0.0, iXY = 0.0, iXZ = 0.0, iYZ = 0.0;
-        DPoint3d centroid, moments;
-        if (SUCCESS != T_HOST.GetBRepGeometryAdmin()._GetVolumeProperties(*entity, volume, area, centroid, moments, iXY, iXZ, iYZ, 1.0e-6))
-            {
-            err = "Host BRepGeometryAdmin failed to compute BRep volume properties.";
-            return false;
-            }
-        outVolume = std::fabs(volume);
+        outVolume = props.m_solidVolume;
         return true;
         }
 
@@ -4544,23 +4926,21 @@ bool NativeSurfaceArea(PreparedGeometry const& input, double& outArea, Interrupt
 
     if (kind == EntryKind::BRepEntity)
         {
-        IBRepEntityPtr entity;
-        if (!RestoreBRepForEntry(ref, entity, err))
+        BRepMassProperties props;
+        if (!GetOrComputeBRepProperties(ref, BRepPropRequest::SurfaceArea, props, isInterrupted, err))
             return false;
-        if (entity->GetEntityType() != IBRepEntity::EntityType::Solid && entity->GetEntityType() != IBRepEntity::EntityType::Sheet)
+        if (props.m_entityType == IBRepEntity::EntityType::Solid && props.m_hasSolidMassProps)
             {
-            err = "iModel_surface_area requires a BRep solid or sheet body.";
-            return false;
+            outArea = props.m_solidArea;
+            return true;
             }
-        double area = 0.0, perimeter = 0.0, iXY = 0.0, iXZ = 0.0, iYZ = 0.0;
-        DPoint3d centroid, moments;
-        if (SUCCESS != T_HOST.GetBRepGeometryAdmin()._GetAreaProperties(*entity, area, perimeter, centroid, moments, iXY, iXZ, iYZ, 1.0e-6))
+        if (props.m_entityType == IBRepEntity::EntityType::Sheet && props.m_hasSheetArea)
             {
-            err = "Host BRepGeometryAdmin failed to compute BRep surface area properties.";
-            return false;
+            outArea = props.m_sheetArea;
+            return true;
             }
-        outArea = std::fabs(area);
-        return true;
+        err = "iModel_surface_area requires a BRep solid or sheet body.";
+        return false;
         }
 
     err.Sprintf("iModel_surface_area requires a solid, mesh, B-spline surface, or closed region, got %s.", EntryKindToString(kind));
@@ -5309,6 +5689,8 @@ bool PrepareGeneral3dGeometry(
             IBRepEntityPtr entity;
             if (!RestoreBRepForEntry(ref, entity, err))
                 {
+                if (isInterrupted && isInterrupted())
+                    return false;
                 if (skipNonMathematical)
                     {
                     err.clear();
@@ -5316,6 +5698,8 @@ bool PrepareGeneral3dGeometry(
                     }
                 return false;
                 }
+            if (!CheckInterrupt(isInterrupted, err))
+                return false;
             IFacetOptionsPtr opts = createTriOpts(effectiveTol);
             PolyfaceHeaderPtr mesh;
             if (!FacetBRepAtLocalOrigin(*entity, ref.m_worldBox, *opts, true, true, mesh) || !mesh.IsValid() || mesh->GetPointCount() == 0)

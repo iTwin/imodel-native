@@ -852,6 +852,7 @@ void BisCoreDomain::_OnDgnDbOpened(DgnDbR db) const
         db.AddRTreeMatchFunction(*func);
 
     GeometryQuery::RegisterGeometryQueryExtensions(db);
+    GeometryQuery::RegisterGeometryQueryConcurrentQueryHooks(db);
     }
 
 #ifdef DOCUMENTATION_GENERATOR  // -- NB: This closing @}  closes the @addtogroup iModelSqlFunctions @{  at the top of the file

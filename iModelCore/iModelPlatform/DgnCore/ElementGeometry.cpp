@@ -2171,8 +2171,8 @@ bool GeometryStreamIO::Reader::Get(Operation const& egOp, GeometryParamsR elPara
                 {
                 DgnCategoryId categoryId = elParams.GetCategoryId(); // Preserve current category and reset to sub-category appearance...
 
-                if (!categoryId.IsValid())
-                    categoryId = DgnSubCategory::QueryCategoryId(m_db, subCategoryId);
+                if (!categoryId.IsValid() && nullptr != m_db)
+                    categoryId = DgnSubCategory::QueryCategoryId(*m_db, subCategoryId);
 
                 elParams = GeometryParams();
                 elParams.SetCategoryId(categoryId);
@@ -2693,7 +2693,10 @@ bool GeometryStreamIO::Reader::Get(Operation const& egOp, GeometricPrimitivePtr&
 
         case GeometryStreamIO::OpCode::TextString:
             {
-            TextStringPtr text = TextString::Create(m_db);
+            if (nullptr == m_db)
+                break;
+
+            TextStringPtr text = TextString::Create(*m_db);
             if (SUCCESS != TextStringPersistence::DecodeFromFlatBuf(*text, egOp.m_data, egOp.m_dataSize))
                 break;
 

@@ -12,6 +12,8 @@
 #include <list>
 #include <unordered_map>
 
+#include <ECDb/ConcurrentQueryManager.h>
+
 BEGIN_BENTLEY_DGN_NAMESPACE
 
 namespace GeometryQuery {
@@ -57,45 +59,6 @@ InterruptCheck MakeInterruptCheck(DbFunction::Context& ctx)
 // construction, and tessellation/footprint/OGC derivation across inner-loop rows with
 // zero lock contention, zero heap allocations on hits, and zero hash-collision risk.
 //=======================================================================================
-struct Hash128
-{
-    uint64_t m_h1 = 14695981039346656037ull;
-    uint64_t m_h2 = 0x9e3779b97f4a7c15ull;
-
-    void MixBytes(void const* data, size_t len)
-        {
-        Byte const* p = static_cast<Byte const*>(data);
-        size_t i = 0;
-        for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t))
-            {
-            uint64_t word = 0;
-            std::memcpy(&word, p + i, sizeof(uint64_t));
-            m_h1 = (m_h1 ^ word) * 1099511628211ull;
-            m_h2 = (m_h2 ^ (word + 0x517cc1b727220a95ull)) * 0xbf58476d1ce4e5b9ull;
-            }
-        for (; i < len; ++i)
-            {
-            m_h1 = (m_h1 ^ static_cast<uint64_t>(p[i])) * 1099511628211ull;
-            m_h2 = (m_h2 ^ static_cast<uint64_t>(p[i])) * 0x94d049bb133111ebull;
-            }
-        m_h1 ^= static_cast<uint64_t>(len);
-        m_h2 ^= (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ull);
-        }
-
-    void MixUInt64(uint64_t v)
-        {
-        MixBytes(&v, sizeof(v));
-        }
-};
-
-static uint64_t CanonicalDoubleBits(double v)
-    {
-    double const norm = (v == 0.0) ? 0.0 : v;
-    uint64_t bits = 0;
-    std::memcpy(&bits, &norm, sizeof(bits));
-    return bits;
-    }
-
 class PreparedGeometryLruCache
 {
 public:
@@ -1813,7 +1776,7 @@ bvector<CapabilityEntry> const& GetCapabilities()
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-void RegisterGeometryQueryExtensions(DgnDbR db)
+void RegisterGeometryQueryExtensions(BeSQLite::EC::ECDbR db)
     {
     static DbFunction* s_stFuncs[] =
         {
@@ -1892,6 +1855,26 @@ void RegisterGeometryQueryExtensions(DgnDbR db)
         ecsqlConfig.GetExperimentalVirtualSchemas().Add("GeomVLib");
     else
         LOG.errorv("One or more GeomVLib virtual table modules failed to register (DbResult=%d).", static_cast<int>(vtabRc));
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+void RegisterGeometryQueryConcurrentQueryHooks(BeSQLite::EC::ECDbR primaryDb)
+    {
+    BeSQLite::EC::ConcurrentQueryMgr::ExtensionHooks hooks;
+    hooks.m_key = "DgnPlatform.GeometryQuery";
+    hooks.m_onConnectionOpened = [](BeSQLite::EC::ECDbR conn, BeSQLite::EC::ConcurrentQueryMgr::ConnectionRole role)
+        {
+        if (role == BeSQLite::EC::ConcurrentQueryMgr::ConnectionRole::Observer)
+            return;
+        RegisterGeometryQueryExtensions(conn);
+        };
+    hooks.m_createWorkerContext = []() -> std::shared_ptr<void>
+        {
+        return CreateGeometryQueryWorkerContext();
+        };
+    BeSQLite::EC::ConcurrentQueryMgr::RegisterExtensionHooks(primaryDb, std::move(hooks));
     }
 
 } // namespace GeometryQuery

@@ -61,7 +61,7 @@ static bool FlattenTo2dZZero(IGeometryR geom)
     return geom.TryTransformInPlace(flatten);
     }
 
-static bool CaptureDbMutationStamp(DgnDbR db, DbMutationStamp& outStamp)
+static bool CaptureDbMutationStamp(BeSQLite::EC::ECDbR db, DbMutationStamp& outStamp)
     {
     uint32_t dataVersion = 0;
     if (db.GetFileDataVersion(dataVersion) != BE_SQLITE_OK)
@@ -974,7 +974,7 @@ bool GeometryStreamCursorReader::DecodeStreamBuffer(
     bool* outDeferredByBudget,
     EntryFilter const* entryFilter)
     {
-    GeometryStreamIO::Reader reader(m_db);
+    GeometryStreamIO::Reader reader(nullptr);
     // Always populate a valid category so Reader::Get(egOp, geomParams) never calls
     // DgnSubCategory::QueryCategoryId (which uses a cached ECSQL statement and risks deadlock).
     // For part-local streams (where categoryId is invalid) a sentinel ID suffices because we only
@@ -1486,7 +1486,7 @@ bool GeometryStreamCursorReader::ReadPartDefinition(
         void const* blob = m_partStmt.GetValueBlob(0);
         if (blob != nullptr && blobSize > 0)
             {
-            if (DgnDbStatus::Success != stream.ReadGeometryStream(m_snappy, m_db, blob, blobSize))
+            if (DgnDbStatus::Success != stream.ReadGeometryStream(m_snappy, blob, blobSize))
                 {
                 m_partStmt.Reset();
                 m_partStmt.ClearBindings();
@@ -1636,7 +1636,7 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
         }
 
     GeometryStream stream;
-    if (DgnDbStatus::Success != stream.ReadGeometryStream(m_snappy, m_db, blob, blobSize))
+    if (DgnDbStatus::Success != stream.ReadGeometryStream(m_snappy, blob, blobSize))
         {
         streamStmt->Reset();
         streamStmt->ClearBindings();
@@ -1657,7 +1657,7 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
         size_t partInstOps = 0;
         size_t scanned = 0;
         std::unordered_set<uint64_t> distinctPartIds;
-        GeometryStreamIO::Reader preReader(m_db);
+        GeometryStreamIO::Reader preReader(nullptr);
         GeometryStreamIO::Collection preScan(stream.GetData(), stream.GetSize());
         for (GeometryStreamIO::Operation const& op : preScan)
             {

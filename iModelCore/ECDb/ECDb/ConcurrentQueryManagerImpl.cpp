@@ -72,6 +72,18 @@ std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::TryGet(Utf8CP ecsql, ECSq
     const auto usePrimaryConn = request.UsePrimaryConnection();
     const auto suppressLogError = request.GetSuppressLogErrors();
     resumed = false;
+    const uint64_t primaryConfigGen = m_conn.GetPrimaryDb().GetECSqlConfig().GetGeneration();
+    if (m_syncedConfigGeneration != primaryConfigGen) {
+        {
+            recursive_guard_t lock(m_conn.GetMutex());
+            m_cache.clear();
+            m_conn.SyncCursorHints();
+        }
+        if (!m_conn.IsSync()) {
+            m_conn.GetDbR().GetECSqlConfig().CopyDynamicSettingsFrom(m_conn.GetPrimaryDb().GetECSqlConfig());
+        }
+        m_syncedConfigGeneration = primaryConfigGen;
+    }
     ExpireCursors(&request, argsKey);
     auto const hashCode = ECSqlStatement::GetHashCode(ecsql);
     auto sameQuery = [&](std::shared_ptr<CachedQueryAdaptor> const& entry) {
@@ -177,6 +189,10 @@ std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::TryGet(Utf8CP ecsql, ECSq
                     isShutDownInProgress = true;
                     ecsql_error = "Queue is shut down, cannot go ahead with the request.";
                     return nullptr;
+                }
+                if (schemaSource->GetSyncedConfigGeneration() != primaryConfigGen) {
+                    schemaSource->GetDbR().GetECSqlConfig().CopyDynamicSettingsFrom(m_conn.GetPrimaryDb().GetECSqlConfig());
+                    schemaSource->SetSyncedConfigGeneration(primaryConfigGen);
                 }
                 // Suppress logging on this attempt: a failure is expected for queries targeting an
                 // attached table space (the schema-source connection has none) or for genuinely invalid
@@ -429,7 +445,19 @@ void CachedQueryAdaptor::CachedQueryAdaptor::ReleaseMemory() {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-void CachedConnection::SyncAttachDbs() {
+void CachedConnection::SyncAttachDbs(std::vector<AttachFileInfo> const* preloadedPrimaryAttachDbs) {
+    if (IsSync())
+        return;
+
+    // Acquire primary attachment list outside m_mutexReq (or use preloaded snapshot from ConnectionCache)
+    // to preserve lock order: m_primaryQueryMutex -> m_mutex -> m_mutexReq.
+    std::vector<AttachFileInfo> localPrimaryAttachDbs;
+    if (preloadedPrimaryAttachDbs == nullptr) {
+        recursive_guard_t primaryLock(m_cache.GetPrimaryQueryMutex());
+        localPrimaryAttachDbs = GetPrimaryDb().GetAttachedDbs();
+        preloadedPrimaryAttachDbs = &localPrimaryAttachDbs;
+    }
+
     recursive_guard_t lock(m_mutexReq);
     if (m_request != nullptr || !m_db.IsDbOpen()) {
         // cannot sync attach dbs if request is pending.
@@ -437,7 +465,7 @@ void CachedConnection::SyncAttachDbs() {
     }
 
     // simple fast way to verify if attach file have changed or not.
-    const auto primaryAttachDbs = GetPrimaryDb().GetAttachedDbs();
+    const auto& primaryAttachDbs = *preloadedPrimaryAttachDbs;
     m_adaptorCache.SetHasAttachedData(std::any_of(primaryAttachDbs.begin(), primaryAttachDbs.end(), [](auto const& file) {
         return file.m_type != AttachFileType::Main && file.m_type != AttachFileType::Temp && file.m_type != AttachFileType::SchemaSync;
     }));
@@ -511,9 +539,9 @@ void CachedConnection::Execute(std::function<void(QueryAdaptorCache&,RunnableReq
     };
     try {
         auto dataVersion = m_cache.GetDataVersion();
+        SyncAttachDbs();
         {
             recursive_guard_t lock(m_mutexReq);
-            SyncAttachDbs();
             SetRequest(std::move(request));
             RefreshIfPrimaryChanged(dataVersion);
         }
@@ -601,9 +629,26 @@ void CachedConnection::InterruptIf(std::function<bool(RunnableRequestBase const&
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
+void CachedConnection::SetStepping(bool stepping) {
+    guard_t lock(m_stepMutex);
+    m_stepping = stepping;
+}
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+void CachedConnection::InterruptDb() {
+    guard_t lock(m_stepMutex);
+    if (m_stepping && m_db.IsDbOpen()) {
+        m_db.Interrupt();
+    }
+}
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
 CachedConnection::~CachedConnection() {
     m_adaptorCache.InvalidateLeases();
-    UpdateSqlFunctions(ConnectionAction::Closing);
+    if (m_id != OBSERVER_CONN_ID)
+        UpdateSqlFunctions(ConnectionAction::Closing);
     m_adaptorCache.Reset();
     m_db.CloseDb();
 }
@@ -706,7 +751,12 @@ std::vector<CachedConnection::FunctionInfo> CachedConnection::GetPrimaryDbSqlFun
     if (!m_cache.GetPrimaryDb().IsDbOpen())
         return funcs;
 
+    auto const& experimentalFuncs = m_cache.GetPrimaryDb().GetECSqlConfig().GetExperimentalFunctions();
     for(auto func : m_cache.GetPrimaryDb().GetSqlFunctions()) {
+        // Experimental functions are registered per secondary connection via extension hooks
+        // so each connection owns its own state and preserves experimental opt-in gating.
+        if (experimentalFuncs.Exists(func->GetName()))
+            continue;
         FunctionInfo info(func->GetName(), func->GetNumArgs(), func);
         if (std::regex_match(info.GetName(), funcFilter)) {
             funcs.push_back(info);
@@ -726,7 +776,19 @@ std::shared_ptr<CachedConnection> CachedConnection::Make(ConnectionCache& cache,
         ECDb::OpenParams(Db::OpenMode::Readonly, DefaultTxn::No, newConn->m_retryHandler.get()))) {
             return nullptr;
         }
-        newConn->UpdateSqlFunctions(ConnectionAction::Opening);
+        const auto role = id == SCHEMA_SOURCE_CONN_ID
+            ? ConcurrentQueryMgr::ConnectionRole::SchemaSource
+            : (id == OBSERVER_CONN_ID ? ConcurrentQueryMgr::ConnectionRole::Observer : ConcurrentQueryMgr::ConnectionRole::Worker);
+        if (role != ConcurrentQueryMgr::ConnectionRole::Observer) {
+            newConn->UpdateSqlFunctions(ConnectionAction::Opening);
+            const auto primaryConfigGen = cache.GetPrimaryDb().GetECSqlConfig().GetGeneration();
+            newConn->m_db.GetECSqlConfig().CopyDynamicSettingsFrom(cache.GetPrimaryDb().GetECSqlConfig());
+            newConn->SetSyncedConfigGeneration(primaryConfigGen);
+        }
+        for (auto const& hooks : cache.GetPrimaryDb().GetImpl().GetConcurrentQueryExtensionHooks()) {
+            if (hooks.m_onConnectionOpened)
+                hooks.m_onConnectionOpened(newConn->m_db, role);
+        }
         // Workers have no default transaction; connection-local PRAGMAs do not require one.
         const auto config = ConcurrentQueryMgr::Config::Get();
         const auto mmsize = config.GetMemoryMapFileSize();
@@ -749,8 +811,18 @@ std::shared_ptr<CachedConnection> CachedConnection::Make(ConnectionCache& cache,
 // @bsimethod
 //---------------------------------------------------------------------------------------
 void ConnectionCache::SyncAttachDbs() {
+    std::vector<AttachFileInfo> primaryAttachDbs;
+    {
+        // Skip monitor poll while a synchronous primary-connection query is running so we neither
+        // stall the monitor thread nor clobber primaryDb's SQLite error state.
+        std::unique_lock<recursive_mutex_t> primaryLock(m_primaryQueryMutex, std::try_to_lock);
+        if (!primaryLock.owns_lock())
+            return;
+        primaryAttachDbs = GetPrimaryDb().GetAttachedDbs();
+    }
+
     FNV1HashBuilder builder;
-    for (auto& file : GetPrimaryDb().GetAttachedDbs()) {
+    for (auto& file : primaryAttachDbs) {
         if (file.m_type == AttachFileType::SchemaSync  || file.m_type == AttachFileType::Main || file.m_type == AttachFileType::Temp) {
             continue;
         }
@@ -767,7 +839,7 @@ void ConnectionCache::SyncAttachDbs() {
     m_primaryAttachFileHash = hashCode;
     for (auto& conn: m_conns) {
         if (conn != nullptr)
-            conn->SyncAttachDbs();
+            conn->SyncAttachDbs(&primaryAttachDbs);
     }
 }
 
@@ -1051,6 +1123,9 @@ QueryResponse::Ptr RunnableRequestBase::CreateQueueFullResponse() {
 //---------------------------------------------------------------------------------------
 void RunnableRequestBase::Interrupt(CachedConnection& conn) {
     m_interrupted = true;
+    if (!conn.IsSync()) {
+        conn.InterruptDb();
+    }
 }
 
 //---------------------------------------------------------------------------------------
@@ -1302,6 +1377,7 @@ void RunnableRequestQueue::ExecuteSynchronously(ConnectionCache& conns, std::uni
         runnableReq->SetResponse(runnableReq->CreateShutDownResponse());
         return;
     }
+    recursive_guard_t primaryGuard(conns.GetPrimaryQueryMutex());
     log_trace("%s executing query synchronously [id=%" PRIu32 "] started.", GetTimestamp().c_str(), runnableReq->GetId());
     runnableReq->OnDequeued();
     conn->Execute([](QueryAdaptorCache& adaptorCache, RunnableRequestBase& runnableQuery) {
@@ -1327,7 +1403,7 @@ QueryResponse::Future RunnableRequestQueue::Enqueue(ConnectionCache& conns, Quer
 
     auto adjustedQuota = AdjustQuota(request->GetQuota());
     auto runnableReq = std::unique_ptr<RunnableRequestBase>(new RunnableRequestWithPromise(*this, std::move(request), adjustedQuota, GetNextId()));
-    auto future = ((RunnableRequestWithPromise*)runnableReq.get())->GetFuture();
+    auto future = ((RunnableRequestWithPromise*)runnableReq.get())->GetFuture(&conns);
     if (m_state.load()==State::Stop) {
         log_error("%s concurrent query shuting down, rejecting request [id=%" PRIu32 "]", GetTimestamp().c_str(), runnableReq->GetId());
         runnableReq->SetResponse(runnableReq->CreateShutDownResponse());
@@ -1428,7 +1504,7 @@ void RunnableRequestQueue::RemoveIf (std::function<bool(RunnableRequestBase&)> p
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-bool RunnableRequestQueue::CancelRequest(uint32_t id) {
+bool RunnableRequestQueue::CancelRequest(uint32_t id, ConnectionCache* conns) {
     recursive_guard_t lock(m_mutex);
     log_trace("%s request to cancel [id=%" PRIu32 "]", GetTimestamp().c_str(), id);
     auto it = std::find_if(std::begin(m_requests), std::end(m_requests), [id](std::unique_ptr<RunnableRequestBase>& v){
@@ -1439,6 +1515,19 @@ bool RunnableRequestQueue::CancelRequest(uint32_t id) {
         (*it)->SetResponse((*it)->CreateCancelResponse());
         m_requests.erase(it);
         return true;
+    }
+    if (conns != nullptr && m_state.load() != State::Stop) {
+        bool interrupted = false;
+        conns->InterruptIf([id, &interrupted](RunnableRequestBase const& rrb) {
+            if (rrb.GetId() == id) {
+                interrupted = true;
+                return true;
+            }
+            return false;
+        }, true);
+        if (interrupted)
+            log_trace("%s running request [id=%" PRIu32 "] interrupted for cancel", GetTimestamp().c_str(), id);
+        return interrupted;
     }
     return false;
 }
@@ -1489,15 +1578,18 @@ void RunnableRequestBase::SetResponse(QueryResponse::Ptr response) {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-QueryResponse::Future RunnableRequestWithPromise::GetFuture() {
-   // Capture the queue pointer and request id by value rather than `this`. The RunnableRequest
-   // is destroyed as soon as the query completes (CachedConnection::ClearRequest), but the Future
-   // (and this cancel callback) can outlive it. Dereferencing the request here would be a
-   // use-after-free; CancelRequest(id) is a safe no-op once the request has left the queue.
+QueryResponse::Future RunnableRequestWithPromise::GetFuture(ConnectionCache* conns) {
+   // Capture the queue/cache pointers, request id, and shared cancel flag by value rather than `this`.
+   // The RunnableRequest is destroyed as soon as the query completes (CachedConnection::ClearRequest),
+   // while the Future (and this cancel callback) can outlive it. Setting the shared cancel flag closes
+   // the dequeue-to-execute race window, and CancelRequest(id, conns) removes queued requests or
+   // interrupts active workers safely (becoming a no-op once the request has completed).
    auto* queue = &GetQueue();
    const auto id = GetId();
-   return QueryResponse::Future( new QueryResponse::Future::Impl([queue, id](){
-       queue->CancelRequest(id);
+   auto cancelFlag = GetCancelFlag();
+   return QueryResponse::Future( new QueryResponse::Future::Impl([queue, conns, id, cancelFlag = std::move(cancelFlag)](){
+       cancelFlag->store(true, std::memory_order_release);
+       queue->CancelRequest(id, conns);
    }, m_promise.get_future()));
 }
 
@@ -1746,6 +1838,25 @@ Utf8CP QueryResponse::StatusToString(QueryResponse::Status status) {
 //---------------------------------------------------------------------------------------
 void QueryHelper::Execute(QueryAdaptorCache& adaptorCache, CachedQueryAdaptor& cachedAdaptor, std::string const& argsKey, RunnableRequestBase& runnableRequest) {
     enum class status { partial, done };
+    auto& request= runnableRequest.GetRequest().GetAsConst<ECSqlRequest>();
+    struct InterruptCleanupGuard final {
+        QueryAdaptorCache& m_adaptorCache;
+        Db const* m_conn;
+        bool m_isPrimary;
+        ~InterruptCleanupGuard() {
+            if (!m_isPrimary && m_conn != nullptr && m_conn->IsDbOpen() && m_conn->IsInterrupted()) {
+                m_adaptorCache.ResetCursors();
+                m_adaptorCache.GetConnection().SyncCursorHints();
+                if (m_conn->IsInterrupted()) {
+                    // sqlite3_interrupt may race after the last active VDBE halted; preparing a
+                    // trivial statement with nVdbeActive == 0 clears db->u1.isInterrupted before
+                    // Savepoint::~Savepoint executes RELEASE SAVEPOINT.
+                    Statement clearStmt;
+                    clearStmt.Prepare(*m_conn, "SELECT 1");
+                }
+            }
+        }
+    } interruptCleanupGuard{adaptorCache, cachedAdaptor.GetWorkerConn(), request.UsePrimaryConnection()};
     struct StatementGuard final {
         CachedQueryAdaptor& m_adaptor;
         bool m_keepCursor = false;
@@ -1755,7 +1866,6 @@ void QueryHelper::Execute(QueryAdaptorCache& adaptorCache, CachedQueryAdaptor& c
             }
         }
     } statementGuard{cachedAdaptor};
-    auto& request= runnableRequest.GetRequest().GetAsConst<ECSqlRequest>();
     const auto abbreviateBlobs = request.GetAbbreviateBlobs();
     const auto includeMetaData= request.GetIncludeMetaData();
     const auto classIdToClassNames = request.GetConvertClassIdsToClassNames();
@@ -1837,49 +1947,76 @@ void QueryHelper::Execute(QueryAdaptorCache& adaptorCache, CachedQueryAdaptor& c
     rapidjson::Document rowsDoc(&rowAllocator);
     rapidjson::StringBuffer rowJson;
     rapidjson::Writer<rapidjson::StringBuffer> rowWriter(rowJson);
-    auto rc = stmt.Step();
-    while (rc == BE_SQLITE_ROW) {
-        rowJson.Clear();
-        rowWriter.Reset(rowJson);
-        bool written;
-        if (writeDirectly) {
-            written = rowRenderer.WriteRow(rowWriter, stmt, adaptor);
+    struct StepScope final {
+        CachedConnection& m_conn;
+        bool m_active = true;
+        explicit StepScope(CachedConnection& conn) : m_conn(conn) { m_conn.SetStepping(true); }
+        void End() {
+            if (m_active) {
+                m_conn.SetStepping(false);
+                m_active = false;
+            }
+        }
+        ~StepScope() { End(); }
+    };
+    DbResult rc = BE_SQLITE_DONE;
+    {
+        StepScope stepScope(adaptorCache.GetConnection());
+        if (runnableRequest.IsInterrupted() || runnableRequest.IsCancelled() || runnableRequest.IsTimeExceeded()) {
+            rc = BE_SQLITE_INTERRUPT;
         } else {
-            rowsDoc.SetNull();
-            rowAllocator.Clear();
-            BeJsValue rows(rowsDoc);
-            written = adaptor.RenderRowAsArray(rows, ECSqlStatementRow(stmt)) == SUCCESS && rowsDoc.Accept(rowWriter);
-        }
-        if (!written) {
-            setError(QueryResponse::Status::Error_ECSql_RowToJsonFailed, "failed to serialize ecsql statement row to json");
-            return;
-        }
-        ++row_count;
-        if (row_count > 1)
-            result.push_back(',');
-        result.append(rowJson.GetString(), rowJson.GetSize());
+            rc = stmt.Step();
+            while (rc == BE_SQLITE_ROW) {
+                rowJson.Clear();
+                rowWriter.Reset(rowJson);
+                bool written;
+                if (writeDirectly) {
+                    written = rowRenderer.WriteRow(rowWriter, stmt, adaptor);
+                } else {
+                    rowsDoc.SetNull();
+                    rowAllocator.Clear();
+                    BeJsValue rows(rowsDoc);
+                    written = adaptor.RenderRowAsArray(rows, ECSqlStatementRow(stmt)) == SUCCESS && rowsDoc.Accept(rowWriter);
+                }
+                if (!written) {
+                    stepScope.End();
+                    setError(QueryResponse::Status::Error_ECSql_RowToJsonFailed, "failed to serialize ecsql statement row to json");
+                    return;
+                }
+                ++row_count;
+                if (row_count > 1)
+                    result.push_back(',');
+                result.append(rowJson.GetString(), rowJson.GetSize());
 
-        if (result.size() > V8_MAX_STRING_SIZE) {
-            cachedAdaptor.ReleaseMemory();
-            statementGuard.m_keepCursor = true;
-            log_trace("%s result size exceeded V8_MAX_STRING_SIZE [id=%" PRIu32 "]",GetTimestamp().c_str(), runnableRequest.GetId());
-            setError(QueryResponse::Status::Error, "result size exceeded maximum allowed size");
-            return;
-        }
+                if (result.size() > V8_MAX_STRING_SIZE) {
+                    stepScope.End();
+                    cachedAdaptor.ReleaseMemory();
+                    statementGuard.m_keepCursor = true;
+                    log_trace("%s result size exceeded V8_MAX_STRING_SIZE [id=%" PRIu32 "]",GetTimestamp().c_str(), runnableRequest.GetId());
+                    setError(QueryResponse::Status::Error, "result size exceeded maximum allowed size");
+                    return;
+                }
 
-        if (runnableRequest.IsTimeOrMemoryExceeded(result)) {
-            log_trace("%s time or memory exceeded for request [id=%" PRIu32 "]",GetTimestamp().c_str(), runnableRequest.GetId());
-            setResult(status::partial, true);
-            return;
+                if (runnableRequest.IsTimeOrMemoryExceeded(result)) {
+                    stepScope.End();
+                    log_trace("%s time or memory exceeded for request [id=%" PRIu32 "]",GetTimestamp().c_str(), runnableRequest.GetId());
+                    // Never park a cursor if sqlite3_interrupt fired on this connection; resetting clears isInterrupted before Savepoint release.
+                    setResult(status::partial, !conn->IsInterrupted());
+                    return;
+                }
+                rc = stmt.Step();
+            }
         }
-        rc = stmt.Step();
     }
 
     if (rc == BE_SQLITE_INTERRUPT || rc == BE_SQLITE_BUSY) {
         setResult(status::partial, false);
     } else if (rc != BE_SQLITE_DONE) {
-        DbResult lastError;
-        std::string sqlStepError = cachedAdaptor.GetWorkerConn()->GetLastError(&lastError);
+        DbResult lastError = BE_SQLITE_OK;
+        Db const* stepConn = (cachedAdaptor.GetUsePrimaryConn() && stmt.GetECDb() != nullptr)
+            ? static_cast<Db const*>(stmt.GetECDb())
+            : static_cast<Db const*>(cachedAdaptor.GetWorkerConn());
+        std::string sqlStepError = (stepConn != nullptr) ? stepConn->GetLastError(&lastError) : std::string();
         if (lastError != BE_SQLITE_OK) {
             setError(QueryResponse::Status::Error_ECSql_StepFailed, SqlPrintfString("concurrent query step() failed: %s", sqlStepError.c_str()).GetUtf8CP());
         }
@@ -1947,6 +2084,10 @@ void QueryHelper::Execute(QueryAdaptorCache& adaptorCache, RunnableRequestBase& 
     auto setError = [&] (QueryResponse::Status status, std::string err) {
         runnableRequest.StageResponse(runnableRequest.CreateErrorResponse(status, err));
     };
+    if (runnableRequest.IsCancelled()) {
+        runnableRequest.StageResponse(runnableRequest.CreateCancelResponse());
+        return;
+    }
     if (runnableRequest.IsTimeExceeded()) {
         runnableRequest.StageResponse(runnableRequest.CreateTimeoutResponse());
         return;
@@ -2022,6 +2163,13 @@ QueryExecutor::QueryExecutor(RunnableRequestQueue& queue, ECDbCR primaryDb, uint
     for (uint32_t i = 0; i < pool_size; ++i) {
         m_threads.emplace_back(std::thread([&](){
             thread_local const auto execId = m_threadCount.fetch_add(1);
+            std::vector<std::shared_ptr<void>> workerContexts;
+            for (auto const& hooks : m_connCache.GetPrimaryDb().GetImpl().GetConcurrentQueryExtensionHooks()) {
+                if (hooks.m_createWorkerContext) {
+                    if (auto ctx = hooks.m_createWorkerContext())
+                        workerContexts.push_back(std::move(ctx));
+                }
+            }
             log_trace("%s executor started [id=%" PRIu32 "]",GetTimestamp().c_str(), execId);
             do {
                 std::shared_ptr<CachedConnection> conn;
@@ -2073,6 +2221,7 @@ QueryExecutor::QueryExecutor(RunnableRequestQueue& queue, ECDbCR primaryDb, uint
                     m_queue.m_cond.notify_all();
                 }
             } while(m_queue.GetState() != RunnableRequestQueue::State::Stop);
+            workerContexts.clear();
             m_threadCount.fetch_sub(1);
             log_trace("%s executor stopped Id=%" PRIu32, GetTimestamp().c_str(), execId);
         }));
@@ -2115,6 +2264,10 @@ QueryMonitor::QueryMonitor(RunnableRequestQueue& queue, QueryExecutor& executor)
                 log_trace("%s monitor interrupt query [id=%" PRIu32 "] with timeout", GetTimestamp().c_str(), request.GetId());
                 return true;
                 });
+
+            m_executor.GetConnectionCache().InterruptIf([](RunnableRequestBase const& request) {
+                return request.IsTimeExceeded();
+            }, false);
 
             m_executor.GetConnectionCache().SyncAttachDbs();
             try {
@@ -2471,6 +2624,13 @@ void ConcurrentQueryMgr::Shutdown(ECDbCR ecdb) {
     if (ecdb.FindAppDataOfType<ConcurrentQueryAppData>(appKey).IsValid()) {
         ecdb.DropAppData(appKey);
     }
+}
+//---------------------------------------------------------------------------------------
+// @bsimethod
+// static
+//---------------------------------------------------------------------------------------
+void ConcurrentQueryMgr::RegisterExtensionHooks(ECDbCR ecdb, ExtensionHooks hooks) {
+    ecdb.GetImpl().RegisterConcurrentQueryExtensionHooks(std::move(hooks));
 }
 //---------------------------------------------------------------------------------------
 // @bsimethod

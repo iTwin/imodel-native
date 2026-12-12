@@ -107,6 +107,10 @@ bool ComputeGeneral3dDistance(
     InterruptCheck const& isInterrupted,
     Utf8StringR err);
 
+//! Create a per-worker-thread RAII context for ConcurrentQuery worker threads that lazily installs
+//! and deterministically tears down the read-only Parasolid worker error handler before thread exit.
+std::shared_ptr<void> CreateGeometryQueryWorkerContext();
+
 } // namespace GeometryQuery
 
 END_BENTLEY_DGN_NAMESPACE

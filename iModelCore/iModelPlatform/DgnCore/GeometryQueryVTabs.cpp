@@ -143,7 +143,7 @@ bool TryReadNumericDouble(DbValue const& val, double& outVal, Utf8CP argName, Ut
     return true;
     }
 
-InterruptCheck MakeDbInterruptCheck(DgnDbR db)
+InterruptCheck MakeDbInterruptCheck(BeSQLite::EC::ECDbR db)
     {
     return [&db]() { return db.IsInterrupted(); };
     }
@@ -155,7 +155,7 @@ InterruptCheck MakeDbInterruptCheck(DgnDbR db)
 //=======================================================================================
 static constexpr int64_t kSmallModelScanThreshold = 50000;
 
-bool IsSmallModel(DgnDbR db, uint64_t modelId, bool& outIsSmall, Utf8StringR err)
+bool IsSmallModel(BeSQLite::EC::ECDbR db, uint64_t modelId, bool& outIsSmall, Utf8StringR err)
     {
     outIsSmall = false;
     BeSQLite::Statement stmt;
@@ -199,7 +199,7 @@ struct GeometryQueryModuleBase : BeSQLite::EC::ECDbModule
 };
 
 template <typename TModule>
-DbResult RegisterModule(DgnDbR db, std::shared_ptr<SharedNonIndexedSpatialCache> const& sharedNonIndexedCache = nullptr)
+DbResult RegisterModule(BeSQLite::EC::ECDbR db, std::shared_ptr<SharedNonIndexedSpatialCache> const& sharedNonIndexedCache = nullptr)
     {
     bool destroyed = false;
     TModule* mod = new TModule(db);
@@ -259,7 +259,7 @@ struct ElementGeometryModule final : GeometryQueryModuleBase
             explicit Cursor(Table& vt)
                 : ECDbCursor(vt),
                   m_reader(
-                      static_cast<DgnDbR>(static_cast<ElementGeometryModule&>(vt.GetModule()).GetECDb()),
+                      static_cast<ElementGeometryModule&>(vt.GetModule()).GetECDb(),
                       static_cast<ElementGeometryModule&>(vt.GetModule()).m_sharedNonIndexedCache)
                 {}
 
@@ -454,7 +454,7 @@ struct ElementGeometryModule final : GeometryQueryModuleBase
             }
     };
 
-    explicit ElementGeometryModule(DgnDbR db)
+    explicit ElementGeometryModule(BeSQLite::EC::ECDbR db)
         : GeometryQueryModuleBase(
             db,
             NAME,
@@ -534,7 +534,7 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
             explicit Cursor(Table& vt)
                 : ECDbCursor(vt),
                   m_reader(
-                      static_cast<DgnDbR>(static_cast<GeometryEntriesModule&>(vt.GetModule()).GetECDb()),
+                      static_cast<GeometryEntriesModule&>(vt.GetModule()).GetECDb(),
                       static_cast<GeometryEntriesModule&>(vt.GetModule()).m_sharedNonIndexedCache)
                 {}
 
@@ -963,7 +963,7 @@ struct GeometryEntriesModule final : GeometryQueryModuleBase
             }
     };
 
-    explicit GeometryEntriesModule(DgnDbR db)
+    explicit GeometryEntriesModule(BeSQLite::EC::ECDbR db)
         : GeometryQueryModuleBase(
             db,
             NAME,
@@ -1059,7 +1059,7 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
         Cursor(CandidatesTableBase& vt, bool is2d)
             : ECDbCursor(vt), m_is2d(is2d),
               m_reader(
-                  static_cast<DgnDbR>(static_cast<GeometryQueryModuleBase&>(vt.GetModule()).GetECDb()),
+                  static_cast<GeometryQueryModuleBase&>(vt.GetModule()).GetECDb(),
                   static_cast<GeometryQueryModuleBase&>(vt.GetModule()).m_sharedNonIndexedCache)
             {}
 
@@ -1089,7 +1089,7 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
         //! with a box overlap test; large filtered model -> R-tree MATCH with ModelId filtered in SQL.
         DbResult PrepareRTreeScan()
             {
-            DgnDbR db = m_reader.GetDb();
+            BeSQLite::EC::ECDbR db = m_reader.GetDb();
             m_activeRTreeStmt = nullptr;
             bool smallModel = false;
             if (m_hasModelFilter)
@@ -1188,7 +1188,7 @@ struct CandidatesTableBase : BeSQLite::EC::ECDbModule::ECDbVirtualTable
 
         DbResult Advance()
             {
-            DgnDbR db = m_reader.GetDb();
+            BeSQLite::EC::ECDbR db = m_reader.GetDb();
             for (;;)
                 {
                 if (db.IsInterrupted())
@@ -1626,7 +1626,7 @@ struct Candidates3dModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "Candidates3d";
 
-    explicit Candidates3dModule(DgnDbR db)
+    explicit Candidates3dModule(BeSQLite::EC::ECDbR db)
         : GeometryQueryModuleBase(
             db,
             NAME,
@@ -1663,7 +1663,7 @@ struct Candidates2dModule final : GeometryQueryModuleBase
 {
     static constexpr Utf8CP NAME = "Candidates2d";
 
-    explicit Candidates2dModule(DgnDbR db)
+    explicit Candidates2dModule(BeSQLite::EC::ECDbR db)
         : GeometryQueryModuleBase(
             db,
             NAME,
@@ -1752,7 +1752,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
             explicit Cursor(Table& vt)
                 : ECDbCursor(vt),
                   m_reader(
-                      static_cast<DgnDbR>(static_cast<Nearest3dModule&>(vt.GetModule()).GetECDb()),
+                      static_cast<Nearest3dModule&>(vt.GetModule()).GetECDb(),
                       static_cast<Nearest3dModule&>(vt.GetModule()).m_sharedNonIndexedCache)
                 {}
 
@@ -1900,7 +1900,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                 m_inputModelId.Clear();
                 m_inputChordTolerance.Clear();
 
-                DgnDbR db = m_reader.GetDb();
+                BeSQLite::EC::ECDbR db = m_reader.GetDb();
                 if (db.IsInterrupted())
                     {
                     GetTable().SetError("Geometry query interrupted.");
@@ -2534,7 +2534,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
             }
     };
 
-    explicit Nearest3dModule(DgnDbR db)
+    explicit Nearest3dModule(BeSQLite::EC::ECDbR db)
         : GeometryQueryModuleBase(
             db,
             NAME,
@@ -2712,7 +2712,7 @@ struct CapabilitiesModule final : GeometryQueryModuleBase
             }
     };
 
-    explicit CapabilitiesModule(DgnDbR db)
+    explicit CapabilitiesModule(BeSQLite::EC::ECDbR db)
         : GeometryQueryModuleBase(
             db,
             NAME,
@@ -2750,7 +2750,7 @@ struct CapabilitiesModule final : GeometryQueryModuleBase
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-DbResult RegisterGeometryQueryVTabs(DgnDbR db)
+DbResult RegisterGeometryQueryVTabs(BeSQLite::EC::ECDbR db)
     {
     DbResult firstErr = BE_SQLITE_OK;
     auto recordErr = [&](DbResult rc)

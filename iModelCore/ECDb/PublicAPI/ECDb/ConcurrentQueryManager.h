@@ -664,6 +664,22 @@ struct ConcurrentQueryMgr final {
         // change config
         ECDB_EXPORT static void WithInstance(ECDb const&, std::function<void(ConcurrentQueryMgr&)>);
         ECDB_EXPORT static void Shutdown(ECDbCR ecdb);
+        //! Role of a secondary connection created by ConcurrentQueryMgr.
+        enum class ConnectionRole {
+            Worker,
+            SchemaSource,
+            Observer,
+        };
+        //! Non-virtual extension hooks registered per primary ECDb to initialize secondary connections
+        //! and attach per-worker thread RAII state without modifying ECDb's vtable.
+        struct ExtensionHooks final {
+            using OnConnectionOpened = std::function<void(ECDbR conn, ConnectionRole role)>;
+            using CreateWorkerContext = std::function<std::shared_ptr<void>()>;
+            std::string m_key;
+            OnConnectionOpened m_onConnectionOpened;
+            CreateWorkerContext m_createWorkerContext;
+        };
+        ECDB_EXPORT static void RegisterExtensionHooks(ECDbCR ecdb, ExtensionHooks hooks);
         //! Leases a cached primary-connection statement for synchronous stepping on the thread that owns the
         //! primary connection. Returns nullptr and sets @p status and @p error if the ECSQL cannot be prepared.
         ECDB_EXPORT static std::unique_ptr<ECSqlStatementLease> LeaseStatement(ECDbCR ecdb, Utf8CP ecsql, bool logErrors, ECSqlStatus& status, std::string& error);

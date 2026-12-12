@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 #pragma once
 #include <ECDb/ECDb.h>
+#include <ECDb/ConcurrentQueryManager.h>
 #include <ECDb/SchemaManager.h>
 #include <BeSQLite/BeBriefcaseBasedIdSequence.h>
 #include "ChangeManager.h"
@@ -145,6 +146,8 @@ private:
 
     static bool s_isInitialized;
     mutable BeMutex m_mutex;
+    mutable BeMutex m_sqlFunctionsMutex;
+    mutable BeMutex m_concurrentQueryHooksMutex;
     ECDbR m_ecdb;
 
     mutable BeGuid m_id;
@@ -175,6 +178,7 @@ private:
     mutable std::unique_ptr<ExtractPropFunc> m_extractPropFunc;
     mutable std::unique_ptr<SupportInstanceQueryFunc> m_supportInstanceQueryFunc;
     mutable EC::ECSqlConfig m_ecSqlConfig;
+    mutable bvector<ConcurrentQueryMgr::ExtensionHooks> m_concurrentQueryHooks;
     mutable bool m_disableDDLTracking;
     mutable Utf8CP m_sqliteOnlyAttachmentAlias = nullptr;
     mutable std::unique_ptr<PragmaManager> m_pragmaProcessor;
@@ -234,6 +238,22 @@ private:
 public:
     ~Impl() { m_sqliteStatementCache.Empty(); }
     EC::ECSqlConfig& GetECSqlConfig() const { return m_ecSqlConfig; }
+    void RegisterConcurrentQueryExtensionHooks(ConcurrentQueryMgr::ExtensionHooks hooks) const {
+        BeMutexHolder lock(m_concurrentQueryHooksMutex);
+        if (!hooks.m_key.empty()) {
+            for (auto& existing : m_concurrentQueryHooks) {
+                if (existing.m_key == hooks.m_key) {
+                    existing = std::move(hooks);
+                    return;
+                }
+            }
+        }
+        m_concurrentQueryHooks.push_back(std::move(hooks));
+    }
+    bvector<ConcurrentQueryMgr::ExtensionHooks> GetConcurrentQueryExtensionHooks() const {
+        BeMutexHolder lock(m_concurrentQueryHooksMutex);
+        return m_concurrentQueryHooks;
+    }
     bvector<DbFunction*> GetSqlFunctions() const;
     bool TryGetSqlFunction(DbFunction*& function, Utf8CP name, int argCount) const;
     ECDb::SettingsManager const& GetSettingsManager() const { return m_settingsManager; }

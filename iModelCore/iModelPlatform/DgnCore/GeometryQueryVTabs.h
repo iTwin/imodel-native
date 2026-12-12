@@ -10,14 +10,14 @@ BEGIN_BENTLEY_DGN_NAMESPACE
 
 namespace GeometryQuery {
 
-//! Register all GeomVLib virtual table modules on the primary DgnDb connection:
+//! Register all GeomVLib virtual table modules on an ECDb connection (primary DgnDb or ConcurrentQuery secondary connection):
 //! - GeomVLib.ElementGeometry(elementId)
 //! - GeomVLib.GeometryEntries(elementId)
 //! - GeomVLib.Candidates3d(queryRangeOrGeometry, distance)
 //! - GeomVLib.Candidates2d(queryRangeOrGeometry, distance)
 //! - GeomVLib.Nearest3d(queryGeometry, k [, excludeElementId [, modelId]])
 //! - GeomVLib.Capabilities(kindFilter)
-DbResult RegisterGeometryQueryVTabs(DgnDbR db);
+DbResult RegisterGeometryQueryVTabs(BeSQLite::EC::ECDbR db);
 
 } // namespace GeometryQuery
 
