@@ -5517,17 +5517,21 @@ StatusInt DgnGCS::StoreWithUnits(DgnDbR project, Utf8CP unitsJson)
 
     BeJsDocument horizontal, vertical;
     auto status = ToHorizontalJson(horizontal["horizontalCRS"], true);
-    if (SUCCESS != status)
+    bool hasHorizontal = SUCCESS == status;
+    if (!hasHorizontal && GEOCOORDERR_FormatNotSupported != status)
         return status;
-    if (GetLocalTransformer() && SUCCESS != (status = ToLocalTransformerJson(horizontal["additionalTransform"])))
-        return status;
-    if (1.0 != GetPaperScale())
-        horizontal["paperScale"] = GetPaperScale();
+    if (hasHorizontal)
+        {
+        if (GetLocalTransformer() && SUCCESS != (status = ToLocalTransformerJson(horizontal["additionalTransform"])))
+            return status;
+        if (1.0 != GetPaperScale())
+            horizontal["paperScale"] = GetPaperScale();
+        }
     short data[2000];
     uint32_t size = 0;
     status = EncodeType66(data, size, project, true);
     bool hasBlob = SUCCESS == status;
-    if (!hasBlob && GEOCOORDERR_FormatNotSupported != status)
+    if (!hasBlob && (!hasHorizontal || GEOCOORDERR_FormatNotSupported != status))
         return status;
 
     // A legacy-only vertical code normally lives in the blob (e.g. GEOID has no unique named datum).
@@ -5536,8 +5540,12 @@ StatusInt DgnGCS::StoreWithUnits(DgnDbR project, Utf8CP unitsJson)
         return status;
 
     Utf8String hash = hasBlob ? MD5()(data, size) : Utf8String();
-    horizontal["type66Hash"] = hash;
-    Utf8String horizontalJson = horizontal.Stringify(), verticalJson;
+    Utf8String horizontalJson, verticalJson;
+    if (hasHorizontal)
+        {
+        horizontal["type66Hash"] = hash;
+        horizontalJson = horizontal.Stringify();
+        }
     if (hasVertical)
         {
         vertical["type66Hash"] = hash;
@@ -5565,8 +5573,8 @@ StatusInt DgnGCS::StoreWithUnits(DgnDbR project, Utf8CP unitsJson)
     rc = hasBlob ? project.SaveProperty(DgnProjectProperty::DgnGCS(), data, size) : project.DeleteProperty(DgnProjectProperty::DgnGCS());
     if (rc != (hasBlob ? BeSQLite::BE_SQLITE_OK : BeSQLite::BE_SQLITE_DONE))
         return rc;
-    rc = project.SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), horizontalJson);
-    if (BeSQLite::BE_SQLITE_OK != rc)
+    rc = hasHorizontal ? project.SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), horizontalJson) : project.DeleteProperty(DgnProjectProperty::DgnGCSHorizontalCRS());
+    if (rc != (hasHorizontal ? BeSQLite::BE_SQLITE_OK : BeSQLite::BE_SQLITE_DONE))
         return rc;
     rc = hasVertical ? project.SavePropertyString(DgnProjectProperty::DgnGCSVerticalCRS(), verticalJson) : project.DeleteProperty(DgnProjectProperty::DgnGCSVerticalCRS());
     if (rc != (hasVertical ? BeSQLite::BE_SQLITE_OK : BeSQLite::BE_SQLITE_DONE))

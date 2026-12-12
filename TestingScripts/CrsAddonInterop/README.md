@@ -32,4 +32,4 @@ From that same scratch directory, run the following command (one line in PowerSh
 node "/path/to/imodel-native/TestingScripts/CrsAddonInterop/test-addon-interop.cjs" "/path/to/candidate/imodeljs.node" "node_modules/pre/imodeljs.node" "node_modules/vertical/imodeljs.node" "/path/to/Workspaces"
 ```
 
-Success is exit code zero and three `PASS` lines: one for each pinned release and one for the vertical-only rewrite. Save stdout with the test results; it includes the Node version, platform, architecture, and SHA-256 of each binary. An assertion or addon load failure is not a pass. The runner removes its temporary iModels; the downloaded packages remain in the scratch directory for reuse.
+Success is exit code zero and four `PASS` lines: one for each pinned release, one for the vertical-only rewrite, and one for a horizontal CRS whose Clarke-link units require Type 66. Save stdout with the test results; it includes the Node version, platform, architecture, and SHA-256 of each binary. An assertion or addon load failure is not a pass. The runner removes its temporary iModels; the downloaded packages remain in the scratch directory for reuse.

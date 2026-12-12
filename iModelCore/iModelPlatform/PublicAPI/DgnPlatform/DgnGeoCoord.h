@@ -337,9 +337,9 @@ public:
     DGNPLATFORM_EXPORT Utf8CP GetDisplayName(Utf8StringR outputBuffer) const;
 
     /*---------------------------------------------------------------------------------**//**
-    * Writes horizontal and applicable vertical CRS JSON to the project in the caller's transaction.
-    * When the CRS is representable in Type 66, also writes the binary property for older readers.
-    * Otherwise removes any previous Type 66 property so older readers do not use a stale CRS.
+    * Writes the horizontal CRS in each supported format (JSON and/or Type 66), and applicable
+    * vertical CRS JSON, in the caller's transaction. Removes obsolete properties and fails
+    * without replacing the stored CRS if neither horizontal format can represent it.
     * @param    dgnProject        IN      The model to write the GCS to.
     * @bsimethod
     +---------------+---------------+---------------+---------------+---------------+------*/

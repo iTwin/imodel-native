@@ -1571,6 +1571,55 @@ TEST_F(SetAndGetDgnGeoCoord, WritesRepresentableAndJsonOnlyCrs)
     writeRepresentable();
     }
 
+TEST_F(SetAndGetDgnGeoCoord, StoresType66WhenHorizontalJsonCannotRepresentUnits)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    auto rich = DgnGCS::CreateGCS(*m_db);
+    ASSERT_TRUE(rich.IsValid());
+    BeJsDocument definition(s_twoStepCrs);
+    Utf8String error;
+    ASSERT_EQ(SUCCESS, rich->FromJson(definition, error));
+    ASSERT_EQ(SUCCESS, rich->Store(*m_db));
+
+    auto trinidad = DgnGCS::CreateGCS("TrinidadGrid", *m_db);
+    ASSERT_TRUE(trinidad.IsValid() && trinidad->IsValid());
+    ASSERT_EQ(SUCCESS, trinidad->Store(*m_db));
+    EXPECT_FALSE(m_db->HasProperty(DgnProjectProperty::DgnGCSHorizontalCRS()));
+    uint32_t size;
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryPropertySize(size, DgnProjectProperty::DgnGCS()));
+    bvector<Byte> original(size);
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(original.data(), size, DgnProjectProperty::DgnGCS()));
+    Utf8String originalVertical;
+    bool hasVertical = m_db->HasProperty(DgnProjectProperty::DgnGCSVerticalCRS());
+    if (hasVertical)
+        {
+        ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(originalVertical, DgnProjectProperty::DgnGCSVerticalCRS()));
+        }
+
+    // Neither format can store the two-step datum in miles. Leave TrinidadGrid intact.
+    ASSERT_EQ(SUCCESS, rich->SetUnitByKeyname("MILE"));
+    EXPECT_NE(SUCCESS, rich->Store(*m_db));
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryPropertySize(size, DgnProjectProperty::DgnGCS()));
+    ASSERT_EQ(original.size(), size);
+    bvector<Byte> current(size);
+    ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(current.data(), size, DgnProjectProperty::DgnGCS()));
+    EXPECT_EQ(original, current);
+    EXPECT_FALSE(m_db->HasProperty(DgnProjectProperty::DgnGCSHorizontalCRS()));
+    ASSERT_EQ(hasVertical, m_db->HasProperty(DgnProjectProperty::DgnGCSVerticalCRS()));
+    if (hasVertical)
+        {
+        Utf8String currentVertical;
+        ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(currentVertical, DgnProjectProperty::DgnGCSVerticalCRS()));
+        EXPECT_EQ(originalVertical, currentVertical);
+        }
+    DgnGCS::InvalidateCache(*m_db);
+    auto stored = DgnGCS::FromProject(*m_db);
+    ASSERT_NE(nullptr, stored);
+    EXPECT_STREQ("TrinidadGrid", stored->GetName());
+    }
+
 TEST_F(SetAndGetDgnGeoCoord, FailedCrsWritePreservesPropertiesAndCanBeRetried)
     {
     ASSERT_TRUE(InitGeoCoord());

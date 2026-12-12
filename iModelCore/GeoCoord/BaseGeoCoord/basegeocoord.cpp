@@ -14113,7 +14113,7 @@ StatusInt BaseGCS::ToHorizontalJson(BeJsValue jsonValue, bool expandDatum) const
     // of case combination ... we normalize
     Utf8String unitString;
     if (SUCCESS != MapUnitToJsonName(unitString, m_csParameters->csdef.unit))
-        return ERROR; // Currently the Json format only supports Meter, USSurveyFoot, InternationalFoot, and Degree.
+        return GEOCOORDERR_FormatNotSupported;
 
     jsonValue["unit"] = unitString;
 
@@ -14127,7 +14127,7 @@ StatusInt BaseGCS::ToHorizontalJson(BeJsValue jsonValue, bool expandDatum) const
             projectionVal["method"] = "None";
             // We only support Greenwich prime meridian
             if (!doubleSame(0.0, GetOriginLongitude()))
-                return ERROR;
+                return GEOCOORDERR_FormatNotSupported;
             break;
             }
 
@@ -14627,7 +14627,7 @@ StatusInt BaseGCS::ToHorizontalJson(BeJsValue jsonValue, bool expandDatum) const
         case GeoCoordinates::BaseGCS::pcvNonEarthScaleRotation:
         case GeoCoordinates::BaseGCS::pcvEquidistantCylindricalEllipsoid:
         case GeoCoordinates::BaseGCS::pcvPopularVisualizationPseudoMercator:
-            return ERROR;
+            return GEOCOORDERR_FormatNotSupported;
 
         default:
             return ERROR; // If we get there then a new projection method has been introduced.

@@ -77,7 +77,7 @@ function worker(binary, workspace, file, action, payload) {
     let point;
     if (payload) {
       const { geoCoords: [result] } = db.getGeoCoordinatesFromIModelCoordinates({
-        target: JSON.stringify(projected("LL84", { id: "GEOID" })), iModelCoords: [{ x: 500000, y: 0, z: 0 }],
+        target: JSON.stringify(projected("LL84", { id: "GEOID" })), iModelCoords: [payload === true ? { x: 500000, y: 0, z: 0 } : payload],
       });
       assert.equal(result.s, 0, JSON.stringify(result));
       point = result.p;
@@ -181,6 +181,28 @@ function matrix(candidate, pre, latest, workspace) {
     assert.equal(edited.crs.horizontalCRS.id, "UTM84-12N");
     assert.equal(edited.crs.verticalCRS.crsName, "Interop height B");
     console.log("PASS vertical-only legacy rewrite: identical Type 66 bytes, horizontal JSON selected, new vertical name selected");
+
+    // Clarke links have no horizontal JSON unit; Type 66 preserves the original units.
+    const trinidad = projected("TrinidadGrid", first.verticalCRS);
+    const point = { x: 430000, y: 325000, z: 0 };
+    run(latest, "clarke-link-baseline", "create", trinidad);
+    const baseline = read(latest, "clarke-link-baseline", point);
+    copy("new", "clarke-link");
+    run(candidate, "clarke-link", "write", trinidad);
+    for (const binary of [candidate, latest]) {
+      const restored = read(binary, "clarke-link", point);
+      assert.equal(restored.horizontal, undefined);
+      assert.equal(restored.crs.horizontalCRS.id, "TrinidadGrid");
+      // Partial public JSON omits verticalCRS when the horizontal units cannot be exported.
+      assert.deepEqual(restored.crs.verticalCRS, baseline.crs.verticalCRS);
+      const vertical = JSON.parse(restored.vertical);
+      assert.equal(vertical.verticalCRS.crsName, "Interop height A");
+      assert.equal(vertical.type66Hash, hash(Buffer.from(restored.blob, "base64")));
+      assert.equal(restored.point.length, 3);
+      for (let i = 0; i < 3; i++)
+        assert.ok(Math.abs(restored.point[i] - baseline.point[i]) < 1e-8);
+    }
+    console.log("PASS Type-66-only horizontal CRS: Clarke-link units, no stale horizontal JSON, matching vertical JSON and baseline conversion");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
