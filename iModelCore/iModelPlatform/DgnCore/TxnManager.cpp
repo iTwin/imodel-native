@@ -227,6 +227,159 @@ struct ModelChangesScope {
     ~ModelChangesScope() { m_mgr.ClearModelChanges(); }
 };
 
+// Collect candidate ids during application; endpoints may be inserted later in the same changeset.
+struct LinkTableMergeValidator {
+    struct Relationship {
+        ECN::ECRelationshipClassCP m_class;
+        bset<ECInstanceId> m_changed;
+    };
+
+    DgnDbR m_db;
+    bset<Utf8String> m_ecTables;
+    bmap<Utf8String, Relationship> m_relationships;
+    bset<ECInstanceId> m_deleted;
+
+    explicit LinkTableMergeValidator(DgnDbR db) : m_db(db) {}
+
+    DbResult Initialize() {
+        Statement tables;
+        auto rc = tables.Prepare(m_db, R"sql(
+            SELECT DISTINCT t.Name
+            FROM ec_PropertyMap pm
+            JOIN ec_PropertyPath pp ON pp.Id=pm.PropertyPathId AND pp.AccessString='ECInstanceId'
+            JOIN ec_Column col ON col.Id=pm.ColumnId AND col.IsVirtual=0
+            JOIN ec_Table t ON t.Id=col.TableId
+        )sql");
+        if (rc != BE_SQLITE_OK)
+            return rc;
+        while ((rc = tables.Step()) == BE_SQLITE_ROW)
+            m_ecTables.insert(tables.GetValueText(0));
+        if (rc != BE_SQLITE_DONE)
+            return rc;
+
+        Statement relationships;
+        rc = relationships.Prepare(m_db, R"sql(
+            SELECT DISTINCT c.Id, t.Name
+            FROM ec_Class c
+            JOIN ec_ClassMap cm ON cm.ClassId=c.Id AND cm.MapStrategy IN (1,2)
+            JOIN ec_PropertyMap pm ON pm.ClassId=c.Id
+            JOIN ec_PropertyPath pp ON pp.Id=pm.PropertyPathId AND pp.AccessString='ECInstanceId'
+            JOIN ec_Column col ON col.Id=pm.ColumnId AND col.IsVirtual=0
+            JOIN ec_Table t ON t.Id=col.TableId
+            WHERE c.Type=1 AND NOT EXISTS (SELECT 1 FROM ec_ClassHasBaseClasses h WHERE h.ClassId=c.Id)
+        )sql");
+        if (rc != BE_SQLITE_OK)
+            return rc;
+        while ((rc = relationships.Step()) == BE_SQLITE_ROW) {
+            auto cls = m_db.Schemas().GetClass(relationships.GetValueId<ECN::ECClassId>(0));
+            if (cls == nullptr || !cls->IsRelationshipClass())
+                return BE_SQLITE_ERROR;
+            auto inserted = m_relationships.emplace(relationships.GetValueText(1), Relationship{cls->GetRelationshipClassCP(), {}});
+            if (!inserted.second)
+                return BE_SQLITE_ERROR;
+        }
+        return rc == BE_SQLITE_DONE ? BE_SQLITE_OK : rc;
+    }
+
+    void Record(Changes::Change const& change) {
+        auto relationship = m_relationships.find(change.GetTableName());
+        const bool recordRelationship = relationship != m_relationships.end() && !change.IsDelete();
+        const bool recordDelete = change.IsDelete() && m_ecTables.find(change.GetTableName()) != m_ecTables.end();
+        if (!recordRelationship && !recordDelete)
+            return;
+
+        int keyColumn = -1;
+        for (int i = 0; i < change.GetColumnCount(); ++i) {
+            if (!change.IsPrimaryKeyColumn(i))
+                continue;
+            if (keyColumn != -1)
+                return;
+            keyColumn = i;
+        }
+        if (keyColumn == -1)
+            return;
+
+        auto value = change.IsInsert() ? change.GetNewValue(keyColumn) : change.GetOldValue(keyColumn);
+        if (!value.IsValid() || value.IsNull())
+            return;
+        auto id = value.GetValueId<ECInstanceId>();
+        if (!id.IsValid())
+            return;
+        if (recordRelationship)
+            relationship->second.m_changed.insert(id);
+        if (recordDelete)
+            m_deleted.insert(id);
+    }
+
+    static bool AppendMissingEnd(Utf8StringR sql, ECN::ECRelationshipConstraintCR constraint, Utf8CP end) {
+        auto const& classes = constraint.GetConstraintClasses();
+        if (classes.empty())
+            return false;
+        sql.append("(");
+        bool first = true;
+        for (auto cls : classes) {
+            if (cls == nullptr)
+                return false;
+            if (!first)
+                sql.append(" AND ");
+            first = false;
+            sql.append(Utf8PrintfString("NOT EXISTS (SELECT 1 FROM %s%s E WHERE E.ECInstanceId=R.%sECInstanceId)",
+                constraint.GetIsPolymorphic() ? "" : "ONLY ", cls->GetECSqlName().c_str(), end));
+        }
+        sql.append(")");
+        return true;
+    }
+
+    DbResult Check(bool& violation) const {
+        violation = false;
+        for (auto const& entry : m_relationships) {
+            auto const& rel = entry.second;
+            if (rel.m_changed.empty() && m_deleted.empty())
+                continue;
+            Utf8String sourceMissing, targetMissing;
+            if (!AppendMissingEnd(sourceMissing, rel.m_class->GetSource(), "Source") ||
+                !AppendMissingEnd(targetMissing, rel.m_class->GetTarget(), "Target"))
+                return BE_SQLITE_ERROR;
+
+            auto checkIds = [&](Utf8StringCR where, bset<ECInstanceId> const& ids, bool twoParameters) -> DbResult {
+                if (ids.empty())
+                    return BE_SQLITE_OK;
+                ECSqlStatement stmt;
+                Utf8String query = Utf8PrintfString("SELECT R.ECInstanceId FROM %s R WHERE %s LIMIT 1",
+                    rel.m_class->GetECSqlName().c_str(), where.c_str());
+                if (stmt.Prepare(m_db, query.c_str()) != ECSqlStatus::Success)
+                    return BE_SQLITE_ERROR;
+                for (auto id : ids) {
+                    stmt.Reset();
+                    stmt.ClearBindings();
+                    stmt.BindId(1, id);
+                    if (twoParameters)
+                        stmt.BindId(2, id);
+                    auto rc = stmt.Step();
+                    if (rc == BE_SQLITE_ROW) {
+                        violation = true;
+                        return BE_SQLITE_OK;
+                    }
+                    if (rc != BE_SQLITE_DONE)
+                        return rc;
+                }
+                return BE_SQLITE_OK;
+            };
+
+            Utf8String changedWhere = Utf8PrintfString("R.ECInstanceId=? AND (%s OR %s)", sourceMissing.c_str(), targetMissing.c_str());
+            auto rc = checkIds(changedWhere, rel.m_changed, false);
+            if (rc != BE_SQLITE_OK || violation)
+                return rc;
+            Utf8String deletedWhere = Utf8PrintfString("(R.SourceECInstanceId=? AND %s) OR (R.TargetECInstanceId=? AND %s)",
+                sourceMissing.c_str(), targetMissing.c_str());
+            rc = checkIds(deletedWhere, m_deleted, true);
+            if (rc != BE_SQLITE_OK || violation)
+                return rc;
+        }
+        return BE_SQLITE_OK;
+    }
+};
+
 END_UNNAMED_NAMESPACE
 
 #define FILE_BASED_TXN_PROP "fileBasedTxns"
@@ -1856,15 +2009,19 @@ bool TxnManager::HasPendingSchemaChanges() const {
 /*---------------------------------------------------------------------------------**//**
  * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-ChangesetStatus TxnManager::MergeDataChanges(ChangesetPropsCR revision, ChangesetFileReader& changeStream, bool containsSchemaChanges, bool fastForward, bool noUpdateLoop) {
+ChangesetStatus TxnManager::MergeDataChanges(ChangesetPropsCR revision, ChangesetFileReader& changeStream, bool containsSchemaChanges, bool fastForward, bool noUpdateLoop, DbResult* linkTableValidationError) {
     if (TrackChangesetHealthStats())
         Profiler::InitScope(*changeStream.GetDb(), "Apply Changeset", revision.GetChangesetId().c_str(), Profiler::Params(false, true));
     
     if(containsSchemaChanges)
         m_dgndb.ClearECDbCache(); // if changes contain schema changes ecdb cache to be cleared
     
-    DbResult result = ApplyChanges(changeStream, TxnAction::Merge, containsSchemaChanges, false, fastForward, noUpdateLoop);
+    DbResult result = ApplyChanges(changeStream, TxnAction::Merge, containsSchemaChanges, false, fastForward, noUpdateLoop, linkTableValidationError);
     if (result != BE_SQLITE_OK) {
+        if (linkTableValidationError != nullptr && *linkTableValidationError != BE_SQLITE_OK)
+            return ChangesetStatus::SQLiteError;
+        if (linkTableValidationError != nullptr && (result == BE_SQLITE_ABORT || (result & 0xff) == BE_SQLITE_CONSTRAINT))
+            return ChangesetStatus::ApplyError;
         if (changeStream.GetLastErrorMessage().empty())
             m_dgndb.ThrowException("failed to apply changes", result);
         else
@@ -2132,6 +2289,15 @@ void TxnManager::RevertTimelineChanges(std::vector<ChangesetPropsPtr> changesetP
  * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
 ChangesetStatus TxnManager::MergeChangeset(ChangesetPropsCR changeset, bool fastForward, bool noUpdateLoop) {
+    return MergeChangesetImpl(changeset, fastForward, noUpdateLoop, nullptr);
+}
+
+ChangesetStatus TxnManager::MergeChangesetForInteractiveFastForward(ChangesetPropsCR changeset, DbResult& validationError) {
+    validationError = BE_SQLITE_OK;
+    return MergeChangesetImpl(changeset, false, false, HasPendingTxns() ? &validationError : nullptr);
+}
+
+ChangesetStatus TxnManager::MergeChangesetImpl(ChangesetPropsCR changeset, bool fastForward, bool noUpdateLoop, DbResult* linkTableValidationError) {
     ThrowIfChangesetInProgress();
 
     if (m_dgndb.IsReadonly())
@@ -2163,7 +2329,7 @@ ChangesetStatus TxnManager::MergeChangeset(ChangesetPropsCR changeset, bool fast
      * contains DDL changes or if the changeset type includes the Schema change type.
      */
     const bool hasEcOrDdlChanges = containsDDLChanges || changeset.ContainsEcChanges();
-    return MergeDataChanges(changeset, changeStream, hasEcOrDdlChanges, fastForward, noUpdateLoop);
+    return MergeDataChanges(changeset, changeStream, hasEcOrDdlChanges, fastForward, noUpdateLoop, linkTableValidationError);
 }
 
 /*---------------------------------------------------------------------------------**/ /**
@@ -2456,7 +2622,7 @@ public:
 * Apply a changeset to the database. Notify all TxnTables about what was in the Changeset afterwards.
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-DbResult TxnManager::ApplyChanges(ChangeStreamCR changeset, TxnAction action, bool containsSchemaChanges, bool invert, bool fastForward, bool noUpdateLoop) {
+DbResult TxnManager::ApplyChanges(ChangeStreamCR changeset, TxnAction action, bool containsSchemaChanges, bool invert, bool fastForward, bool noUpdateLoop, DbResult* linkTableValidationError) {
     if (invert && fastForward) {
          LOG.error("ApplyChanges() cannot be called with invert & fastForward flag both been set at same time");
         BeAssert(false);
@@ -2564,6 +2730,29 @@ DbResult TxnManager::ApplyChanges(ChangeStreamCR changeset, TxnAction action, bo
         dataApplyArgs.ApplyOnlyDataChanges();
     }
 
+    std::unique_ptr<LinkTableMergeValidator> linkTableValidator;
+    if (linkTableValidationError != nullptr) {
+        linkTableValidator = std::make_unique<LinkTableMergeValidator>(m_dgndb);
+        auto rc = linkTableValidator->Initialize();
+        if (rc != BE_SQLITE_OK) {
+            LOG.errorv("Failed to initialize link-table merge validation: %s", BeSQLiteLib::GetErrorName(rc));
+            *linkTableValidationError = rc;
+            m_dgndb.AbandonChanges();
+            if (containsSchemaChanges) {
+                m_dgndb.ClearECDbCache();
+                m_dgndb.Schemas().OnAfterSchemaChanges().RaiseEvent(m_dgndb, SchemaChangeType::SchemaChangesetApply);
+            }
+            scope.Stop();
+            return rc;
+        }
+        dataApplyArgs.SetFilterChange([&](Changes::Change const& change) {
+            if (containsSchemaChanges && ApplyChangesArgs::IsSchemaChange(change))
+                return ChangeStream::FilterChangeAction::Skip;
+            linkTableValidator->Record(change);
+            return ChangeStream::FilterChangeAction::Accept;
+        });
+    }
+
     scope.Resume();
     if (!m_dgndb.IsReadonly()) {
         const auto result = [&]() {
@@ -2587,6 +2776,25 @@ DbResult TxnManager::ApplyChanges(ChangeStreamCR changeset, TxnAction action, bo
         }
     }
     scope.Stop();
+
+    if (linkTableValidator != nullptr) {
+        bool violation = false;
+        auto rc = linkTableValidator->Check(violation);
+        if (rc != BE_SQLITE_OK || violation) {
+            if (violation)
+                LOG.info("Fast-forward would leave a link-table relationship with a missing endpoint");
+            else {
+                LOG.errorv("Failed to validate link-table relationship endpoints: %s", BeSQLiteLib::GetErrorName(rc));
+                *linkTableValidationError = rc;
+            }
+            m_dgndb.AbandonChanges();
+            if (containsSchemaChanges) {
+                m_dgndb.ClearECDbCache();
+                m_dgndb.Schemas().OnAfterSchemaChanges().RaiseEvent(m_dgndb, SchemaChangeType::SchemaChangesetApply);
+            }
+            return violation ? BE_SQLITE_CONSTRAINT : rc;
+        }
+    }
 
     if (action == TxnAction::Merge) {
         // Inside a pull this is an intermediate state - more changesets may follow, and the rows the

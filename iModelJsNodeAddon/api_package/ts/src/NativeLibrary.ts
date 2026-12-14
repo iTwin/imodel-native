@@ -687,6 +687,8 @@ export declare namespace IModelJsNative {
     public addChildPropagatesChangesToParentRelationship(schemaName: string, relClassName: string): BentleyStatus;
     public invalidateFontMap(): void;
     public applyChangeset(changeSet: ChangesetFileProps, fastForward: boolean, noUpdateLoop?: boolean): void;
+    /** Returns false for a merge conflict, including dangling link-table endpoints. Throws if application or validation cannot run. @internal */
+    public applyChangesetForInteractiveFastForward(changeSet: ChangesetFileProps): boolean;
     public revertTimelineChanges(changeSet: ChangesetFileProps[], skipSchemaChanges: boolean): void;
     public attachChangeCache(changeCachePath: string): DbResult;
     public beginMultiTxnOperation(): DbResult;

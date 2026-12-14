@@ -3324,6 +3324,20 @@ struct NativeDgnDb : BeObjectWrap<NativeDgnDb>, SQLiteOps<DgnDb>
         if (ChangesetStatus::Success != stat)
             BeNapi::ThrowJsException(info.Env(), "error applying changeset", (int)stat, IModelJsNativeErrorKeyHelper::GetITwinError(IModelJsNativeErrorKey::ChangesetError));
     }
+    Napi::Value ApplyChangesetForInteractiveFastForward(NapiInfoCR info) {
+        auto& db = GetWritableDb(info);
+        REQUIRE_ARGUMENT_ANY_OBJ(0, changeset);
+        auto revision = JsInterop::GetChangesetProps(db.GetDbGuid().ToString(), changeset);
+        BeSQLite::DbResult validationError;
+        auto status = db.Txns().MergeChangesetForInteractiveFastForward(*revision, validationError);
+        if (validationError != BE_SQLITE_OK)
+            THROW_JS_BE_SQLITE_EXCEPTION(info.Env(), "Failed to validate link-table relationships", validationError);
+        if (ChangesetStatus::ApplyError == status)
+            return Napi::Boolean::New(Env(), false);
+        if (ChangesetStatus::Success != status)
+            BeNapi::ThrowJsException(info.Env(), "error applying changeset", (int)status, IModelJsNativeErrorKeyHelper::GetITwinError(IModelJsNativeErrorKey::ChangesetError));
+        return Napi::Boolean::New(Env(), true);
+    }
     void RevertTimelineChanges(NapiInfoCR info) {
         auto& db = GetWritableDb(info);
         if (info.Length() < 1 || !info[0].IsArray()) {
@@ -3626,6 +3640,7 @@ struct NativeDgnDb : BeObjectWrap<NativeDgnDb>, SQLiteOps<DgnDb>
             InstanceMethod("addChildPropagatesChangesToParentRelationship", &NativeDgnDb::AddChildPropagatesChangesToParentRelationship),
             InstanceMethod("invalidateFontMap", &NativeDgnDb::InvalidateFontMap),
             InstanceMethod("applyChangeset", &NativeDgnDb::ApplyChangeset),
+            InstanceMethod("applyChangesetForInteractiveFastForward", &NativeDgnDb::ApplyChangesetForInteractiveFastForward),
             InstanceMethod("revertTimelineChanges", &NativeDgnDb::RevertTimelineChanges),
             InstanceMethod("attachChangeCache", &NativeDgnDb::AttachChangeCache),
             InstanceMethod("beginMultiTxnOperation", &NativeDgnDb::BeginMultiTxnOperation),
