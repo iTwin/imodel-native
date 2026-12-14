@@ -9,7 +9,7 @@ Libraries built in `iModelCore/libsrc/`.
 | `compress/snappy` | Google Snappy | 1.2.2 | No |
 | `crashpad` | Chromium Crashpad | 2024-04-11#13 | Yes |
 | `csmap` | CS-MAP | rev 2778 | No |
-| `curl` | libcurl | 8.23.0 | Yes |
+| `curl` | libcurl | 8.24.0 | Yes |
 | `curl` | c-ares (macOS/Linux only) | 1.34.8 | Yes |
 | `facebook` | Facebook Folly | 57.0 | No |
 | `flatbuffers` | FlatBuffers | 1.12.0 | No |
@@ -18,7 +18,7 @@ Libraries built in `iModelCore/libsrc/`.
 | `icu4c` | ICU4C | 78.1 | No |
 | `ios-cmake` | ios-cmake | unknown | No |
 | `libjpegturbo` | libjpeg-turbo | 3.1.2 | No |
-| `openssl` | OpenSSL | 3.5.9 | Yes |
+| `openssl` | OpenSSL | 3.5.10 | Yes |
 | `png` | libpng | 1.6.59 | Yes |
 | `proxyres` | proxyres | unknown | No |
 | `pugixml` | pugixml | 1.15 | Yes |

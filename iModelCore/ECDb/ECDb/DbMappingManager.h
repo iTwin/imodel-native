@@ -87,6 +87,7 @@ struct FkRelationshipMappingInfo final
         ForeignKeyConstraintCustomAttribute const& GetFkConstraintCA() const { return m_fkConstraintCA; }
         ECN::ECRelationshipEnd GetForeignKeyEnd() const;
         ECN::ECRelationshipEnd GetReferencedEnd() const;
+        bool HasPartitionView() const { return m_fkPartitionView != nullptr; }
         ForeignKeyPartitionView const& GetPartitionView() const { return *m_fkPartitionView; }
         ForeignKeyPartitionView& GetPartitionViewR() const { return *m_fkPartitionView; }
     };

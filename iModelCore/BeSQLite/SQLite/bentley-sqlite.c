@@ -26,6 +26,17 @@
 #define SQLITE_OMIT_DEPRECATED          1
 #define SQLITE_USE_URI                  1
 
+// On Windows, keep statement journals in memory up to 256 KiB (SQLite default is 64 KiB). Once a statement journal
+// spills to a temp file, it stays a file until the transaction ends, and BeSQLite keeps write transactions open until
+// saveChanges, so long write workloads otherwise pay for temp-file I/O for most of their run. Temp-file writes are
+// especially costly on Windows.
+// Other platforms keep the default: when the journal spills, SQLite writes it as one chunk of this size, and the Unix
+// write path (seekAndWrite in sqlite3.c) masks each write to 17 bits (nBuf &= 0x1ffff), so a 256 KiB chunk becomes a
+// zero-byte write and the statement fails with SQLITE_FULL.
+#if defined (_WIN32)
+    #define SQLITE_STMTJRNL_SPILL       (256*1024)
+#endif
+
 #define HAVE_STDINT_H
 
 #if defined (__BE_SQLITE_WINRT__)
