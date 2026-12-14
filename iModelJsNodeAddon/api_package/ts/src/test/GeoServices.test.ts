@@ -485,6 +485,17 @@ describe("GeoServices", () => {
           additionalTransform: { helmert2DWithZOffset: { rotDeg: 0, scale: 1, translationX: 10, translationY: 20, translationZ: 30 } },
         },
       });
+      const convert = () => {
+        const { geoCoords } = db.getGeoCoordinatesFromIModelCoordinates({
+          target: JSON.stringify({ horizontalCRS: { id: "LL84" }, verticalCRS: { id: "GEOID" } }),
+          iModelCoords: [{ x: -10, y: -20, z: -30 }],
+        });
+        expect(geoCoords).to.have.lengthOf(1);
+        expect(geoCoords[0].s).to.equal(GeoCoordStatus.Success);
+        return Point3d.fromJSON(geoCoords[0].p);
+      };
+      const before = convert();
+      expect(before.x).to.be.closeTo(0.00269494585, 1.0e-9);
       db.saveChanges();
       db.closeFile();
       db.openIModel(file, OpenMode.Readonly);
@@ -493,6 +504,10 @@ describe("GeoServices", () => {
       expect(restored?.horizontalCRS?.datum?.transforms?.map((t) => t.geocentric?.delta.y)).to.deep.equal([100, 200]);
       expect(restored?.verticalCRS?.id).to.equal("GEOID");
       expect(restored?.additionalTransform?.helmert2DWithZOffset?.translationZ).to.equal(30);
+      const after = convert();
+      expect(after.x).to.be.closeTo(before.x, 1.0e-9);
+      expect(after.y).to.be.closeTo(before.y, 1.0e-9);
+      expect(after.z).to.be.closeTo(before.z, 1.0e-6);
       expect(() => db.updateIModelProps({
         rootSubject: { name: "ignored" }, geographicCoordinateSystem: { horizontalCRS: { id: "LL84" } },
       })).to.throw(/Cannot save geographic coordinate system/).with.property("errorNumber", IModelStatus.WriteError);

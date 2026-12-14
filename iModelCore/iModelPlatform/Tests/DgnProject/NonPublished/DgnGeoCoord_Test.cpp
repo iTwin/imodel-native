@@ -1298,6 +1298,20 @@ R"X({ "horizontalCRS": {
 class SetAndGetDgnGeoCoord : public DgnDbTestFixture
     {
 protected:
+    static void VerifyCachedHorizontalCrs(DgnDbR db, Utf8CP expected)
+        {
+        auto gcs = db.GeoLocation().GetDgnGCS();
+        EXPECT_EQ(gcs, DgnGCS::FromProject(db));
+        if (nullptr == expected)
+            EXPECT_EQ(nullptr, gcs);
+        else
+            {
+            ASSERT_NE(nullptr, gcs);
+            Utf8String name;
+            EXPECT_STREQ(expected, gcs->GetDisplayName(name));
+            }
+        }
+
     static GeoCoordinates::BaseGCSPtr CreateCustomVerticalGcs(Utf8CP name)
         {
         BeJsDocument verticalCrs;
@@ -1438,6 +1452,31 @@ TEST_F(SetAndGetDgnGeoCoord, ReadsLegacyHorizontalCrsFixtures)
         BeJsDocument storedVertical;
         ASSERT_EQ(SUCCESS, stored->ToVerticalJson(storedVertical));
         EXPECT_EQ(withVerticalJson, storedVertical["crsName"].asString().Equals("Legacy fixture height"));
+        project->CloseDb();
+
+        project = DgnDb::OpenIModelDb(&dbStatus, fileName, DgnDb::OpenParams(Db::OpenMode::ReadWrite));
+        ASSERT_TRUE(project.IsValid());
+        ASSERT_NE(nullptr, project->GeoLocation().GetDgnGCS());
+        ASSERT_EQ(BE_SQLITE_OK, project->SavePropertyString(DgnProjectProperty::Description(), "Unrelated edit"));
+        ASSERT_EQ(BE_SQLITE_OK, project->SaveChanges());
+        project->CloseDb();
+
+        project = DgnDb::OpenIModelDb(&dbStatus, fileName, DgnDb::OpenParams(Db::OpenMode::Readonly));
+        ASSERT_TRUE(project.IsValid());
+        EXPECT_FALSE(project->HasProperty(DgnProjectProperty::DgnGCSHorizontalCRS()));
+        uint32_t savedSize;
+        ASSERT_EQ(BE_SQLITE_ROW, project->QueryPropertySize(savedSize, DgnProjectProperty::DgnGCS()));
+        ASSERT_EQ(size, savedSize);
+        bvector<Byte> savedBlob(savedSize);
+        ASSERT_EQ(BE_SQLITE_ROW, project->QueryProperty(savedBlob.data(), savedSize, DgnProjectProperty::DgnGCS()));
+        EXPECT_EQ(0, memcmp(blob, savedBlob.data(), size));
+        EXPECT_EQ(withVerticalJson, project->HasProperty(DgnProjectProperty::DgnGCSVerticalCRS()));
+        if (withVerticalJson)
+            {
+            Utf8String savedVertical;
+            ASSERT_EQ(BE_SQLITE_ROW, project->QueryProperty(savedVertical, DgnProjectProperty::DgnGCSVerticalCRS()));
+            EXPECT_EQ(vertical.Stringify(), savedVertical);
+            }
         project->CloseDb();
         }
     }
@@ -1764,20 +1803,6 @@ TEST_F(SetAndGetDgnGeoCoord, RefreshesHorizontalCrsAfterUndoRedo)
     ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCS()));
     ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
 
-    auto verify = [&](Utf8CP expected)
-        {
-        auto gcs = m_db->GeoLocation().GetDgnGCS();
-        EXPECT_EQ(gcs, DgnGCS::FromProject(*m_db));
-        if (nullptr == expected)
-            EXPECT_EQ(nullptr, gcs);
-        else
-            {
-            ASSERT_NE(nullptr, gcs);
-            Utf8String name;
-            EXPECT_STREQ(expected, gcs->GetDisplayName(name));
-            }
-        };
-
     for (bool withBlob : {false, true})
         {
         BeJsDocument horizontal;
@@ -1806,17 +1831,69 @@ TEST_F(SetAndGetDgnGeoCoord, RefreshesHorizontalCrsAfterUndoRedo)
         // Warm both caches once. Only transaction replay may refresh them from here.
         DgnGCS::InvalidateCache(*m_db);
         Utf8CP fallback = withBlob ? "UTM84-10N" : nullptr;
-        verify(fallback);
+        VerifyCachedHorizontalCrs(*m_db, fallback);
         for (Utf8CP expected : {"UTM84-12N", "UTM84-11N", fallback})
             {
             ASSERT_EQ(DgnDbStatus::Success, txns.ReverseSingleTxn());
-            verify(expected);
+            VerifyCachedHorizontalCrs(*m_db, expected);
             }
         for (Utf8CP expected : {"UTM84-11N", "UTM84-12N", fallback})
             {
             ASSERT_EQ(DgnDbStatus::Success, txns.ReinstateTxn());
-            verify(expected);
+            VerifyCachedHorizontalCrs(*m_db, expected);
             }
+        }
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, RefreshesHorizontalCrsAfterChangesetMerge)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject(Db::OpenMode::ReadWrite, true);
+    ASSERT_TRUE(m_db.IsValid());
+    auto& txns = m_db->Txns();
+    ASSERT_TRUE(txns.IsTracking());
+    auto const& property = DgnProjectProperty::DgnGCSHorizontalCRS();
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(property));
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCSVerticalCRS()));
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCS()));
+    // Reversing the first horizontal change needs a parent even when the seed already has no CRS.
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::Description(), "Horizontal CRS merge baseline"));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+    ASSERT_TRUE(txns.StartCreateChangeset().IsValid());
+    txns.FinishCreateChangeset(-1);
+
+    for (bool withBlob : {false, true})
+        {
+        BeJsDocument horizontal;
+        horizontal["type66Hash"] = "";
+        if (withBlob)
+            {
+            auto legacy = DgnGCS::CreateGCS("UTM84-10N", *m_db);
+            ASSERT_TRUE(legacy.IsValid() && legacy->IsValid());
+            ASSERT_EQ(SUCCESS, legacy->Store(*m_db));
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+            ASSERT_TRUE(txns.StartCreateChangeset().IsValid());
+            txns.FinishCreateChangeset(-1);
+            Utf8String json;
+            ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(json, property));
+            BeJsDocument committed(json);
+            horizontal["type66Hash"] = committed["type66Hash"].asString();
+            ASSERT_FALSE(horizontal["type66Hash"].asString().empty());
+            }
+
+        horizontal["horizontalCRS"]["id"] = "UTM84-11N";
+        ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(property, horizontal.Stringify()));
+        ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+        auto changeset = txns.StartCreateChangeset("-horizontal");
+        ASSERT_TRUE(changeset.IsValid());
+        txns.FinishCreateChangeset(-1, true);
+
+        // Return to the parent, then warm both caches before applying only the horizontal row.
+        txns.ReverseChangeset(*changeset);
+        VerifyCachedHorizontalCrs(*m_db, withBlob ? "UTM84-10N" : nullptr);
+        ASSERT_EQ(ChangesetStatus::Success, txns.MergeChangeset(*changeset, false));
+        VerifyCachedHorizontalCrs(*m_db, "UTM84-11N");
+        BeFileName::BeDeleteFile(changeset->GetFileName());
         }
     }
 
@@ -1871,6 +1948,41 @@ TEST_F(SetAndGetDgnGeoCoord, RefreshesVerticalCrsAfterUndoRedo)
     verifyName("First test height");
     ASSERT_EQ(DgnDbStatus::Success, m_db->Txns().ReinstateTxn());
     verifyName("Second test height");
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, RefreshesHorizontalCrsAfterAbandonWithoutTableHandlers)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    BeFileName fileName;
+    BeTest::GetHost().GetOutputRoot(fileName);
+    fileName.AppendToPath(L"AbandonHorizontalCrsWithoutTableHandlers.ibim");
+    if (BeFileName::DoesPathExist(fileName))
+        BeFileName::BeDeleteFile(fileName);
+
+    DbResult dbStatus;
+    auto project = DgnDb::CreateIModel(&dbStatus, fileName, CreateDgnDbParams("Horizontal CRS rollback cache"));
+    ASSERT_TRUE(project.IsValid());
+    auto& txns = project->Txns();
+    ASSERT_FALSE(txns.IsTracking());
+    auto const& property = DgnProjectProperty::DgnGCSHorizontalCRS();
+    BeJsDocument horizontal;
+    horizontal["type66Hash"] = "";
+    horizontal["horizontalCRS"]["id"] = "UTM84-10N";
+    ASSERT_EQ(BE_SQLITE_OK, project->SavePropertyString(property, horizontal.Stringify()));
+    ASSERT_EQ(BE_SQLITE_OK, project->SaveChanges());
+
+    txns.EnableTracking(true);
+    ASSERT_TRUE(txns.IsTracking());
+    horizontal["horizontalCRS"]["id"] = "UTM84-11N";
+    ASSERT_EQ(BE_SQLITE_OK, project->SavePropertyString(property, horizontal.Stringify()));
+    ASSERT_TRUE(txns.HasDataChanges());
+    DgnGCS::InvalidateCache(*project);
+    VerifyCachedHorizontalCrs(*project, "UTM84-11N");
+    ASSERT_EQ(BE_SQLITE_OK, project->AbandonChanges());
+    ASSERT_FALSE(txns.HasDataChanges());
+    VerifyCachedHorizontalCrs(*project, "UTM84-10N");
+    project->CloseDb();
+    BeFileName::BeDeleteFile(fileName);
     }
 
 TEST_F(SetAndGetDgnGeoCoord, RefreshesVerticalCrsAfterAbandonWithoutTableHandlers)
