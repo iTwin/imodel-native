@@ -5140,6 +5140,13 @@ short const*    type66AppData,
 DgnDbR          cache
 )
     {
+    bool missingDictionaryEntry;
+    return DecodeType66(type66AppData, cache, missingDictionaryEntry);
+    }
+
+DgnGCSP DgnGCS::DecodeType66(short const* type66AppData, DgnDbR cache, bool& missingDictionaryEntry)
+    {
+    missingDictionaryEntry = false;
     // extract the parameters from the type 66.
     CoordinateSystemDgnFormatter*   csf = CoordinateSystemDgnFormatter::GetInstance();
     GeoCoordType66                  extracted;
@@ -5238,10 +5245,17 @@ DgnDbR          cache
 
         else if (NULL == (csParameters = CSMap::CScsloc1(&csProjectionDefinition)))
             {
-//          char    errorMsg[512];
-//          CSMap::CS_errmsg (errorMsg, DIM(errorMsg));
-//          printf ("ERROR: %s trying to create from saved type 66 parameters\n", errorMsg);
-//          BeAssert(false);
+            // CScsloc1 also fails for invalid projections. Check its dictionary dependency only on failure.
+            void* entry = nullptr;
+            if (csProjectionDefinition.dat_knm[0])
+                entry = CSMap::CS_dtloc(csProjectionDefinition.dat_knm);
+            else if (csProjectionDefinition.elp_knm[0])
+                entry = CSMap::CS_eldef(csProjectionDefinition.elp_knm);
+            else
+                return nullptr;
+            missingDictionaryEntry = nullptr == entry;
+            if (entry)
+                CSMap::CS_free(entry);
             return NULL;
             }
         }
@@ -5395,7 +5409,13 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
         {
         if (blob.size() < sizeof(short) + sizeof(GeoCoordType66) || blob.size() < 429 * sizeof(short) + sizeof(ProjectionParams))
             project.ThrowException("Truncated DgnGCS blob", (int)DgnDbStatus::ReadError);
-        legacy = FromGeoCoordType66AppData(reinterpret_cast<short const*>(blob.data()), project);
+        bool missingDictionaryEntry;
+        legacy = DecodeType66(reinterpret_cast<short const*>(blob.data()), project, missingDictionaryEntry);
+        if (missingDictionaryEntry && !useHorizontal)
+            {
+            Logging::LogMessageV("GeoCoord", LOG_WARNING, "Cannot resolve the Type 66 datum or ellipsoid in the available dictionaries");
+            return nullptr;
+            }
         if (legacy.IsNull())
             project.ThrowException("Invalid DgnGCS blob", (int)DgnDbStatus::ReadError);
         }

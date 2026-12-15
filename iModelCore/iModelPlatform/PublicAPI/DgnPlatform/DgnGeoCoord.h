@@ -75,6 +75,7 @@ private:
     ~DgnGCS();
 
     void InitCacheParameters(DgnDbR cache, double paperScale);
+    static DgnGCSP DecodeType66(short const* data, DgnDbR project, bool& missingDictionaryEntry);
     StatusInt EncodeType66(short* data, uint32_t& size, DgnDbR project, bool primary) const;
     StatusInt StoreWithUnits(DgnDbR project, Utf8CP unitsJson);
 
@@ -350,7 +351,8 @@ public:
     * are selected independently using the stored Type 66 hash, with Type 66 as the legacy fallback.
     * If the DgnGCS for the project has previously been requested, it is cached and this call is very efficient.
     * @param    dgnProject        IN      The project to look in.
-    * @return the DgnGCS for this project or NULL if the project is not geo-located
+    * @return the DgnGCS for this project or NULL if the project is not geo-located or its
+    * legacy Type 66 definition requires an unavailable datum or ellipsoid.
     * @remarks Do not call delete on the returned point
     * @bsimethod
     +---------------+---------------+---------------+---------------+---------------+------*/

@@ -313,6 +313,64 @@ describe("GeoServices", () => {
     }
   });
 
+  it("opens a legacy Type 66 iModel without coordinate dictionaries", () => {
+    const file = path.join(getOutputDir(), "LegacyType66.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      db.createIModel(file, { rootSubject: { name: "Legacy Type 66" } });
+      expect(db.getIModelProps().geographicCoordinateSystem).to.be.undefined;
+      db.updateIModelProps({
+        rootSubject: { name: "ignored" },
+        geographicCoordinateSystem: { horizontalCRS: { id: "IN83-WF" } },
+      });
+      for (const name of ["DgnGCSHorizontalCRS", "DgnGCSVerticalCRS"])
+        db.saveFileProperty({ namespace: "dgn_Db", name }, undefined, undefined);
+      db.saveChanges();
+      db.closeFile();
+
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.getIModelProps().geographicCoordinateSystem?.horizontalCRS?.id).to.equal("IN83-WF");
+      db.closeFile();
+
+      // The suite's dictionary workspace is process-global.
+      const script = `
+        const assert = require("node:assert/strict");
+        const addon = require(process.argv[1]);
+        const db = new addon.DgnDb();
+        db.openIModel(process.argv[2], ${OpenMode.Readonly});
+        try {
+          assert.equal(db.getIModelProps().geographicCoordinateSystem, undefined);
+        } finally {
+          db.closeFile();
+        }
+      `;
+      const result = spawnSync(process.execPath, ["-e", script, getLocalBuildOfAddonPath(), file], { encoding: "utf8" });
+      expect(result.status, result.stderr).to.equal(0);
+    } finally {
+      if (db.isOpen())
+        db.closeFile();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it("rejects a truncated Type 66 record", () => {
+    const file = path.join(getOutputDir(), "TruncatedType66.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      db.createIModel(file, { rootSubject: { name: "Truncated Type 66" } });
+      db.saveFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, undefined, new Uint8Array([1, 2]));
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(() => db.getIModelProps()).to.throw(/Truncated DgnGCS blob/).with.property("errorNumber", IModelStatus.ReadError);
+    } finally {
+      db.closeFile();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
   it("ignores named vertical coordinate reference system metadata after Type 66 changes", () => {
     const iModelPath = path.join(getOutputDir(), "StaleNamedVerticalCrs.bim");
     fs.rmSync(iModelPath, { force: true });
