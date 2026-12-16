@@ -30,6 +30,73 @@ MainSchemaManager const& SchemaImportContext::GetSchemaManager() const { return 
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+bvector<ECN::ECClassId> const& SchemaImportContext::GetPersistedNavRelationshipIdsForColumn(DbColumnId columnId) const
+    {
+    auto it = m_persistedNavRelIdsByColumn.find(columnId);
+    if (it != m_persistedNavRelIdsByColumn.end())
+        return it->second;
+
+    bvector<ECN::ECClassId>& navRelIds = m_persistedNavRelIdsByColumn[columnId];
+    CachedStatementPtr stmt = m_ecdb.GetImpl().GetCachedSqliteStatement(
+        "WITH ColPaths AS ("
+        "  SELECT DISTINCT PropertyPathId FROM main." TABLE_PropertyMap " WHERE ColumnId = ?1"
+        ") "
+        "SELECT DISTINCT p.NavigationRelationshipClassId "
+        "FROM ColPaths cp "
+        "JOIN main." TABLE_PropertyPath " pp ON pp.Id = cp.PropertyPathId "
+        "JOIN main." TABLE_Property " p ON p.Id = pp.RootPropertyId "
+        "WHERE p.NavigationRelationshipClassId IS NOT NULL");
+    BeAssert(stmt.IsValid());
+    if (!stmt.IsValid())
+        return navRelIds;
+
+    stmt->BindId(1, columnId);
+    while (stmt->Step() == BE_SQLITE_ROW)
+        {
+        ECN::ECClassId const relId = stmt->GetValueId<ECN::ECClassId>(0);
+        if (relId.IsValid())
+            navRelIds.push_back(relId);
+        }
+
+    return navRelIds;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+bset<ECN::ECClassId> const& SchemaImportContext::GetNavRelationshipClassAndAncestorIds(ECN::ECClassId navRelId) const
+    {
+    auto it = m_navRelClassAndAncestorIds.find(navRelId);
+    if (it != m_navRelClassAndAncestorIds.end())
+        return it->second;
+
+    bset<ECN::ECClassId>& classIds = m_navRelClassAndAncestorIds[navRelId];
+    // CROSS JOIN enforces starting from the narrow NavigationRelationshipClassId lookup rather
+    // than scanning ec_cache_ClassHierarchy from a wide base class.
+    CachedStatementPtr stmt = m_ecdb.GetImpl().GetCachedSqliteStatement(
+        "SELECT DISTINCT chBase.BaseClassId "
+        "FROM main." TABLE_Property " p "
+        "CROSS JOIN main." TABLE_ClassHierarchyCache " chNav ON chNav.BaseClassId = p.ClassId "
+        "CROSS JOIN main." TABLE_ClassHierarchyCache " chBase ON chBase.ClassId = chNav.ClassId "
+        "WHERE p.NavigationRelationshipClassId = ?1");
+    BeAssert(stmt.IsValid());
+    if (!stmt.IsValid())
+        return classIds;
+
+    stmt->BindId(1, navRelId);
+    while (stmt->Step() == BE_SQLITE_ROW)
+        {
+        ECN::ECClassId const id = stmt->GetValueId<ECN::ECClassId>(0);
+        if (id.IsValid())
+            classIds.insert(id);
+        }
+
+    return classIds;
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 void SchemaImportContext::ReportMappingFailureDiagnostics() const
     {
     // Only report when this import performed remapping work. For all other mapping failures

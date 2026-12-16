@@ -231,6 +231,115 @@ TEST_F(ECSqlPragmasTestFixture, ValidateMappingsAfterDuplicateAccessStringIsRepa
     }
 
 //---------------------------------------------------------------------------------------
+// PRAGMA validate_persisted_mappings must clear the full ECDb cache before reloading
+// DbSchema (so live InstanceWriter / ECSqlStatement caches cannot hold dangling pointers),
+// keep the pragma statement itself valid to step, and invoke external IIssueListeners
+// without holding ECDb's internal mutex (so re-entrant listeners cannot deadlock).
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ECSqlPragmasTestFixture, ValidatePersistedMappingsClearsCacheAndAllowsReentrantListener)
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("validate_warm_cache.ecdb", SchemaItem(R"xml(
+        <ECSchema schemaName="WarmValidation" alias="wv" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+          <ECEntityClass typeName="Entity">
+            <ECProperty propertyName="P1" typeName="string"/>
+            <ECProperty propertyName="P2" typeName="string"/>
+          </ECEntityClass>
+        </ECSchema>
+    )xml")));
+
+    // Warm up InstanceWriter's MRU statement cache (which caches ClassMap* / PropertyMap* pointers).
+    auto insertViaInstanceWriter = [this](Utf8CP p1, Utf8CP p2, ECInstanceKey& outKey)
+        {
+        BeJsDocument doc;
+        doc.Parse(Utf8PrintfString(R"json({"className":"WarmValidation.Entity","p1":"%s","p2":"%s"})json", p1, p2));
+        ASSERT_FALSE(doc.hasParseError());
+        InstanceWriter::InsertOptions opts;
+        opts.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, m_ecdb.GetInstanceWriter().Insert(doc, opts, outKey)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        };
+
+    ECInstanceKey key1;
+    insertViaInstanceWriter("a1", "b1", key1);
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Keep a prepared ECSqlStatement alive across PRAGMA validate_persisted_mappings without calling ClearECDbCache().
+    ECSqlStatement liveSelect;
+    ASSERT_EQ(ECSqlStatus::Success, liveSelect.Prepare(m_ecdb, "SELECT P1 FROM wv.Entity"));
+
+    // Introduce a persisted mapping issue so an external IIssueListener is actually invoked during validation.
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(R"sql(
+        UPDATE ec_PropertyPath SET AccessString='P1'
+        WHERE RootPropertyId = (
+            SELECT p.Id FROM ec_Property p
+              JOIN ec_Class c ON c.Id=p.ClassId
+              JOIN ec_Schema s ON s.Id=c.SchemaId
+            WHERE s.Name='WarmValidation' AND c.Name='Entity' AND p.Name='P2')
+    )sql"));
+
+    struct ReentrantIssueListener final : ECN::IIssueListener
+        {
+        ECDbCR m_db;
+        int m_callbackCount = 0;
+        bool m_reenteredSuccessfully = false;
+
+        explicit ReentrantIssueListener(ECDbCR db) : m_db(db) {}
+        void _OnIssueReported(ECN::IssueSeverity, ECN::IssueCategory, ECN::IssueType, ECN::IssueId, Utf8CP) const override
+            {
+            auto* self = const_cast<ReentrantIssueListener*>(this);
+            ++self->m_callbackCount;
+            self->m_reenteredSuccessfully = (m_db.Schemas().GetClass("WarmValidation", "Entity") != nullptr);
+            }
+        };
+
+    ReentrantIssueListener listener(m_ecdb);
+    ASSERT_EQ(SUCCESS, m_ecdb.AddIssueListener(listener));
+
+    // Do NOT call ClearECDbCache() first: the pragma must safely clear all ECDb caches itself.
+    ECSqlStatement pragmaStmt;
+    ASSERT_EQ(ECSqlStatus::Success, pragmaStmt.Prepare(m_ecdb, "PRAGMA validate_persisted_mappings OPTIONS enable_experimental_features"));
+    bool foundDuplicate = false;
+    while (BE_SQLITE_ROW == pragmaStmt.Step())
+        foundDuplicate |= Utf8String(pragmaStmt.GetValueText(3)).Equals("ECDb_0116");
+
+    pragmaStmt.Finalize();
+    m_ecdb.RemoveIssueListener();
+
+    EXPECT_TRUE(foundDuplicate);
+    EXPECT_GT(listener.m_callbackCount, 0);
+    EXPECT_TRUE(listener.m_reenteredSuccessfully);
+
+    // Pre-existing ECSqlStatement must be invalidated rather than dereferencing freed ClassMap/DbTable objects.
+    EXPECT_EQ(BE_SQLITE_ERROR, liveSelect.Step());
+    liveSelect.Finalize();
+
+    // Repair the mapping and run the pragma again while keeping InstanceWriter warm, then write again via InstanceWriter.
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(R"sql(
+        UPDATE ec_PropertyPath SET AccessString='P2'
+        WHERE RootPropertyId = (
+            SELECT p.Id FROM ec_Property p
+              JOIN ec_Class c ON c.Id=p.ClassId
+              JOIN ec_Schema s ON s.Id=c.SchemaId
+            WHERE s.Name='WarmValidation' AND c.Name='Entity' AND p.Name='P2')
+    )sql"));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    ASSERT_EQ(ECSqlStatus::Success, pragmaStmt.Prepare(m_ecdb, "PRAGMA validate_persisted_mappings OPTIONS enable_experimental_features"));
+    EXPECT_EQ(BE_SQLITE_DONE, pragmaStmt.Step());
+    pragmaStmt.Finalize();
+
+    // Subsequent InstanceWriter insert must rebuild cleanly against the reloaded DbSchema without UAF.
+    ECInstanceKey key2;
+    insertViaInstanceWriter("a2", "b2", key2);
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    ECSqlStatement countStmt;
+    ASSERT_EQ(ECSqlStatus::Success, countStmt.Prepare(m_ecdb, "SELECT COUNT(*) FROM wv.Entity"));
+    ASSERT_EQ(BE_SQLITE_ROW, countStmt.Step());
+    EXPECT_EQ(2, countStmt.GetValueInt(0));
+    }
+
+//---------------------------------------------------------------------------------------
 // A pragma must execute its underlying logic against the data-source connection (the read-only
 // connection used to execute the statement), not the schema/parse connection. This mirrors regular
 // ECSQL, which prepares/steps against the data-source connection. In concurrent query the parse

@@ -328,6 +328,9 @@ std::unique_ptr<StorageDescription> StorageDescription::Create(ClassMap const& c
         for (ForeignKeyPartitionView::Partition const* partition : fkView->GetPartitions(true/*onlyPhysical*/))
             {
             DbTable const& endTable = partition->GetTable();
+            if (storageDescription->GetHorizontalPartition(endTable) != nullptr)
+                continue;
+
             const LightweightCache::RelationshipEnd foreignEnd = relClassMap.GetForeignEnd() == ECRelationshipEnd::ECRelationshipEnd_Source ? LightweightCache::RelationshipEnd::Source : LightweightCache::RelationshipEnd::Target;
             Partition* hp = storageDescription->AddHorizontalPartition(endTable, true);
             for (auto const& kvpair : lwmc.GetConstraintClassesForRelationshipClass(classId))

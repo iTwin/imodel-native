@@ -333,7 +333,7 @@ export declare namespace IModelJsNative {
      * Throws if the statement cannot be prepared or bound.
      * @param args Flat `[key, type, value, ...]` triples: `key` is the parameter index or name as a string, `type` and
      * `value` are as serialized by `QueryBinder`.
-     * @param rowFlags Row rendering options: 1 = abbreviateBlobs, 2 = classIdsToClassNames, 4 = useJsName,
+     * @param rowFlags Row rendering options: 1 = abbreviateBlobs, 2 = classIdsToClassNames, 4 = useJsNames,
      * 8 = doNotConvertClassIdsToClassNamesWhenAliased.
      * @param maxRows On a read-only db, the size of the first batch, stepped by this call; 0 defers stepping.
      * A writable db never steps here, so rows reflect writes made before the first `stepBatch` call. Nor does a
@@ -481,8 +481,11 @@ export declare namespace IModelJsNative {
   interface ECSqlRowAdaptorOptions {
     abbreviateBlobs?: boolean;
     classIdsToClassNames?: boolean;
-    useJsName?: boolean;
+    useJsNames?: boolean;
     doNotConvertClassIdsToClassNamesWhenAliased?: boolean; // backward compatibility
+    /** Include null-valued properties and trailing columns; native JavaScript values are undefined. */
+    includeNulls?: boolean;
+    useClassFullNameInsteadofClassName?: boolean;
   }
 
   interface EmbeddedFileProps {

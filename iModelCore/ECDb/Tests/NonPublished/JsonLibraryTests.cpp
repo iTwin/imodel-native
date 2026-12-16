@@ -124,6 +124,55 @@ TEST(BeJsTests, Int64Rendering)
     ASSERT_STREQ(expectedNegativeInt64Str.c_str(), jsonStr.c_str());
     }
 
+//---------------------------------------------------------------------------------------
+// Copying a string keeps the part after an embedded NUL, so a malformed value stays malformed.
+// @bsitest
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST(BeJsTests, FromKeepsEmbeddedNul)
+    {
+    BeJsDocument src;
+    src.Parse(R"json({ "s": "12\u0000abc", "bin": "encoding=base64;AQID\u0000AQ" })json");
+    ASSERT_FALSE(src.hasParseError());
+
+    BeJsDocument copy;
+    copy.From(src);
+    EXPECT_EQ(Utf8String("12\0abc", 6), copy["s"].ToUtf8String());
+    EXPECT_EQ(Utf8String("encoding=base64;AQID\0AQ", 23), copy["bin"].ToUtf8String());
+    EXPECT_TRUE(copy["bin"].isMalformedBase64String());
+    }
+
+//---------------------------------------------------------------------------------------
+// GetBinary keeps decoding a malformed base64 string up to its first invalid character, as callers such as
+// DgnTexture::_FromJson rely on. isMalformedBase64String lets a caller reject such a string instead.
+// @bsitest
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST(BeJsTests, GetBinaryIsLenientForMalformedBase64)
+    {
+    BeJsDocument doc;
+    doc.Parse(R"json({ "valid": "encoding=base64;AQID", "newline": "encoding=base64;AQID\n", "nul": "encoding=base64;AQID\u0000AQ", "plain": "AQ!D" })json");
+    ASSERT_FALSE(doc.hasParseError());
+
+    const std::vector<Byte> expected = {1, 2, 3};
+    for (Utf8CP name : {"valid", "newline", "nul"})
+        {
+        std::vector<Byte> data;
+        EXPECT_EQ(SUCCESS, doc[name].GetBinary(data)) << name;
+        EXPECT_EQ(expected, data) << name;
+        }
+    EXPECT_FALSE(doc["valid"].isMalformedBase64String());
+    EXPECT_TRUE(doc["newline"].isMalformedBase64String());
+    EXPECT_TRUE(doc["nul"].isMalformedBase64String());
+    EXPECT_FALSE(doc["plain"].isMalformedBase64String());
+
+    // Copying a valid base64 string still copies its bytes.
+    BeJsDocument copy;
+    copy.From(doc);
+    std::vector<Byte> data;
+    EXPECT_EQ(SUCCESS, copy["valid"].GetBinary(data));
+    EXPECT_EQ(expected, data);
+    EXPECT_EQ(Utf8String("encoding=base64;AQID\n"), copy["newline"].ToUtf8String());
+    }
+
 struct RapidJsonTests : public ECDbTestFixture
  {};
 

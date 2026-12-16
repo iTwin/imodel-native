@@ -30,10 +30,14 @@ Utf8StringCR HashableBase::GetHash() const
 +---------------+---------------+---------------+---------------+---------------+------*/
 void HashableBase::InvalidateHash()
     {
-    BeMutexHolder lock(m_mutex);
-    if (nullptr != m_parent)
-        m_parent->InvalidateHash();
-    m_hash.clear();
+    HashableBase* parent = nullptr;
+        {
+        BeMutexHolder lock(m_mutex);
+        m_hash.clear();
+        parent = m_parent;
+        }
+    if (nullptr != parent)
+        parent->InvalidateHash();
     }
 
 /*---------------------------------------------------------------------------------**//**

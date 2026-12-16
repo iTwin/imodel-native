@@ -18,14 +18,14 @@ BEGIN_ECDBUNITTESTS_NAMESPACE
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
-SchemaItem operator"" _schema(const char* s, size_t n) {
+SchemaItem operator""_schema(const char* s, size_t n) {
     return SchemaItem(s);
     }
 
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
-BeJsDocument operator"" _json(const char* s, size_t n) {
+BeJsDocument operator""_json(const char* s, size_t n) {
     BeJsDocument json;
     json.Parse(s);
     EXPECT_FALSE(json.hasParseError());

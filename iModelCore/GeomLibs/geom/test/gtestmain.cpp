@@ -130,7 +130,6 @@ class BeGTestListener : public ::testing::EmptyTestEventListener
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-extern "C"
 int main (int argc, char **argv)
     {
     ::testing::InitGoogleTest (&argc, argv);
