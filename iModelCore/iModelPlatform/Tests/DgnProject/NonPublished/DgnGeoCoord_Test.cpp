@@ -1731,12 +1731,18 @@ TEST_F(SetAndGetDgnGeoCoord, SelectsHorizontalAndVerticalRecordsIndependently)
     ASSERT_EQ(SUCCESS, legacy->CreateGeoCoordType66(blob, size, *m_db, true));
     ASSERT_EQ(BE_SQLITE_OK, m_db->SaveProperty(DgnProjectProperty::DgnGCS(), blob, size));
     auto hash = MD5()(blob, size);
-    BeJsDocument horizontal, vertical;
     for (bool useHorizontal : {false, true})
         for (bool useVertical : {false, true})
             {
+            BeJsDocument horizontal, vertical;
             horizontal["horizontalCRS"]["id"] = useHorizontal ? "UTM84-11N" : "Invalid stale CRS";
             horizontal["type66Hash"] = useHorizontal ? hash.c_str() : "";
+            if (!useHorizontal)
+                {
+                horizontal["verticalCRS"]["id"] = "ELLIPSOID";
+                horizontal["additionalTransform"] = "invalid";
+                horizontal["paperScale"] = "invalid";
+                }
             vertical["verticalCRS"]["id"] = useVertical ? "ELLIPSOID" : "Invalid stale CRS";
             vertical["type66Hash"] = useVertical ? hash.c_str() : "";
             ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), horizontal.Stringify()));
@@ -1768,6 +1774,9 @@ TEST_F(SetAndGetDgnGeoCoord, RejectsInvalidHorizontalRecordsWithoutCachingFailur
 
     for (Utf8CP json : {R"json({"horizontalCRS":{"id":"LL84"}})json",
                         R"json({"horizontalCRS":null,"type66Hash":"stale"})json",
+                        R"json({"horizontalCRS":{"id":"LL84"},"type66Hash":"","verticalCRS":{"id":"ELLIPSOID"}})json",
+                        R"json({"horizontalCRS":{"id":"LL84"},"type66Hash":"","paperScale":"2"})json",
+                        R"json({"horizontalCRS":{"id":"LL84"},"type66Hash":"","paperScale":0})json",
                         R"json({"horizontalCRS":{"id":"Not-a-real-CRS"},"type66Hash":""})json"})
         {
         ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), json));

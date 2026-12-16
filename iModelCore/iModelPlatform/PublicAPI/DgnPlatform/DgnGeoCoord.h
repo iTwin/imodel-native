@@ -75,7 +75,7 @@ private:
     ~DgnGCS();
 
     void InitCacheParameters(DgnDbR cache, double paperScale);
-    static DgnGCSP DecodeType66(short const* data, DgnDbR project, bool& missingDictionaryEntry);
+    static DgnGCSP DecodeType66(short const* data, DgnDbR project, bool* missingDictionaryEntry = nullptr);
     StatusInt EncodeType66(short* data, uint32_t& size, DgnDbR project, bool primary) const;
     StatusInt StoreWithUnits(DgnDbR project, Utf8CP unitsJson);
 

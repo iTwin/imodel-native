@@ -324,6 +324,7 @@ describe("GeoServices", () => {
         rootSubject: { name: "ignored" },
         geographicCoordinateSystem: { horizontalCRS: { id: "IN83-WF" } },
       });
+      // Passing undefined for both values deletes the JSON properties, leaving only Type 66 as in a legacy iModel.
       for (const name of ["DgnGCSHorizontalCRS", "DgnGCSVerticalCRS"])
         db.saveFileProperty({ namespace: "dgn_Db", name }, undefined, undefined);
       db.saveChanges();

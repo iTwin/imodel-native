@@ -663,62 +663,66 @@ DgnDbStatus JsInterop::SimplifyElementGeometry(DgnDbR db, Napi::Object simplifyA
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-void JsInterop::UpdateProjectExtents(DgnDbR dgndb, BeJsConst newExtents) try {
-    auto& geolocation = dgndb.GeoLocation();
-    AxisAlignedBox3d extents;
-    extents.FromJson(newExtents);
-    geolocation.SetProjectExtents(extents);
-    geolocation.Save();
-} catch (std::runtime_error const& error) {
-    THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
+void JsInterop::UpdateProjectExtents(DgnDbR dgndb, BeJsConst newExtents) {
+    try {
+        auto& geolocation = dgndb.GeoLocation();
+        AxisAlignedBox3d extents;
+        extents.FromJson(newExtents);
+        geolocation.SetProjectExtents(extents);
+        geolocation.Save();
+    } catch (std::runtime_error const& error) {
+        THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
+    }
 }
 
 /*---------------------------------------------------------------------------------**//**
  @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-void JsInterop::UpdateIModelProps(DgnDbR dgndb, BeJsConst props) try {
-    GeoCoordinates::BaseGCSPtr newGCS;
-    auto gcsJson = props[json_geographicCoordinateSystem()];
-    if (!gcsJson.isNull()) {
-        newGCS = GeoCoordinates::BaseGCS::CreateGCS();
-        if (!newGCS.IsValid())
-            THROW_JS_DGN_DB_EXCEPTION(Env(), "Could not create geographic coordinate system", DgnDbStatus::BadRequest);
+void JsInterop::UpdateIModelProps(DgnDbR dgndb, BeJsConst props) {
+    try {
+        GeoCoordinates::BaseGCSPtr newGCS;
+        auto gcsJson = props[json_geographicCoordinateSystem()];
+        if (!gcsJson.isNull()) {
+            newGCS = GeoCoordinates::BaseGCS::CreateGCS();
+            if (!newGCS.IsValid())
+                THROW_JS_DGN_DB_EXCEPTION(Env(), "Could not create geographic coordinate system", DgnDbStatus::BadRequest);
 
-        Utf8String errorFacingMessage;
-        if (SUCCESS != newGCS->FromJson(gcsJson, errorFacingMessage) || !newGCS->IsValid()) {
-            Utf8String message("Invalid geographic coordinate system");
-            if (!errorFacingMessage.empty())
-                message.append(": ").append(errorFacingMessage);
+            Utf8String errorFacingMessage;
+            if (SUCCESS != newGCS->FromJson(gcsJson, errorFacingMessage) || !newGCS->IsValid()) {
+                Utf8String message("Invalid geographic coordinate system");
+                if (!errorFacingMessage.empty())
+                    message.append(": ").append(errorFacingMessage);
 
-            THROW_JS_DGN_DB_EXCEPTION(Env(), message.c_str(), DgnDbStatus::BadArg);
+                THROW_JS_DGN_DB_EXCEPTION(Env(), message.c_str(), DgnDbStatus::BadArg);
+            }
         }
+
+        auto& geolocation = dgndb.GeoLocation();
+        auto extJson = props[json_projectExtents()];
+        if (!extJson.isNull()) {
+            AxisAlignedBox3d extents;
+            extents.FromJson(props[json_projectExtents()]);
+            geolocation.SetProjectExtents(extents);
+        }
+        auto orgJson = props[json_globalOrigin()];
+        if (!orgJson.isNull())
+            geolocation.SetGlobalOrigin(BeJsGeomUtils::ToDPoint3d(orgJson));
+
+        auto ecefJson = props[json_ecefLocation()];
+        if (!ecefJson.isNull()) {
+            EcefLocation ecef;
+            ecef.FromJson(ecefJson);
+            geolocation.SetEcefLocation(ecef);
+        }
+
+        if (newGCS.IsValid())
+            geolocation.SetGCS(newGCS.get());
+
+        geolocation.Save();
+    } catch (std::runtime_error const& error) {
+        // A native DgnDb without an associated JS iModelDb reports save errors as std::runtime_error.
+        THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
     }
-
-    auto& geolocation = dgndb.GeoLocation();
-    auto extJson = props[json_projectExtents()];
-    if (!extJson.isNull()) {
-        AxisAlignedBox3d extents;
-        extents.FromJson(props[json_projectExtents()]);
-        geolocation.SetProjectExtents(extents);
-    }
-    auto orgJson = props[json_globalOrigin()];
-    if (!orgJson.isNull())
-        geolocation.SetGlobalOrigin(BeJsGeomUtils::ToDPoint3d(orgJson));
-
-    auto ecefJson = props[json_ecefLocation()];
-    if (!ecefJson.isNull()) {
-        EcefLocation ecef;
-        ecef.FromJson(ecefJson);
-        geolocation.SetEcefLocation(ecef);
-    }
-
-    if (newGCS.IsValid())
-        geolocation.SetGCS(newGCS.get());
-
-    geolocation.Save();
-} catch (std::runtime_error const& error) {
-    // A native DgnDb without an associated JS iModelDb reports save errors as std::runtime_error.
-    THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
 }
 
 /*---------------------------------------------------------------------------------**//**

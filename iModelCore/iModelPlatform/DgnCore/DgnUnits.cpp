@@ -454,7 +454,8 @@ void DgnGeoLocation::Save()
     if (ProjectExtentsSource::Calculated != m_extentSource)
         jsonObj[json_extentsSource()] = (int) m_extentSource;
 
-    // Save GCS if it has been set
+    // Save GCS if it has been set.
+    // Let StoreWithUnits validate the pending GCS so an invalid one fails the save instead of saving only the units.
     if (m_GCSHasBeenSet && m_gcs)
         {
         auto status = m_gcs->StoreWithUnits(m_dgndb, jsonObj.Stringify().c_str());
