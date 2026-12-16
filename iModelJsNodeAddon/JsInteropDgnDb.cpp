@@ -941,29 +941,32 @@ struct AspectBatch {
             m_db.CallJsHandlerMethod(hook.first, postHook, hook.second);
     }
 
-    // Writes the queued aspects, then sets LastMod of every owning element with one statement instead of updating each
-    // owner. The handlers of the owning elements and their parents are not called.
+    // Writes the queued aspects, then sets only the LastMod of each owning element instead of updating it. The handlers of the
+    // owning elements and their parents are not called.
     void TouchOwners() {
-        DgnElementIdSet ownerIds;
         for (auto& owner : m_owners) {
             for (auto& write : owner.m_writes) {
                 if (!write())
                     FailSql(m_writeRc, m_writeError);
             }
-            ownerIds.insert(owner.m_id);
         }
-        if (ownerIds.empty())
+        if (m_owners.empty())
             return;
-        CachedStatementPtr stmt = m_db.GetCachedStatement("UPDATE " BIS_TABLE(BIS_CLASS_Element) " SET LastMod=julianday('now') WHERE InVirtualSet(?,Id)");
+        CachedStatementPtr stmt = m_db.GetCachedStatement("UPDATE " BIS_TABLE(BIS_CLASS_Element) " SET LastMod=julianday('now') WHERE Id=?");
         if (!stmt.IsValid())
             Fail(DgnDbStatus::SQLiteError, "failed to prepare the update of the owning elements");
-        stmt->BindVirtualSet(1, ownerIds);
-        DbResult rc = stmt->Step();
-        if (BE_SQLITE_DONE != rc)
-            FailSql(rc, "failed to update the owning elements");
-        if ((size_t) m_db.GetModifiedRowCount() != ownerIds.size())
-            Fail(DgnDbStatus::NotFound, "an owning element no longer exists");
-        // Cached elements stay valid: LastMod is not cached, it is queried from the db.
+        for (auto& owner : m_owners) {
+            stmt->BindId(1, owner.m_id);
+            DbResult rc = stmt->Step();
+            if (BE_SQLITE_DONE != rc)
+                FailSql(rc, Utf8PrintfString("failed to update owning element %s", owner.m_id.ToHexStr().c_str()));
+            if (1 != m_db.GetModifiedRowCount())
+                Fail(DgnDbStatus::NotFound, Utf8PrintfString("owning element %s no longer exists", owner.m_id.ToHexStr().c_str()));
+            stmt->Reset();
+            // LastMod is not cached on the element, but its aspects may be. Update drops them from the original element.
+            if (DgnElementCP loaded = m_db.Elements().FindLoadedElement(owner.m_id))
+                loaded->DropCachedAspects();
+        }
     }
 };
 
