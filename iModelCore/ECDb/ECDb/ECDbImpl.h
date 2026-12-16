@@ -154,8 +154,11 @@ private:
     SettingsManager m_settingsManager;
     StatementCache m_sqliteStatementCache;
     mutable std::unique_ptr<InstanceReader> m_instanceReader;
+    mutable std::atomic<InstanceReader*> m_instanceReaderPtr {nullptr};
     mutable std::unique_ptr<InstanceWriter> m_instanceWriter;
+    mutable std::atomic<InstanceWriter*> m_instanceWriterPtr {nullptr};
     mutable std::unique_ptr<InstanceRepository> m_instanceRepo;
+    mutable std::atomic<InstanceRepository*> m_instanceRepoPtr {nullptr};
     BeBriefcaseBasedIdSequenceManager m_idSequenceManager;
     static const uint32_t s_instanceIdSequenceKey = 0;
     mutable bmap<DbFunctionKey, DbFunction*, DbFunctionKey::Comparer> m_sqlFunctions;
@@ -261,31 +264,43 @@ public:
     //! an error from any of its methods.
     ClearCacheCounter const& GetClearCacheCounter() const { return m_clearCacheCounter; }
     InstanceReader& GetInstanceReader() const {
-        if (m_instanceReader == nullptr) {
+        InstanceReader* reader = m_instanceReaderPtr.load(std::memory_order_acquire);
+        if (reader == nullptr) {
             BeMutexHolder holder(m_mutex);
-            if (m_instanceReader == nullptr) {
+            reader = m_instanceReaderPtr.load(std::memory_order_relaxed);
+            if (reader == nullptr) {
                 m_instanceReader = std::make_unique<InstanceReader>(m_ecdb);
+                reader = m_instanceReader.get();
+                m_instanceReaderPtr.store(reader, std::memory_order_release);
             }
         }
-        return *m_instanceReader;
+        return *reader;
     }
     InstanceWriter& GetInstanceWriter() const {
-        if (m_instanceWriter == nullptr) {
+        InstanceWriter* writer = m_instanceWriterPtr.load(std::memory_order_acquire);
+        if (writer == nullptr) {
             BeMutexHolder holder(m_mutex);
-            if (m_instanceWriter == nullptr) {
+            writer = m_instanceWriterPtr.load(std::memory_order_relaxed);
+            if (writer == nullptr) {
                 m_instanceWriter = std::make_unique<InstanceWriter>(m_ecdb);
+                writer = m_instanceWriter.get();
+                m_instanceWriterPtr.store(writer, std::memory_order_release);
             }
         }
-        return *m_instanceWriter;
+        return *writer;
     }
     InstanceRepository& GetInstanceRepository() const {
-        if (m_instanceRepo == nullptr) {
+        InstanceRepository* repo = m_instanceRepoPtr.load(std::memory_order_acquire);
+        if (repo == nullptr) {
             BeMutexHolder holder(m_mutex);
-            if (m_instanceRepo == nullptr) {
+            repo = m_instanceRepoPtr.load(std::memory_order_relaxed);
+            if (repo == nullptr) {
                 m_instanceRepo = std::make_unique<InstanceRepository>(m_ecdb);
+                repo = m_instanceRepo.get();
+                m_instanceRepoPtr.store(repo, std::memory_order_release);
             }
         }
-        return *m_instanceRepo;
+        return *repo;
     }
     IssueDataSource const& Issues() const { return m_issueReporter; }
     GraphStatementCache& GetGraphStatementCache() const {

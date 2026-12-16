@@ -55,6 +55,8 @@ interface TestAspectProps extends ElementAspectProps {
   structArr?: Array<{ label: string } | null>;
   structProp?: { label?: string, num?: number | string };
   longArr?: Array<number | string>;
+  binProp?: Uint8Array | string;
+  guidProp?: Uint8Array | string;
 }
 
 interface HookCall {
@@ -162,6 +164,13 @@ describe("bulk element aspects", () => {
     return value;
   }
 
+  /** Sets an element's LastMod to a fixed past time, so that a later change to it is observable regardless of the clock resolution. */
+  function backdateLastMod(elementId: Id64String): string {
+    expect(db.executeSql(`UPDATE bis_Element SET LastMod=julianday('2000-01-01') WHERE Id=${elementId}`)).to.equal(DbResult.BE_SQLITE_OK);
+    db.saveChanges();
+    return lastMod(elementId);
+  }
+
   describe("insertElementAspects", () => {
     it("inserts unique and multi aspects and returns their ids in input order", () => {
       const e1 = insertOwner();
@@ -267,6 +276,20 @@ describe("bulk element aspects", () => {
       stmt.dispose();
     });
 
+    it("rejects a long string with an embedded NUL and a malformed base64 binary string", () => {
+      const e1 = insertOwner();
+      db.saveChanges();
+      const expectThrows = (props: Partial<TestAspectProps>, message: RegExp) => {
+        expect(() => db.insertElementAspects([{ ...multiProps(e1, "m"), ...props }])).to.throw(message);
+        db.abandonChanges();
+      };
+      for (const longProp of ["12\0abc", "12\0", "0x1f\0zz"])
+        expectThrows({ longProp }, /Expected long for property/);
+      for (const binProp of ["encoding=base64;AQ!D", "encoding=base64;AQ==AQID", "encoding=base64;AQIDB", "encoding=base64;AQID\0AQ"])
+        expectThrows({ binProp }, /Invalid base64 string for property/);
+      expectThrows({ guidProp: "encoding=base64;AAECAwQFBgcICQoLDA0ODw=\0" }, /Invalid base64 string for property/);
+    });
+
     it("keeps a null struct array entry as a null element", () => {
       const e1 = insertOwner();
       const props: TestAspectProps = { ...multiProps(e1, "m"), structArr: [{ label: "a" }, null, { label: "c" }] };
@@ -316,6 +339,34 @@ describe("bulk element aspects", () => {
       // eslint-disable-next-line @typescript-eslint/naming-convention
       db.updateElementAspects([{ ...multiProps(e1, "m-new"), id, Element: { id: e2 } } as TestAspectProps]);
       expect(readAspect(id)).to.deep.include({ element: e1, strProp: "m-new" });
+    });
+
+    it("writes the class from classFullName, ignoring className and changes made by onInsert", () => {
+      const e1 = insertOwner();
+      const { mockJsDb, calls } = makeMockJsDb(undefined, (c) => {
+        if (c.method === "onInsert")
+          c.arg.props.classFullName = derivedMultiClass;
+      });
+      db.setIModelDb(mockJsDb);
+      const ids = db.insertElementAspects([
+        { ...multiProps(e1, "a"), className: derivedMultiClass } as TestAspectProps,
+        multiProps(e1, "b"),
+      ]);
+      expect(ids.map((id) => readAspect(id).className)).to.deep.equal([multiClass, multiClass]);
+      expect(calls.filter((c) => c.method === "onInsert").map((c) => c.className)).to.deep.equal([multiClass, multiClass]);
+    });
+
+    it("ignores a __proto__ key in the props", () => {
+      const e1 = insertOwner();
+      const props = multiProps(e1, "a");
+      Object.defineProperty(props, "__proto__", { value: { className: "Bad.Nope", intProp: 7 }, enumerable: true, writable: true, configurable: true });
+      const [id] = db.insertElementAspects([props]);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "a" });
+
+      const update = { ...multiProps(e1, "b"), id };
+      Object.defineProperty(update, "__proto__", { value: { className: "Bad.Nope", intProp: 8 }, enumerable: true, writable: true, configurable: true });
+      db.updateElementAspects([update]);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "b" });
     });
   });
 
@@ -376,10 +427,7 @@ describe("bulk element aspects", () => {
       const e2 = insertOwner();
       const [multiId] = db.insertElementAspects([multiProps(e1, "m1", 1)]);
       db.saveChanges();
-      const before = lastMod(e2);
-      for (const start = Date.now(); Date.now() - start < 5;) {
-        // wait, so that LastMod can change
-      }
+      const before = backdateLastMod(e2);
       db.updateElementAspects([{ ...multiProps(e2, "m1-new"), id: multiId }], true);
       expect(readAspect(multiId)).to.deep.include({ element: e1, strProp: "m1-new", intProp: 1 });
       expect(lastMod(e2)).to.not.equal(before);
@@ -446,7 +494,7 @@ describe("bulk element aspects", () => {
       calls.length = 0;
       db.deleteElementAspects([ids[2], ids[0]]);
       expect(relevant()).to.deep.equal([`${multiClass}.onDelete`, `${multiClass}.onDelete`, `${e1}.onUpdated`, `${multiClass}.onDeleted`, `${multiClass}.onDeleted`]);
-      expect(calls.find((c) => c.method === "onDelete")!.arg).to.deep.include({ aspectId: ids[2], element: e1, model: "0x1" });
+      expect(calls.find((c) => c.method === "onDelete")!.arg).to.deep.include({ aspectId: ids[2], elementId: e1, model: "0x1" });
     });
 
     it("writes the aspects of an owner after its onUpdated handler, like the update of an element with staged aspects", () => {
@@ -497,10 +545,7 @@ describe("bulk element aspects", () => {
   it("updates the LastMod of each owning element", () => {
     const e1 = insertOwner();
     db.saveChanges();
-    const before = lastMod(e1);
-    for (const start = Date.now(); Date.now() - start < 5;) {
-      // wait, so that LastMod can change
-    }
+    const before = backdateLastMod(e1);
     db.insertElementAspects([multiProps(e1, "m1")]);
     expect(lastMod(e1)).to.not.equal(before);
   });

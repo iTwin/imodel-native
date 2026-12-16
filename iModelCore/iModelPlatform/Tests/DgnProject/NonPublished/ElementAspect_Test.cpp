@@ -729,6 +729,7 @@ TEST_F(ElementAspectTests, PresentationRuleScenarios)
         ASSERT_EQ(DgnDbStatus::Success, aspect->SetPropertyValue(DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty, ECValue("Aspect1")));
         ASSERT_EQ(DgnDbStatus::Success, aspect->SetPropertyValue(DPTEST_TEST_UNIQUE_ASPECT_LengthProperty, ECValue(1.0)));
         DgnElement::UniqueAspect::SetAspect(*element, *aspect);
+        EXPECT_EQ(aspect.get(), DgnElement::UniqueAspect::GetAspect(*element, *aspectClassUniqueNoHandler));
         }
 
     // add instance of DgnPlatformTest.TestUniqueAspect

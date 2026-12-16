@@ -1002,7 +1002,8 @@ Napi::Array JsInterop::InsertElementAspects(DgnDbR db, Napi::Array input, bool l
         bool isUnique = aspectClass.Is(BIS_ECSCHEMA_NAME, BIS_CLASS_ElementUniqueAspect);
 
         // Write the owner with its relationship class, because the writer binds a null relationship class unless it is given
-        // one. Like the single-aspect insert, the EC name "Element" is accepted for the owner and is not written.
+        // one. Like the single-aspect insert, the EC name "Element" is accepted for the owner and is not written. The class
+        // written is the validated one, given with UseClassId, so className and changes made by a handler are ignored.
         ECClassId relClassId = related.m_relClassId.IsValid() && nullptr != db.Schemas().GetClass(related.m_relClassId) ? related.m_relClassId
             : db.Schemas().GetClassId(BIS_ECSCHEMA_NAME, isUnique ? BIS_REL_ElementOwnsUniqueAspect : BIS_REL_ElementOwnsMultiAspects);
 
@@ -1018,7 +1019,7 @@ Napi::Array JsInterop::InsertElementAspects(DgnDbR db, Napi::Array input, bool l
             if (isUnique) {
                 ECInstanceKey existing = batch.FindUniqueAspect(*aspectClassP, ownerId);
                 if (existing.IsValid()) {
-                    DbResult rc = writer.Delete(existing, InstanceWriter::DeleteOptions());
+                    DbResult rc = writer.Delete(existing, InstanceWriter::DeleteOptions().UseExactClass(true));
                     if (BE_SQLITE_DONE != rc)
                         return batch.WriteFailed(rc, Utf8PrintfString("failed to replace aspect %s: %s", existing.GetInstanceId().ToHexStr().c_str(), writer.GetLastError().c_str()));
                     if (existing.GetClassId() == aspectClassP->GetId())
@@ -1086,7 +1087,7 @@ void JsInterop::UpdateElementAspects(DgnDbR db, Napi::Array input, bool incremen
         db.CallJsHandlerMethod(aspectClass.GetId(), "onUpdate", hookArg);
 
         // Write the stored aspect with its actual class and owner. The writer sets every property it is not given to null,
-        // unless the incremental update reads it from the stored aspect.
+        // unless the update is incremental.
         if (nullptr == db.Schemas().GetClass(stored.GetClassId()))
             batch.Fail(DgnDbStatus::BadSchema, Utf8PrintfString("the class of aspect %s is not found", stored.GetInstanceId().ToHexStr().c_str()));
 
@@ -1096,6 +1097,7 @@ void JsInterop::UpdateElementAspects(DgnDbR db, Napi::Array input, bool incremen
             options.UseIncrementalUpdate(incremental);
             options.UseInstanceId(stored.GetInstanceId());
             options.UseClassId(stored.GetClassId());
+            options.UseExactClass(true);
             options.SetCustomBindHandler(bindOwner(storedOwnerId, storedRelClassId));
             DbResult rc = writer.Update(BeJsConst(obj), options);
             if (BE_SQLITE_DONE != rc)
@@ -1132,11 +1134,11 @@ void JsInterop::DeleteElementAspects(DgnDbR db, Napi::Array input, bool lastModO
 
         auto hookArg = batch.MakeHookArg(*owner);
         hookArg.Set("aspectId", Napi::String::New(input.Env(), aspectId.ToHexStr().c_str()));
-        hookArg.Set("element", Napi::String::New(input.Env(), owner->GetElementId().ToHexStr().c_str()));
+        hookArg.Set("elementId", Napi::String::New(input.Env(), owner->GetElementId().ToHexStr().c_str()));
         db.CallJsHandlerMethod(classId, "onDelete", hookArg);
 
         batch.Processed(owner->GetElementId(), classId, hookArg, [&batch, &writer, classId, aspectId]() {
-            DbResult rc = writer.Delete(ECInstanceKey(classId, aspectId), InstanceWriter::DeleteOptions());
+            DbResult rc = writer.Delete(ECInstanceKey(classId, aspectId), InstanceWriter::DeleteOptions().UseExactClass(true));
             if (BE_SQLITE_DONE != rc)
                 return batch.WriteFailed(rc, Utf8PrintfString("failed to delete aspect %s: %s", aspectId.ToHexStr().c_str(), writer.GetLastError().c_str()));
             return true;

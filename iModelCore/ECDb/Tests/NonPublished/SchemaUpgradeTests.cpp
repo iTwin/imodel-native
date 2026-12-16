@@ -19503,4 +19503,798 @@ TEST_F(SchemaUpgradeExtendedTests, TooManyColumnsInResultSetAbstractClass)
       }
     }
 
+//---------------------------------------------------------------------------------------
+// Mapping a subclass during schema upgrade can lazily load further subclasses of the
+// base class whose derived-class list is being iterated by MapDerivedClasses. That must
+// not invalidate the iteration (it used to read freed memory and crash).
+// Here, updating Child1 loads Ext:Grand (subclass of Child1), whose navigation properties
+// load Ext:Other1..N, which are further subclasses of Root. N is large enough that Root's
+// derived-class list must reallocate regardless of the vector growth policy.
+// Existing instances are inserted before the upgrade and verified afterwards.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, LazyLoadedSubclassDuringMapDerivedClasses)
+    {
+    auto baseSchemaXml = [] (bool addProperty)
+        {
+        return Utf8PrintfString(R"xml(<?xml version="1.0" encoding="UTF-8"?>
+        <ECSchema schemaName="Base" alias="b" version="01.00.%s" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap"/>
+            <ECEntityClass typeName="Root">
+              <ECCustomAttributes>
+                <ClassMap xmlns="ECDbMap.02.00.00">
+                  <MapStrategy>TablePerHierarchy</MapStrategy>
+                </ClassMap>
+                <ShareColumns xmlns="ECDbMap.02.00.00">
+                  <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                </ShareColumns>
+              </ECCustomAttributes>
+              <ECProperty propertyName="RootProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Child1">
+              <BaseClass>Root</BaseClass>
+              <ECProperty propertyName="C1" typeName="string" />
+              %s
+            </ECEntityClass>
+            <ECEntityClass typeName="Child2">
+              <BaseClass>Root</BaseClass>
+              <ECProperty propertyName="C2" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Child3">
+              <BaseClass>Root</BaseClass>
+              <ECProperty propertyName="C3" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml", addProperty ? "01" : "00", addProperty ? R"xml(<ECProperty propertyName="C1New" typeName="string" />)xml" : "");
+        };
+
+    const int otherCount = 8;
+    Utf8String otherClasses, navProps, relClasses;
+    for (int i = 1; i <= otherCount; i++)
+        {
+        otherClasses.append(Utf8PrintfString(R"xml(
+            <ECEntityClass typeName="Other%d">
+              <BaseClass>b:Root</BaseClass>
+              <ECProperty propertyName="OtherProp" typeName="string" />
+            </ECEntityClass>)xml", i));
+        navProps.append(Utf8PrintfString(R"xml(
+              <ECNavigationProperty propertyName="Other%d" relationshipName="GrandRefersToOther%d" direction="Forward" />)xml", i, i));
+        relClasses.append(Utf8PrintfString(R"xml(
+            <ECRelationshipClass typeName="GrandRefersToOther%d" strength="referencing" modifier="Sealed">
+              <Source multiplicity="(0..*)" roleLabel="refers to" polymorphic="true">
+                <Class class="Grand"/>
+              </Source>
+              <Target multiplicity="(0..1)" roleLabel="is referenced by" polymorphic="true">
+                <Class class="Other%d"/>
+              </Target>
+            </ECRelationshipClass>)xml", i, i));
+        }
+
+    ASSERT_EQ(SUCCESS, SetupECDb("LazyLoadedSubclassDuringMapDerivedClasses.ecdb", SchemaItem(baseSchemaXml(false))));
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(Utf8PrintfString(R"xml(<?xml version="1.0" encoding="UTF-8"?>
+        <ECSchema schemaName="Ext" alias="ext" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="Base" version="01.00.00" alias="b"/>
+            %s
+            <ECEntityClass typeName="Grand">
+              <BaseClass>b:Child1</BaseClass>
+              <ECProperty propertyName="GrandProp" typeName="string" />
+              %s
+            </ECEntityClass>
+            %s
+        </ECSchema>)xml", otherClasses.c_str(), navProps.c_str(), relClasses.c_str()))));
+
+    // Existing data that must survive the upgrade.
+    bvector<ECInstanceId> otherIds;
+    Utf8String navCols, navVals;
+    for (int i = 1; i <= otherCount; i++)
+        {
+        ECInstanceKey key;
+        ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(key, Utf8PrintfString("INSERT INTO ext.Other%d(RootProp,OtherProp) VALUES('r%d','o%d')", i, i, i).c_str()));
+        otherIds.push_back(key.GetInstanceId());
+        navCols.append(Utf8PrintfString(",Other%d.Id", i));
+        navVals.append(Utf8PrintfString(",%s", key.GetInstanceId().ToString().c_str()));
+        }
+    ECInstanceKey oldGrandKey, child2Key;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(oldGrandKey, Utf8PrintfString("INSERT INTO ext.Grand(RootProp,C1,GrandProp%s) VALUES('rg','c1old','gold'%s)", navCols.c_str(), navVals.c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(child2Key, "INSERT INTO b.Child2(RootProp,C2) VALUES('r2','c2')"));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Start from an empty schema cache so Ext classes are only loaded lazily while mapping.
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb());
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(baseSchemaXml(true))));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    auto verifyGrand = [&] (ECInstanceKey const& grandKey, Utf8CP expectedC1, Utf8CP expectedC1New, Utf8CP expectedGrandProp)
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, Utf8PrintfString("SELECT C1,C1New,GrandProp%s FROM ext.Grand WHERE ECInstanceId=?", navCols.c_str()).c_str()));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, grandKey.GetInstanceId()));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ(expectedC1, stmt.GetValueText(0));
+        if (expectedC1New == nullptr)
+            EXPECT_TRUE(stmt.IsValueNull(1));
+        else
+            EXPECT_STREQ(expectedC1New, stmt.GetValueText(1));
+        EXPECT_STREQ(expectedGrandProp, stmt.GetValueText(2));
+        for (int i = 0; i < otherCount; i++)
+            EXPECT_EQ(otherIds[i], stmt.GetValueId<ECInstanceId>(3 + i)) << "Other" << (i + 1);
+        };
+
+    verifyGrand(oldGrandKey, "c1old", nullptr, "gold");
+    for (int i = 1; i <= otherCount; i++)
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, Utf8PrintfString("SELECT RootProp,OtherProp FROM ext.Other%d WHERE ECInstanceId=?", i).c_str()));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, otherIds[i - 1]));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ(Utf8PrintfString("r%d", i).c_str(), stmt.GetValueText(0));
+        EXPECT_STREQ(Utf8PrintfString("o%d", i).c_str(), stmt.GetValueText(1));
+        }
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT RootProp,C2 FROM b.Child2 WHERE ECInstanceId=?"));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, child2Key.GetInstanceId()));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("r2", stmt.GetValueText(0));
+        EXPECT_STREQ("c2", stmt.GetValueText(1));
+        }
+
+    // New data using the added property.
+    ECInstanceKey newGrandKey;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(newGrandKey, Utf8PrintfString("INSERT INTO ext.Grand(C1,C1New,GrandProp%s) VALUES('c1','new','g'%s)", navCols.c_str(), navVals.c_str()).c_str()));
+    verifyGrand(newGrandKey, "c1", "new", "g");
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, DeleteReadOnlyPropertyOnSharedColumn)
+    {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("DeleteReadOnlyPropertyOnSharedColumn.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.00" alias="CoreCA" />
+            <ECCustomAttributes>
+                <DynamicSchema xmlns="CoreCustomAttributes.01.00.00" />
+            </ECCustomAttributes>
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Sub">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="ReadOnlyProp" typeName="string" readOnly="True" />
+                <ECProperty propertyName="KeepProp" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    ECInstanceKey key;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(key, "INSERT INTO ts.Sub(BaseProp, ReadOnlyProp, KeepProp) VALUES('base', 'ro', 'keep')"));
+
+    // Capture the physical shared column mapped to ReadOnlyProp so we can verify its value is cleared on disk.
+    Utf8String sharedColName;
+    {
+    Statement colStmt;
+    ASSERT_EQ(BE_SQLITE_OK, colStmt.Prepare(m_ecdb,
+        "SELECT col.Name FROM ec_Column col "
+        "JOIN ec_PropertyMap pm ON pm.ColumnId = col.Id "
+        "JOIN ec_PropertyPath pp ON pp.Id = pm.PropertyPathId "
+        "JOIN ec_Property p ON p.Id = pp.RootPropertyId "
+        "WHERE p.Name = 'ReadOnlyProp'"));
+    ASSERT_EQ(BE_SQLITE_ROW, colStmt.Step());
+    sharedColName = colStmt.GetValueText(0);
+    ASSERT_FALSE(sharedColName.empty());
+
+    Statement preValStmt;
+    ASSERT_EQ(BE_SQLITE_OK, preValStmt.Prepare(m_ecdb, Utf8PrintfString("SELECT [%s] FROM ts_Base WHERE Id=?", sharedColName.c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_OK, preValStmt.BindId(1, key.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, preValStmt.Step());
+    ASSERT_STREQ("ro", preValStmt.GetValueText(0));
+    }
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="2.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.00" alias="CoreCA" />
+            <ECCustomAttributes>
+                <DynamicSchema xmlns="CoreCustomAttributes.01.00.00" />
+            </ECCustomAttributes>
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Sub">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="KeepProp" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::AllowDataTransformDuringSchemaUpgrade | SchemaManager::SchemaImportOptions::AllowMajorSchemaUpgradeForDynamicSchemas));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    ECClassCP subClass = m_ecdb.Schemas().GetClass("TestSchema", "Sub");
+    ASSERT_NE(nullptr, subClass);
+    EXPECT_EQ(nullptr, subClass->GetPropertyP("ReadOnlyProp"));
+
+    {
+    Statement postValStmt;
+    ASSERT_EQ(BE_SQLITE_OK, postValStmt.Prepare(m_ecdb, Utf8PrintfString("SELECT [%s] FROM ts_Base WHERE Id=?", sharedColName.c_str()).c_str()));
+    ASSERT_EQ(BE_SQLITE_OK, postValStmt.BindId(1, key.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, postValStmt.Step());
+    EXPECT_TRUE(postValStmt.IsColumnNull(0)) << "Shared column value for deleted ReadOnlyProp must be nulled out";
+    }
+
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT BaseProp, KeepProp FROM ts.Sub WHERE ECInstanceId=?"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, key.GetInstanceId()));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_STREQ("base", stmt.GetValueText(0));
+    EXPECT_STREQ("keep", stmt.GetValueText(1));
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, DeleteClassWithForeignKeyReferencedInstancesImprovesError)
+    {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("DeleteClassWithForeignKeyReferencedInstances.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECEntityClass typeName="ParentBase" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                </ECCustomAttributes>
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="ParentSub">
+                <BaseClass>ParentBase</BaseClass>
+                <ECProperty propertyName="SubProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Child">
+                <ECNavigationProperty propertyName="Parent" relationshipName="ParentOwnsChild" direction="Backward">
+                    <ECCustomAttributes>
+                        <ForeignKeyConstraint xmlns="ECDbMap.02.00.00">
+                            <OnDeleteAction>NoAction</OnDeleteAction>
+                        </ForeignKeyConstraint>
+                    </ECCustomAttributes>
+                </ECNavigationProperty>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="ParentOwnsChild" modifier="None" strength="Embedding" strengthDirection="Forward">
+                <Source multiplicity="(0..1)" roleLabel="owns" polymorphic="True">
+                    <Class class="ParentBase" />
+                </Source>
+                <Target multiplicity="(0..*)" roleLabel="is owned by" polymorphic="True">
+                    <Class class="Child" />
+                </Target>
+            </ECRelationshipClass>
+        </ECSchema>)xml")));
+
+    ECInstanceKey parentKey, childKey;
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(parentKey, "INSERT INTO ts.ParentSub(Name, SubProp) VALUES('p', 's')"));
+    ASSERT_EQ(BE_SQLITE_DONE, GetHelper().ExecuteInsertECSql(childKey, Utf8PrintfString("INSERT INTO ts.Child(Parent.Id) VALUES(%s)", parentKey.GetInstanceId().ToString().c_str()).c_str()));
+
+    TestIssueListener issueListener;
+    m_ecdb.AddIssueListener(issueListener);
+
+    ASSERT_EQ(ERROR, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="2.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECEntityClass typeName="ParentBase" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                </ECCustomAttributes>
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Child">
+                <ECNavigationProperty propertyName="Parent" relationshipName="ParentOwnsChild" direction="Backward">
+                    <ECCustomAttributes>
+                        <ForeignKeyConstraint xmlns="ECDbMap.02.00.00">
+                            <OnDeleteAction>NoAction</OnDeleteAction>
+                        </ForeignKeyConstraint>
+                    </ECCustomAttributes>
+                </ECNavigationProperty>
+            </ECEntityClass>
+            <ECRelationshipClass typeName="ParentOwnsChild" modifier="None" strength="Embedding" strengthDirection="Forward">
+                <Source multiplicity="(0..1)" roleLabel="owns" polymorphic="True">
+                    <Class class="ParentBase" />
+                </Source>
+                <Target multiplicity="(0..*)" roleLabel="is owned by" polymorphic="True">
+                    <Class class="Child" />
+                </Target>
+            </ECRelationshipClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::AllowDataTransformDuringSchemaUpgrade));
+
+    EXPECT_TRUE(issueListener.GetLastMessage().ContainsI("foreign key")) << "Actual message: " << issueListener.GetLastMessage().c_str();
+    EXPECT_TRUE(issueListener.GetLastMessage().ContainsI("Delete those instances")) << "Actual message: " << issueListener.GetLastMessage().c_str();
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, UpgradeSchemaWithMissingCustomAttributeSchemaReferenceDoesNotFailUniqueConstraint)
+    {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("UpgradeSchemaWithMissingCASchemaRef.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="CASchema" alias="ca" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECCustomAttributeClass typeName="MyCA" appliesTo="AnyProperty">
+                <ECProperty propertyName="Tag" typeName="string" />
+            </ECCustomAttributeClass>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CASchema" version="01.00.00" alias="ca" />
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="P1" typeName="string">
+                    <ECCustomAttributes>
+                        <MyCA xmlns="CASchema.01.00.00">
+                            <Tag>v1</Tag>
+                        </MyCA>
+                    </ECCustomAttributes>
+                </ECProperty>
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    // Simulate pre-existing corruption where ec_SchemaReference was removed while ec_CustomAttribute row remains.
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(
+        "DELETE FROM main.ec_SchemaReference WHERE SchemaId=(SELECT Id FROM main.ec_Schema WHERE Name='TestSchema') "
+        "AND ReferencedSchemaId=(SELECT Id FROM main.ec_Schema WHERE Name='CASchema')"));
+    ASSERT_EQ(1, m_ecdb.GetModifiedRowCount());
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::ReadWrite)));
+
+    // Upgrading TestSchema (with CASchema referenced and MyCA present) must not fail with UNIQUE constraint on ec_CustomAttribute.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="2.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CASchema" version="01.00.00" alias="ca" />
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="P1" typeName="string">
+                    <ECCustomAttributes>
+                        <MyCA xmlns="CASchema.01.00.00">
+                            <Tag>v2</Tag>
+                        </MyCA>
+                    </ECCustomAttributes>
+                </ECProperty>
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    ECClassCP fooClass = m_ecdb.Schemas().GetClass("TestSchema", "Foo");
+    ASSERT_NE(nullptr, fooClass);
+    ECPropertyCP p1 = fooClass->GetPropertyP("P1");
+    ASSERT_NE(nullptr, p1);
+    IECInstancePtr ca = p1->GetCustomAttribute("CASchema", "MyCA");
+    ASSERT_TRUE(ca.IsValid());
+    ECValue val;
+    ASSERT_EQ(ECObjectsStatus::Success, ca->GetValue(val, "Tag"));
+    EXPECT_STREQ("v2", val.GetUtf8CP());
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, UpdateSchemaReferencesRetainsReferenceWhenCustomAttributeStillPersisted)
+    {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("UpdateSchemaReferencesRetainsRef.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="CASchema" alias="ca" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECCustomAttributeClass typeName="MyCA" appliesTo="AnyProperty">
+                <ECProperty propertyName="Tag" typeName="string" />
+            </ECCustomAttributeClass>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECSchemaReference name="CASchema" version="01.00.00" alias="ca" />
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        <MaxSharedColumnsBeforeOverflow>10</MaxSharedColumnsBeforeOverflow>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Foo">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="P1" typeName="string">
+                    <ECCustomAttributes>
+                        <MyCA xmlns="CASchema.01.00.00">
+                            <Tag>v1</Tag>
+                        </MyCA>
+                    </ECCustomAttributes>
+                </ECProperty>
+                <ECProperty propertyName="P2" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    // Minor upgrade attempts to delete P1 and remove CASchema reference, but DoNotFailForDeletionsOrModifications suppresses P1's deletion.
+    // Because P1's MyCA custom attribute remains persisted, ec_SchemaReference to CASchema must be retained.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.1" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        <MaxSharedColumnsBeforeOverflow>10</MaxSharedColumnsBeforeOverflow>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Foo">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="P2" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::DoNotFailForDeletionsOrModifications));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::ReadWrite)));
+
+    ECSchemaCP testSchema = m_ecdb.Schemas().GetSchema("TestSchema");
+    ASSERT_NE(nullptr, testSchema);
+    ECSchemaCP caSchema = m_ecdb.Schemas().GetSchema("CASchema");
+    ASSERT_NE(nullptr, caSchema);
+    EXPECT_TRUE(ECSchema::IsSchemaReferenced(*testSchema, *caSchema)) << "CASchema reference must be retained while P1 still has MyCA custom attribute";
+
+    ECClassCP fooClass = m_ecdb.Schemas().GetClass("TestSchema", "Foo");
+    ASSERT_NE(nullptr, fooClass);
+    ECPropertyCP p1 = fooClass->GetPropertyP("P1");
+    ASSERT_NE(nullptr, p1);
+    EXPECT_TRUE(p1->GetCustomAttribute("CASchema", "MyCA").IsValid());
+
+    // Now perform a legitimate major-version upgrade that actually deletes P1 (and its MyCA) and removes CASchema reference.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="2.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        <MaxSharedColumnsBeforeOverflow>10</MaxSharedColumnsBeforeOverflow>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Foo">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="P2" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::AllowDataTransformDuringSchemaUpgrade));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    testSchema = m_ecdb.Schemas().GetSchema("TestSchema");
+    caSchema = m_ecdb.Schemas().GetSchema("CASchema");
+    ASSERT_NE(nullptr, testSchema);
+    ASSERT_NE(nullptr, caSchema);
+    EXPECT_FALSE(ECSchema::IsSchemaReferenced(*testSchema, *caSchema)) << "CASchema reference should be removed once P1 and its MyCA are deleted";
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, UpdateSchemaReferencesRetainsReferenceWhenPropertyTypeStillPersisted)
+    {
+    ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("UpdateSchemaReferencesRetainsPropTypeRef.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="RefSchema" alias="rs" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECEnumeration typeName="ColorEnum" backingTypeName="int" isStrict="true">
+                <ECEnumerator name="Red" value="1" />
+                <ECEnumerator name="Blue" value="2" />
+            </ECEnumeration>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECSchemaReference name="RefSchema" version="01.00.00" alias="rs" />
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        <MaxSharedColumnsBeforeOverflow>10</MaxSharedColumnsBeforeOverflow>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Foo">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="Color" typeName="rs:ColorEnum" />
+                <ECProperty propertyName="Keep" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    // Minor upgrade attempts to delete Color and drop RefSchema reference, but DoNotFailForDeletionsOrModifications suppresses Color's deletion.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.1" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        <MaxSharedColumnsBeforeOverflow>10</MaxSharedColumnsBeforeOverflow>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Foo">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="Keep" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::DoNotFailForDeletionsOrModifications));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::ReadWrite)));
+
+    ECSchemaCP testSchema = m_ecdb.Schemas().GetSchema("TestSchema");
+    ECSchemaCP refSchema = m_ecdb.Schemas().GetSchema("RefSchema");
+    ASSERT_NE(nullptr, testSchema);
+    ASSERT_NE(nullptr, refSchema);
+    EXPECT_TRUE(ECSchema::IsSchemaReferenced(*testSchema, *refSchema)) << "RefSchema reference must be retained while Color property still uses rs:ColorEnum";
+
+    ECClassCP fooClass = m_ecdb.Schemas().GetClass("TestSchema", "Foo");
+    ASSERT_NE(nullptr, fooClass);
+    ASSERT_NE(nullptr, fooClass->GetPropertyP("Color"));
+
+    // Major upgrade deletes Color and drops RefSchema reference cleanly.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="2.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+            <ECEntityClass typeName="Base" modifier="Abstract">
+                <ECCustomAttributes>
+                    <ClassMap xmlns="ECDbMap.02.00.00">
+                        <MapStrategy>TablePerHierarchy</MapStrategy>
+                    </ClassMap>
+                    <ShareColumns xmlns="ECDbMap.02.00.00">
+                        <ApplyToSubclassesOnly>True</ApplyToSubclassesOnly>
+                        <MaxSharedColumnsBeforeOverflow>10</MaxSharedColumnsBeforeOverflow>
+                    </ShareColumns>
+                </ECCustomAttributes>
+                <ECProperty propertyName="BaseProp" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Foo">
+                <BaseClass>Base</BaseClass>
+                <ECProperty propertyName="Keep" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::AllowDataTransformDuringSchemaUpgrade));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    testSchema = m_ecdb.Schemas().GetSchema("TestSchema");
+    refSchema = m_ecdb.Schemas().GetSchema("RefSchema");
+    ASSERT_NE(nullptr, testSchema);
+    ASSERT_NE(nullptr, refSchema);
+    EXPECT_FALSE(ECSchema::IsSchemaReferenced(*testSchema, *refSchema)) << "RefSchema reference should be removed once Color property is deleted";
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, UpgradeSchemaWithMissingCustomAttributeSchemaReferenceDoesNotResurrectDeletedCA)
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("upgrade_missing_ca_ref_no_resurrect.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="CaSchema" alias="ca" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECCustomAttributeClass typeName="MyCA" appliesTo="AnyProperty">
+                <ECProperty propertyName="Tag" typeName="string" />
+            </ECCustomAttributeClass>
+            <ECCustomAttributeClass typeName="OtherCA" appliesTo="EntityClass">
+                <ECProperty propertyName="Note" typeName="string" />
+            </ECCustomAttributeClass>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CaSchema" version="01.00.00" alias="ca" />
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="Prop" typeName="string">
+                    <ECCustomAttributes>
+                        <MyCA xmlns="CaSchema.01.00.00">
+                            <Tag>v1</Tag>
+                        </MyCA>
+                    </ECCustomAttributes>
+                </ECProperty>
+            </ECEntityClass>
+            <ECEntityClass typeName="Bar">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Simulate missing ec_SchemaReference row while ec_CustomAttribute row remains persisted.
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(
+        "DELETE FROM ec_SchemaReference WHERE "
+        "SchemaId=(SELECT Id FROM ec_Schema WHERE Name='TestSchema') AND "
+        "ReferencedSchemaId=(SELECT Id FROM ec_Schema WHERE Name='CaSchema')"));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::ReadWrite)));
+
+    // Step 1: Cleanup upgrade omits CaSchema reference and MyCA.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.1" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="Prop" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Bar">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+
+    // Stale ec_CustomAttribute row must have been purged during the upgrade.
+    {
+    Statement stmt;
+    ASSERT_EQ(BE_SQLITE_OK, stmt.Prepare(m_ecdb,
+        "SELECT COUNT(*) FROM ec_CustomAttribute ca "
+        "JOIN ec_Class cac ON cac.Id = ca.ClassId "
+        "WHERE cac.Name='MyCA'"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(0, stmt.GetValueInt(0));
+    }
+
+    // Step 2: Later upgrade re-adds CaSchema reference for an unrelated CA (OtherCA on Bar), without MyCA on Foo.Prop.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.2" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CaSchema" version="01.00.00" alias="ca" />
+            <ECEntityClass typeName="Foo">
+                <ECProperty propertyName="Prop" typeName="string" />
+            </ECEntityClass>
+            <ECEntityClass typeName="Bar">
+                <ECCustomAttributes>
+                    <OtherCA xmlns="CaSchema.01.00.00">
+                        <Note>unrelated</Note>
+                    </OtherCA>
+                </ECCustomAttributes>
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    ECClassCP fooClass = m_ecdb.Schemas().GetClass("TestSchema", "Foo");
+    ASSERT_NE(nullptr, fooClass);
+    ECPropertyCP prop = fooClass->GetPropertyP("Prop");
+    ASSERT_NE(nullptr, prop);
+    EXPECT_TRUE(prop->GetCustomAttribute("CaSchema", "MyCA").IsNull()) << "Deleted custom attribute must not resurrect when CaSchema reference is re-added";
+
+    ECClassCP barClass = m_ecdb.Schemas().GetClass("TestSchema", "Bar");
+    ASSERT_NE(nullptr, barClass);
+    EXPECT_TRUE(barClass->GetCustomAttribute("CaSchema", "OtherCA").IsValid());
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(SchemaUpgradeTestFixture, UpdateSchemaReferencesRetainsReferenceWhenKoQOrMixinStillPersisted)
+    {
+    ASSERT_EQ(SUCCESS, SetupECDb("retain_schema_ref_koq_mixin.ecdb", SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="UnitRefSchema" alias="ur" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <Phenomenon typeName="LENGTH" definition="LENGTH" />
+            <UnitSystem typeName="SI" />
+            <Unit typeName="M" phenomenon="LENGTH" unitSystem="SI" definition="M" />
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="MixinTargetSchema" alias="mt" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECEntityClass typeName="TargetBase" modifier="Abstract" />
+        </ECSchema>)xml")));
+
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.00" alias="CoreCA" />
+            <ECSchemaReference name="UnitRefSchema" version="01.00.00" alias="ur" />
+            <ECSchemaReference name="MixinTargetSchema" version="01.00.00" alias="mt" />
+            <KindOfQuantity typeName="TestKoQ" persistenceUnit="ur:M" relativeError="0.001" />
+            <ECEntityClass typeName="TestMixin" modifier="Abstract">
+                <ECCustomAttributes>
+                    <IsMixin xmlns="CoreCustomAttributes.01.00.00">
+                        <AppliesToEntityClass>mt:TargetBase</AppliesToEntityClass>
+                    </IsMixin>
+                </ECCustomAttributes>
+            </ECEntityClass>
+            <ECEntityClass typeName="KeepClass">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml")));
+
+    // Minor upgrade attempts to delete TestKoQ and TestMixin and drop both references,
+    // but DoNotFailForDeletionsOrModifications suppresses those deletions.
+    ASSERT_EQ(SUCCESS, ImportSchema(SchemaItem(
+        R"xml(<?xml version="1.0" encoding="utf-8"?>
+        <ECSchema schemaName="TestSchema" alias="ts" version="1.0.1" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+            <ECSchemaReference name="CoreCustomAttributes" version="01.00.00" alias="CoreCA" />
+            <ECEntityClass typeName="KeepClass">
+                <ECProperty propertyName="Name" typeName="string" />
+            </ECEntityClass>
+        </ECSchema>)xml"),
+        SchemaManager::SchemaImportOptions::DoNotFailForDeletionsOrModifications));
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.SaveChanges());
+    ASSERT_EQ(BE_SQLITE_OK, ReopenECDb(ECDb::OpenParams(Db::OpenMode::Readonly)));
+
+    ECSchemaCP testSchema = m_ecdb.Schemas().GetSchema("TestSchema");
+    ECSchemaCP unitRefSchema = m_ecdb.Schemas().GetSchema("UnitRefSchema");
+    ECSchemaCP mixinTargetSchema = m_ecdb.Schemas().GetSchema("MixinTargetSchema");
+    ASSERT_NE(nullptr, testSchema);
+    ASSERT_NE(nullptr, unitRefSchema);
+    ASSERT_NE(nullptr, mixinTargetSchema);
+
+    EXPECT_TRUE(ECSchema::IsSchemaReferenced(*testSchema, *unitRefSchema)) << "UnitRefSchema reference must be retained while TestKoQ uses ur:M";
+    EXPECT_TRUE(ECSchema::IsSchemaReferenced(*testSchema, *mixinTargetSchema)) << "MixinTargetSchema reference must be retained while TestMixin applies to mt:TargetBase";
+
+    KindOfQuantityCP koq = testSchema->GetKindOfQuantityCP("TestKoQ");
+    ASSERT_NE(nullptr, koq);
+    ASSERT_NE(nullptr, koq->GetPersistenceUnit());
+    EXPECT_STREQ("M", koq->GetPersistenceUnit()->GetName().c_str());
+
+    ECClassCP mixinClass = m_ecdb.Schemas().GetClass("TestSchema", "TestMixin");
+    ASSERT_NE(nullptr, mixinClass);
+    ASSERT_TRUE(mixinClass->IsEntityClass());
+    ASSERT_NE(nullptr, mixinClass->GetEntityClassCP()->GetAppliesToClass());
+    EXPECT_STREQ("TargetBase", mixinClass->GetEntityClassCP()->GetAppliesToClass()->GetName().c_str());
+    }
+
 END_ECDBUNITTESTS_NAMESPACE

@@ -499,26 +499,10 @@ describe("GeoServices", () => {
         ...geographicCoordinateSystem.verticalCRS,
         transforms: [{ target: "WGS84", verticalOffset: { offset: 1000, units: "meter" } }],
       };
-      // Older Windows x64 lld-link delay-load thunks corrupt the first napi_create_double argument.
-      // Prime numeric error creation without loading the saved GCS; remove after iTwin/itwinjs-backlog#2530 is fixed.
-      // Note: the openIModel call below is there purely to trigger the delay-load workaround; it does not actually open
-      // a valid iModel.
-      const delayLoadWorkaround = `
-        if (process.platform === "win32" && process.arch === "x64") {
-          const warmupDb = new addon.DgnDb();
-          try {
-            assert.throws(() => warmupDb.openIModel("", OpenMode.ReadWrite),
-              "Temporary N-API delay-load warm-up; remove after iTwin/itwinjs-backlog#2530 is fixed");
-          } finally {
-            warmupDb.closeFile();
-          }
-        }
-      `;
       const script = `
         const assert = require("node:assert/strict");
         const addon = require(process.argv[1]);
         const { IModelStatus, OpenMode } = require("@itwin/core-bentley");
-        ${delayLoadWorkaround}
         assert.equal(addon.addGcsWorkspaceDb(process.argv[2], undefined, 10000), true);
         const db = new addon.DgnDb();
         try {

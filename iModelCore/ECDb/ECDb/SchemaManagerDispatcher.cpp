@@ -1503,6 +1503,7 @@ SchemaImportResult MainSchemaManager::MapSchemas(SchemaImportContext& ctx, bvect
         return failedToMap();
     }
 
+    ctx.ClearPersistedNavColumnCache();
     m_lightweightCache.Clear();
 
     //necessary so .DerivedClasses() knows all leaf nodes that need mapping, even if they are not inside "schemas"
@@ -1602,8 +1603,7 @@ SchemaImportResult MainSchemaManager::MapSchemas(SchemaImportContext& ctx, bvect
         }
     }
 
-    // Persisted mappings must be reloaded after mapping and data transforms complete.
-    m_ecdb.ClearECDbCache();
+    // ValidatePersistedMappings clears the ECDb cache before reloading persisted mappings.
     if (SUCCESS != ValidatePersistedMappings(ctx.GetOptions())) {
         return failedToMap();
     }
@@ -1615,10 +1615,15 @@ SchemaImportResult MainSchemaManager::MapSchemas(SchemaImportContext& ctx, bvect
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
-BentleyStatus MainSchemaManager::ValidatePersistedMappings(SchemaManager::SchemaImportOptions options, bool continueAfterError) const
+BentleyStatus MainSchemaManager::ValidatePersistedMappings(SchemaManager::SchemaImportOptions options, bool continueAfterError, DbMapValidationMode validationMode) const
     {
     SchemaImportContext validationContext(m_ecdb, options);
 
+    // ForceReloadTableAndIndexesFromDisk() destroys and recreates all DbTable objects in m_dbSchema.
+    // Clear the full ECDb cache first so InstanceWriter, InstanceReader, ChangeManager,
+    // GraphStatementCache, ConcurrentQueryMgr, IECDbCacheClearListeners, and previously prepared
+    // ECSqlStatements cannot retain dangling pointers to freed ClassMap/DbTable objects.
+    m_ecdb.ClearECDbCache();
     if (SUCCESS != GetDbSchema().ForceReloadTableAndIndexesFromDisk())
         return ERROR;
 
@@ -1649,7 +1654,7 @@ BentleyStatus MainSchemaManager::ValidatePersistedMappings(SchemaManager::Schema
     if (validationContext.MaintainsDataTables() && SUCCESS != DerivedDbStructures::Derive(*this))
         return ERROR;
 
-    return DbMapValidator(validationContext, DbMapValidationMode::SchemaImport, continueAfterError).Validate();
+    return DbMapValidator(validationContext, validationMode, continueAfterError).Validate();
     }
 
 //---------------------------------------------------------------------------------------
@@ -1867,7 +1872,11 @@ ClassMappingStatus MainSchemaManager::MapDerivedClasses(SchemaImportContext& ctx
     {
     const bool baseClassIsMixin = baseClass.IsEntityClass() && baseClass.GetEntityClassCP()->IsMixin();
 
-    for (ECClassCP derivedClass : baseClass.GetDerivedClasses())
+    // Iterate a copy: mapping a derived class can lazily load more subclasses of baseClass
+    // (e.g. via navigation property relationship constraints), which appends to and may
+    // reallocate baseClass's derived class list.
+    const ECDerivedClassesList derivedClasses = baseClass.GetDerivedClasses();
+    for (ECClassCP derivedClass : derivedClasses)
         {
         const bool derivedIsMixin = derivedClass->IsEntityClass() && derivedClass->GetEntityClassCP()->IsMixin();
         //Only map mixin hierarchy but stop if you find a non-mixin class.
@@ -2703,6 +2712,7 @@ BentleyStatus MainSchemaManager::SaveDbSchema(SchemaImportContext& ctx) const
             }
         }
 
+    ctx.ClearPersistedNavColumnCache();
     m_lightweightCache.Clear();
     return SUCCESS;
     }

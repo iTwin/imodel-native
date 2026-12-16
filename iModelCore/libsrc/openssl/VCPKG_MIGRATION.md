@@ -1,8 +1,7 @@
 # Migrating the OpenSSL build to vcpkg
 
-> **Update (post-migration):** OpenSSL now uses **3.5.9 LTS**. Because the vcpkg registry does
-> not currently package that patch, the OpenSSL, curl, and crashpad consumer configurations
-> reference the local overlay. See [`overlay-ports/README.md`](overlay-ports/README.md) for the
+> **Update (post-migration):** OpenSSL now uses **3.5.10 LTS**. The OpenSSL, curl, and
+> crashpad consumer configurations reference the local overlay, which applies the Bentley patches. See [`overlay-ports/README.md`](overlay-ports/README.md) for the
 > current state. The 3.4.6-specific notes below are retained for historical context.
 
 This document enumerates the steps to replace the current build-from-source OpenSSL

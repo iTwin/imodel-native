@@ -37,6 +37,12 @@ public:
     BENTLEYDLL_EXPORT static Utf8StringCR Alphabet();
 
     BENTLEYDLL_EXPORT static bool MatchesAlphabet(Utf8CP str); 
+
+    // Returns true if all encodedStringLength characters are base64: characters of Alphabet(), optionally followed by '='
+    // padding that completes a multiple of 4 characters. Unpadded input is accepted if its length is not 1 more than a multiple of 4.
+    // Decode stops at the first character that is not base64, so check this first to reject input that it would decode partially.
+    BENTLEYDLL_EXPORT static bool IsValid(Utf8CP encodedString, size_t encodedStringLength);
+    static bool IsValid(Utf8StringCR encodedString) { return IsValid(encodedString.c_str(), encodedString.size()); }
     };
 
 END_BENTLEY_NAMESPACE

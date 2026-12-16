@@ -20,12 +20,15 @@ BEGIN_BENTLEY_SQLITE_EC_NAMESPACE
 //+===============+===============+===============+===============+===============+======
 enum class DbMapValidationMode
     {
-    //! Full validation. Any detected inconsistency fails the operation.
+    //! Full validation during schema import. Any detected inconsistency fails the operation.
     SchemaImport,
     //! Used when replaying already accepted timeline changes (changeset apply).
     //! Missing entity data-property maps and orphan ec_CustomAttribute rows are reported as warnings for
     //! compatibility with existing files. Loaded property maps and physical structures are validated strictly.
-    ChangesetApply
+    ChangesetApply,
+    //! Full diagnostic validation (e.g. PRAGMA validate_persisted_mappings). Enforces the same errors as
+    //! SchemaImport and additionally reports non-fatal mapping diagnostics such as split FK partitions.
+    Diagnostic
     };
 
 //=======================================================================================
@@ -258,7 +261,7 @@ public:
     //! timeline changes so that historical inconsistencies do not fail the apply.
     //! @param[in] repopulateCacheTables false if the caller has already rebuilt the ec_cache_ tables from the current ec_ rows
     BentleyStatus UpdateDbSchema(bool doNotTrackDDLChanges, DbMapValidationMode validationMode, bool repopulateCacheTables = true) const;
-    BentleyStatus ValidatePersistedMappings(SchemaManager::SchemaImportOptions, bool continueAfterError = false) const;
+    BentleyStatus ValidatePersistedMappings(SchemaManager::SchemaImportOptions, bool continueAfterError = false, DbMapValidationMode validationMode = DbMapValidationMode::SchemaImport) const;
     };
 
 //=======================================================================================

@@ -13,10 +13,6 @@
 
 // cspell:ignore bcvfs itwindb nrequest isdaemon ncleanup ifnot bcvconfig blockno npin
 
-extern "C" {
-int besqlite_bcv_custom_init();
-}
-
 USING_NAMESPACE_BENTLEY
 USING_NAMESPACE_BENTLEY_SQLITE
 
@@ -580,7 +576,6 @@ CloudResult CloudContainer::PollManifest() {
 }
 
 void CloudUtil::Initialize(BeFileNameCR assetDir) {
-    besqlite_bcv_custom_init();
 }
 
 /** close the bcv handle, if open */
