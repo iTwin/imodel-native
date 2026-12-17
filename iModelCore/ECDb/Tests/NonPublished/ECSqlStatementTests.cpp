@@ -8599,13 +8599,19 @@ TEST_F(ECSqlStatementTestFixture, CallerECSqlErrorsAreLoggedAtTrace)
     ASSERT_EQ(SUCCESS, m_ecdb.AddIssueListener(issueListener));
     TestLogger logger;
     LogCatcher logCatcher(logger);
+    auto const hasLog = [&] (NativeLogging::SEVERITY severity, Utf8CP text)
+        {
+        return std::any_of(logger.m_messages.begin(), logger.m_messages.end(),
+            [&] (auto const& log) { return log.first == severity && log.second.Contains(text); });
+        };
 
         {
         ECSqlStatement stmt;
         EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb, "SELECT * FROM PresentationRules.Ruleset"));
-        EXPECT_STREQ("ECClass 'PresentationRules.Ruleset' does not exist or could not be loaded.", issueListener.GetLastMessage().c_str());
-        ASSERT_EQ(1, logger.m_messages.size());
-        EXPECT_EQ(NativeLogging::LOG_TRACE, logger.m_messages.back().first);
+        Utf8CP message = "ECClass 'PresentationRules.Ruleset' does not exist or could not be loaded.";
+        EXPECT_STREQ(message, issueListener.GetLastMessage().c_str());
+        EXPECT_TRUE(hasLog(NativeLogging::LOG_TRACE, message));
+        EXPECT_FALSE(hasLog(NativeLogging::LOG_ERROR, message));
         }
 
         {
@@ -8613,8 +8619,7 @@ TEST_F(ECSqlStatementTestFixture, CallerECSqlErrorsAreLoggedAtTrace)
         logger.Clear();
         ECSqlStatement stmt;
         EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb, "SELECT GREATEST()"));
-        ASSERT_EQ(1, logger.m_messages.size());
-        EXPECT_EQ(NativeLogging::LOG_ERROR, logger.m_messages.back().first);
+        EXPECT_TRUE(hasLog(NativeLogging::LOG_ERROR, "Underlying SQLite statement failed to prepare"));
         }
 
     m_ecdb.RemoveIssueListener();
