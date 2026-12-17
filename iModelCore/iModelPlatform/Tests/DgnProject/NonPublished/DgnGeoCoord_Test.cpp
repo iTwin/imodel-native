@@ -1313,6 +1313,12 @@ protected:
             }
         }
 
+    DbResult FailGeolocationUnitsWrite()
+        {
+        return m_db->ExecuteDdl("CREATE TEMP TRIGGER fail_geolocation_units BEFORE INSERT ON be_Prop "
+            "WHEN NEW.Namespace='dgn_Db' AND NEW.Name='Units' BEGIN SELECT RAISE(ABORT,'test write failure'); END");
+        }
+
     static GeoCoordinates::BaseGCSPtr CreateCustomVerticalGcs(Utf8CP name)
         {
         BeJsDocument verticalCrs;
@@ -1730,8 +1736,7 @@ TEST_F(SetAndGetDgnGeoCoord, FailedCrsWritePreservesPropertiesAndCanBeRetried)
     ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(oldUnits, DgnProjectProperty::Units()));
 
     ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::Description(), "uncommitted edit"));
-    ASSERT_EQ(BE_SQLITE_OK, m_db->ExecuteDdl("CREATE TEMP TRIGGER fail_geolocation_units BEFORE INSERT ON be_Prop "
-        "WHEN NEW.Namespace='dgn_Db' AND NEW.Name='Units' BEGIN SELECT RAISE(ABORT,'test write failure'); END"));
+    ASSERT_EQ(BE_SQLITE_OK, FailGeolocationUnitsWrite());
 
     // An atomic update must undo the earlier CRS and extents writes, not leave a pending edit for the next save.
     auto oldExtent = geo.GetProjectExtents();
@@ -1792,6 +1797,58 @@ TEST_F(SetAndGetDgnGeoCoord, FailedCrsWritePreservesPropertiesAndCanBeRetried)
     ASSERT_EQ(BE_SQLITE_OK, m_db->AbandonChanges());
     ASSERT_EQ(BE_SQLITE_ROW, m_db->QueryProperty(text, DgnProjectProperty::DgnGCSHorizontalCRS()));
     EXPECT_EQ(oldHorizontal, text);
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, FailedGeolocationUpdateLeavesNoChangesetRows)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject(Db::OpenMode::ReadWrite, true);
+    ASSERT_TRUE(m_db.IsValid());
+    auto& txns = m_db->Txns();
+    ASSERT_TRUE(txns.IsTracking());
+    auto const description = DgnProjectProperty::Description();
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(description, "Rollback baseline"));
+    ASSERT_EQ(BE_SQLITE_OK, FailGeolocationUnitsWrite());
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+    ASSERT_TRUE(txns.StartCreateChangeset().IsValid());
+    txns.FinishCreateChangeset(-1);
+
+    auto crs = CreateCustomVerticalGcs("Rolled back height");
+    ASSERT_TRUE(crs.IsValid());
+    auto extents = AxisAlignedBox3d(DRange3d::From(-100, -200, -300, 400, 500, 600));
+    auto origin = DPoint3d::From(1, 2, 3);
+    try
+        {
+        m_db->GeoLocation().UpdateAndSave(&extents, &origin, nullptr, crs.get());
+        FAIL() << "Expected the Units write to fail after writing CRS and extents";
+        }
+    catch (std::runtime_error const& ex)
+        {
+        EXPECT_NE(Utf8String::npos, Utf8String(ex.what()).find("Cannot save geographic coordinate system"));
+        }
+
+    // Commit an unrelated edit without retrying or abandoning the failed update.
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(description, "Unrelated edit"));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+    auto changeset = txns.StartCreateChangeset("-rollback");
+    ASSERT_TRUE(changeset.IsValid());
+    ChangesetFileReader reader(changeset->GetFileName(), m_db.get());
+    size_t projectPropertyCount = 0;
+    for (auto const& change : reader.GetChanges())
+        {
+        if (!change.GetTableName().EqualsIAscii(BEDB_TABLE_Property))
+            continue;
+
+        // be_Prop keys start with Namespace and Name. Updates and deletes carry the key in the old row.
+        auto stage = change.IsInsert() ? Changes::Change::Stage::New : Changes::Change::Stage::Old;
+        if (!Utf8String(change.GetValue(0, stage).GetValueText()).Equals(description.GetNamespace()))
+            continue;
+        ++projectPropertyCount;
+        EXPECT_STREQ(description.GetName(), change.GetValue(1, stage).GetValueText());
+        EXPECT_TRUE(change.IsUpdate());
+        }
+    EXPECT_EQ(1u, projectPropertyCount);
+    txns.FinishCreateChangeset(-1);
     }
 
 TEST_F(SetAndGetDgnGeoCoord, SelectsHorizontalAndVerticalRecordsIndependently)
