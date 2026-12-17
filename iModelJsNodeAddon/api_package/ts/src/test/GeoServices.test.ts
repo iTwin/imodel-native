@@ -530,8 +530,18 @@ describe("GeoServices", () => {
     try {
       const rootSubject = { name: "Empty project extents" };
       db.createIModel(file, { rootSubject });
+      db.updateIModelProps({ rootSubject, geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-10N" } } });
+      db.saveChanges();
       expect(() => db.updateProjectExtents("[]")).to.throw().with.property("errorNumber", IModelStatus.BadArg);
-      expect(() => db.updateIModelProps({ rootSubject, projectExtents: [] })).to.throw().with.property("errorNumber", IModelStatus.BadArg);
+      expect(() => db.updateIModelProps({
+        rootSubject, projectExtents: [],
+        geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-11N" } },
+      })).to.throw().with.property("errorNumber", IModelStatus.BadArg);
+      expect(db.getIModelProps().geographicCoordinateSystem?.horizontalCRS?.id).to.equal("UTM84-10N");
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.getIModelProps().geographicCoordinateSystem?.horizontalCRS?.id).to.equal("UTM84-10N");
     } finally {
       if (db.isOpen())
         db.closeFile();
