@@ -523,14 +523,17 @@ void DgnGeoLocation::UpdateAndSave(AxisAlignedBox3d const* extents, DPoint3dCP o
     DgnGeoLocation staged(m_dgndb);
     staged.m_initialProjectCenter = m_initialProjectCenter;
     staged.m_extentSource = m_extentSource;
-    staged.m_ecefLocation = nullptr != ecef ? *ecef : m_ecefLocation;
+    // Without an explicit ECEF, let the replacement GCS provide it on demand.
+    if (nullptr != ecef)
+        staged.m_ecefLocation = *ecef;
+    else if (nullptr == gcs)
+        staged.m_ecefLocation = m_ecefLocation;
     Utf8String extentsJson;
     if (nullptr != extents)
         {
         staged.m_extent = *extents;
         extentsJson = ProjectExtentsJson(*extents);
-        // Match SetProjectExtents: derive a missing ECEF location before replacing the origin or GCS.
-        if (nullptr == ecef && !staged.m_ecefLocation.m_isValid)
+        if (nullptr == gcs && nullptr == ecef && !staged.m_ecefLocation.m_isValid)
             staged.GetEcefLocation();
         }
     staged.m_globalOrigin = nullptr != origin ? *origin : m_globalOrigin;

@@ -659,10 +659,12 @@ public:
     //! Update the global origin. @note Changing global origin invalidates all existing xyz coordinates stored in the BIM.
     DGNPLATFORM_EXPORT void SetGlobalOrigin(DPoint3dCR origin);
 
+    //! Save geolocation properties. Throws on failure, retaining any pending GCS for retry.
     DGNPLATFORM_EXPORT void Save();
     DGNPLATFORM_EXPORT DgnDbStatus Load();
 
-    //! @private Apply the supplied geolocation changes atomically, leaving omitted values unchanged.
+    //! @private Apply the supplied geolocation changes atomically. Replacing the GCS without an
+    //! explicit ECEF location invalidates the old transform. Other omitted values are unchanged.
     DGNPLATFORM_EXPORT void UpdateAndSave(AxisAlignedBox3d const* extents, DPoint3dCP origin, EcefLocation const* ecef, GeoCoordinates::BaseGCSCP gcs);
 
     DgnDbR GetDgnDb() const {return m_dgndb;}

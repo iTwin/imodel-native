@@ -663,10 +663,20 @@ DgnDbStatus JsInterop::SimplifyElementGeometry(DgnDbR db, Napi::Object simplifyA
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
+static AxisAlignedBox3d ParseProjectExtents(Napi::Env env, BeJsConst json) {
+    AxisAlignedBox3d extents;
+    extents.FromJson(json);
+    if (extents.IsEmpty())
+        THROW_JS_DGN_DB_EXCEPTION(env, "Invalid project extents", DgnDbStatus::BadArg);
+    return extents;
+}
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
 void JsInterop::UpdateProjectExtents(DgnDbR dgndb, BeJsConst newExtents) {
     try {
-        AxisAlignedBox3d extents;
-        extents.FromJson(newExtents);
+        auto extents = ParseProjectExtents(Env(), newExtents);
         dgndb.GeoLocation().UpdateAndSave(&extents, nullptr, nullptr, nullptr);
     } catch (std::runtime_error const& error) {
         THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
@@ -698,7 +708,7 @@ void JsInterop::UpdateIModelProps(DgnDbR dgndb, BeJsConst props) {
         auto extJson = props[json_projectExtents()];
         AxisAlignedBox3d extents;
         if (!extJson.isNull())
-            extents.FromJson(extJson);
+            extents = ParseProjectExtents(Env(), extJson);
 
         auto orgJson = props[json_globalOrigin()];
         DPoint3d origin;

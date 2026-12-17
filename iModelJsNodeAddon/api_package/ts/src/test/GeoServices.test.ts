@@ -523,6 +523,54 @@ describe("GeoServices", () => {
     }
   });
 
+  it("reports empty project extents as bad arguments on both update paths", () => {
+    const file = path.join(getOutputDir(), "EmptyProjectExtents.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      const rootSubject = { name: "Empty project extents" };
+      db.createIModel(file, { rootSubject });
+      expect(() => db.updateProjectExtents("[]")).to.throw().with.property("errorNumber", IModelStatus.BadArg);
+      expect(() => db.updateIModelProps({ rootSubject, projectExtents: [] })).to.throw().with.property("errorNumber", IModelStatus.BadArg);
+    } finally {
+      if (db.isOpen())
+        db.closeFile();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  for (const hasEcef of [true, false]) {
+    it(`does not persist the old CRS's ${hasEcef ? "existing" : "derived"} ECEF when replacing the CRS`, () => {
+      const file = path.join(getOutputDir(), "ReplaceCrsWithoutEcef.bim");
+      fs.rmSync(file, { force: true });
+      const db = new iModelJsNative.DgnDb();
+      try {
+        const rootSubject = { name: "Replace CRS without ECEF" };
+        const projectExtents = { low: { x: 499900, y: 4499900, z: 0 }, high: { x: 500100, y: 4500100, z: 100 } };
+        db.createIModel(file, { rootSubject });
+        db.updateIModelProps({
+          rootSubject, geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-10N" } },
+          ...(hasEcef ? { projectExtents, ecefLocation: { origin: { x: 10, y: 20, z: 30 }, orientation: { yaw: 0, pitch: 0, roll: 0 } } } : {}),
+        });
+        db.updateIModelProps({
+          rootSubject, geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-11N" } },
+          ...(!hasEcef ? { projectExtents } : {}),
+        });
+
+        // getIModelProps recomputes ECEF, masking a stale transform in the saved Units property.
+        const units = db.queryFileProperty({ namespace: "dgn_Db", name: "Units" }, true);
+        if (typeof units !== "string")
+          assert.fail("Expected the geolocation Units file property to exist as a string");
+        expect(JSON.parse(units)).not.to.have.property("ecefLocation");
+        assert.isDefined(db.getIModelProps().ecefLocation);
+      } finally {
+        if (db.isOpen())
+          db.closeFile();
+        fs.rmSync(file, { force: true });
+      }
+    });
+  }
+
   it("persists intentional GCS replacements with other geolocation updates", () => {
     const iModelPath = path.join(getOutputDir(), "ValidGcsUpdate.bim");
     fs.rmSync(iModelPath, { force: true });
@@ -563,7 +611,7 @@ describe("GeoServices", () => {
         const record = JSON.parse(horizontal);
         expect(record.horizontalCRS.id).to.equal("LL84");
         expect(record).not.to.have.property("verticalCRS");
-        expect(record.type66Hash.toLowerCase()).to.equal(createHash("md5").update(blob).digest("hex"));
+        expect(record.type66Hash).to.equal(createHash("md5").update(blob).digest("hex"));
       }
     } finally {
       iModelDb.closeFile();
