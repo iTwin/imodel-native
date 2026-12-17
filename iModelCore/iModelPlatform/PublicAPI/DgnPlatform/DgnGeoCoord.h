@@ -352,7 +352,7 @@ public:
     * If the DgnGCS for the project has previously been requested, it is cached and this call is very efficient.
     * @param    dgnProject        IN      The project to look in.
     * @return the DgnGCS for this project or NULL if the project is not geo-located or its
-    * legacy Type 66 definition requires an unavailable datum or ellipsoid.
+    * legacy Type 66 horizontal definition cannot be decoded. Truncated records remain read errors.
     * @remarks Do not call delete on the returned point
     * @bsimethod
     +---------------+---------------+---------------+---------------+---------------+------*/

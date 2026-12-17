@@ -8,6 +8,7 @@
 #include <DgnPlatform/DgnGeoCoord.h>
 #include <Bentley/Desktop/FileSystem.h>
 #include <Bentley/md5.h>
+#include <algorithm>
 #include <stdexcept>
 
 /*--------------------------------------------------------------------------------**//**
@@ -1659,6 +1660,21 @@ TEST_F(SetAndGetDgnGeoCoord, StoresType66WhenHorizontalJsonCannotRepresentUnits)
     EXPECT_STREQ("TrinidadGrid", stored->GetName());
     }
 
+TEST_F(SetAndGetDgnGeoCoord, PreservesNonstandardQuadrantThroughType66)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    auto gcs = DgnGCS::CreateGCS("UTM84-10N", *m_db);
+    ASSERT_TRUE(gcs.IsValid() && gcs->IsValid());
+    ASSERT_EQ(SUCCESS, gcs->SetQuadrant(2));
+    ASSERT_EQ(SUCCESS, gcs->Store(*m_db));
+    EXPECT_FALSE(m_db->HasProperty(DgnProjectProperty::DgnGCSHorizontalCRS()));
+    auto stored = DgnGCS::FromProject(*m_db);
+    ASSERT_NE(nullptr, stored);
+    EXPECT_EQ(2, stored->GetQuadrant());
+    }
+
 TEST_F(SetAndGetDgnGeoCoord, FailedCrsWritePreservesPropertiesAndCanBeRetried)
     {
     ASSERT_TRUE(InitGeoCoord());
@@ -1758,6 +1774,59 @@ TEST_F(SetAndGetDgnGeoCoord, SelectsHorizontalAndVerticalRecordsIndependently)
     ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCS()));
     DgnGCS::InvalidateCache(*m_db);
     EXPECT_EQ(nullptr, DgnGCS::FromProject(*m_db));
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, IgnoresUnsupportedLegacyType66Version)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    auto legacy = DgnGCS::CreateGCS("UTM84-10N", *m_db);
+    ASSERT_TRUE(legacy.IsValid() && legacy->IsValid());
+    short blob[2000];
+    uint32_t size;
+    ASSERT_EQ(SUCCESS, legacy->CreateGeoCoordType66(blob, size, *m_db, true));
+    // The version follows the primary/alternate flag and the 32-bit record size.
+    int32_t version = INT32_MAX;
+    memcpy(reinterpret_cast<Byte*>(blob) + sizeof(short) + sizeof(int32_t), &version, sizeof(version));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveProperty(DgnProjectProperty::DgnGCS(), blob, size));
+    DgnGCS::InvalidateCache(*m_db);
+    EXPECT_EQ(nullptr, DgnGCS::FromProject(*m_db));
+    }
+
+TEST_F(SetAndGetDgnGeoCoord, ReadsType66VerticalCodeWithoutResolvingLegacyDatum)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    auto legacy = DgnGCS::CreateGCS("UTM84-10N", *m_db);
+    ASSERT_TRUE(legacy.IsValid() && legacy->IsValid());
+    ASSERT_EQ(SUCCESS, legacy->SetVerticalDatumCode(GeoCoordinates::vdcGeoid));
+    short blob[2000];
+    uint32_t size;
+    ASSERT_EQ(SUCCESS, legacy->CreateGeoCoordType66(blob, size, *m_db, true));
+
+    // Replace the dictionary key without changing the vertical code or the record layout.
+    auto bytes = reinterpret_cast<char*>(blob);
+    char const key[] = "WGS84";
+    auto datum = std::search(bytes, bytes + size, key, key + sizeof(key));
+    ASSERT_NE(bytes + size, datum);
+    *datum = 'X';
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveProperty(DgnProjectProperty::DgnGCS(), blob, size));
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCSVerticalCRS()));
+    ASSERT_EQ(BE_SQLITE_DONE, m_db->DeleteProperty(DgnProjectProperty::DgnGCSHorizontalCRS()));
+    DgnGCS::InvalidateCache(*m_db);
+    EXPECT_EQ(nullptr, DgnGCS::FromProject(*m_db));
+
+    BeJsDocument horizontal;
+    horizontal["horizontalCRS"]["id"] = "UTM84-11N";
+    horizontal["type66Hash"] = MD5()(blob, size);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), horizontal.Stringify()));
+    DgnGCS::InvalidateCache(*m_db);
+    auto stored = DgnGCS::FromProject(*m_db);
+    ASSERT_NE(nullptr, stored);
+    EXPECT_STREQ("UTM84-11N", stored->GetName());
+    EXPECT_EQ(GeoCoordinates::vdcGeoid, stored->GetVerticalDatumCode());
     }
 
 TEST_F(SetAndGetDgnGeoCoord, RejectsInvalidHorizontalRecordsWithoutCachingFailure)

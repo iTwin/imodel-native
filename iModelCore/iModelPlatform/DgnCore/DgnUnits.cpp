@@ -459,6 +459,8 @@ void DgnGeoLocation::Save()
     if (m_GCSHasBeenSet && m_gcs)
         {
         auto status = m_gcs->StoreWithUnits(m_dgndb, jsonObj.Stringify().c_str());
+        if (GeoCoordinates::GEOCOORDERR_FormatNotSupported == status)
+            m_dgndb.ThrowException("Cannot save geographic coordinate system: neither JSON nor Type 66 can represent it", (int)DgnDbStatus::WriteError);
         if (SUCCESS != status)
             m_dgndb.ThrowException(Utf8PrintfString("Cannot save geographic coordinate system (status %d)", status).c_str(), (int)DgnDbStatus::WriteError);
 
