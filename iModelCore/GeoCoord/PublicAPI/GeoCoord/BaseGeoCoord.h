@@ -517,6 +517,9 @@ protected:
     +---------------+---------------+---------------+---------------+---------------+------*/
     void SetModified(bool modified);
 
+    // A stored projection can retain its dictionary ID after its parameters have been edited.
+    BASEGEOCOORD_EXPORTED StatusInt FromHorizontalJsonWithLookupPolicy(BeJsConst jsonValue, Utf8StringR errorMessage, bool allowCrsLookup);
+
 public:
     BASEGEOCOORD_EXPORTED static void EnableLocalGcsFiles(bool yesNo);
 

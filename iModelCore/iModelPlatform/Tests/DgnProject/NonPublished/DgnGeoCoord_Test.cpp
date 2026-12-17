@@ -1660,6 +1660,41 @@ TEST_F(SetAndGetDgnGeoCoord, StoresType66WhenHorizontalJsonCannotRepresentUnits)
     EXPECT_STREQ("TrinidadGrid", stored->GetName());
     }
 
+TEST_F(SetAndGetDgnGeoCoord, PreservesEditedProjectionWithDictionaryIdAfterReopen)
+    {
+    ASSERT_TRUE(InitGeoCoord());
+    SetupSeedProject();
+    ASSERT_TRUE(m_db.IsValid());
+    auto source = GeoCoordinates::BaseGCS::CreateGCS("IN83-W");
+    ASSERT_TRUE(source.IsValid() && source->IsValid());
+    GeoPoint point = {-87.0, 40.0, 0.0};
+    DPoint3d original, edited;
+    ASSERT_EQ(REPROJECT_Success, source->CartesianFromLatLong(original, point));
+    double const falseEasting = source->GetFalseEasting() + 1000.0;
+    ASSERT_EQ(SUCCESS, source->SetFalseEasting(falseEasting));
+    ASSERT_EQ(SUCCESS, source->DefinitionComplete());
+    ASSERT_EQ(REPROJECT_Success, source->CartesianFromLatLong(edited, point));
+    ASSERT_NEAR(1000.0, edited.x - original.x, 1.0e-6);
+
+    m_db->GeoLocation().SetGCS(source.get());
+    m_db->GeoLocation().Save();
+    ASSERT_TRUE(m_db->HasProperty(DgnProjectProperty::DgnGCS()));
+    ASSERT_TRUE(m_db->HasProperty(DgnProjectProperty::DgnGCSHorizontalCRS()));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges());
+    auto fileName = m_db->GetFileName();
+    CloseDb();
+    DbResult rc;
+    m_db = DgnDb::OpenIModelDb(&rc, fileName, DgnDb::OpenParams(Db::OpenMode::Readonly));
+    ASSERT_TRUE(m_db.IsValid());
+    auto stored = m_db->GeoLocation().GetDgnGCS();
+    ASSERT_NE(nullptr, stored);
+    EXPECT_STREQ("IN83-W", stored->GetName());
+    EXPECT_EQ(falseEasting, stored->GetFalseEasting());
+    DPoint3d reopened;
+    ASSERT_EQ(REPROJECT_Success, stored->CartesianFromLatLong(reopened, point));
+    EXPECT_NEAR(0.0, edited.Distance(reopened), 1.0e-6);
+    }
+
 TEST_F(SetAndGetDgnGeoCoord, PreservesNonstandardQuadrantThroughType66)
     {
     ASSERT_TRUE(InitGeoCoord());
@@ -1868,6 +1903,7 @@ TEST_F(SetAndGetDgnGeoCoord, RejectsInvalidHorizontalRecordsWithoutCachingFailur
 
     for (Utf8CP json : {R"json({"horizontalCRS":{"id":"LL84"}})json",
                         R"json({"horizontalCRS":null,"type66Hash":"stale"})json",
+                        R"json({"horizontalCRS":{"id":"LL84","epsg":4326,"projection":{"method":"None"}},"type66Hash":""})json",
                         R"json({"horizontalCRS":{"id":"LL84"},"type66Hash":"","verticalCRS":{"id":"ELLIPSOID"}})json",
                         R"json({"horizontalCRS":{"id":"LL84"},"type66Hash":"","paperScale":"2"})json",
                         R"json({"horizontalCRS":{"id":"LL84"},"type66Hash":"","paperScale":0})json",

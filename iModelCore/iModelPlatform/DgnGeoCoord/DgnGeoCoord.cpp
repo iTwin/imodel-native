@@ -5423,11 +5423,13 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
     Utf8String errorMessage;
     if (useHorizontal)
         {
-        // FromJson also applies verticalCRS, which must come from the separate vertical property or Type 66.
         if (horizontal.hasMember("verticalCRS"))
             project.ThrowException("Unexpected verticalCRS in DgnGCSHorizontalCRS property", (int)DgnDbStatus::ReadError);
         gcs = CreateGCS(project);
-        if (SUCCESS != gcs->FromJson(horizontal, errorMessage))
+        BeJsConst definition = horizontal["horizontalCRS"];
+        // Resolve ID-only records, but never replace a saved projection with the dictionary defaults.
+        if (SUCCESS != gcs->FromHorizontalJsonWithLookupPolicy(definition, errorMessage, !definition.hasMember("projection")) ||
+            (!horizontal["additionalTransform"].isNull() && SUCCESS != gcs->FromLocalTransformerJson(horizontal["additionalTransform"], errorMessage)))
             project.ThrowException(Utf8PrintfString("Invalid Horizontal CRS definition in DgnGCSHorizontalCRS property: %s", errorMessage.c_str()).c_str(), (int)DgnDbStatus::ReadError);
         if (horizontal.hasMember("paperScale") && (!horizontal["paperScale"].isNumeric() || SUCCESS != gcs->SetPaperScale(horizontal["paperScale"].asDouble(), project)))
             project.ThrowException("Invalid DgnGCSHorizontalCRS paper scale", (int)DgnDbStatus::ReadError);

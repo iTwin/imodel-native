@@ -13202,6 +13202,13 @@ StatusInt BaseGCS::ToJson(BeJsValue jsonValue, bool expandDatum) const {
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
 StatusInt BaseGCS::FromHorizontalJson(BeJsConst jsonValue, Utf8StringR errorMessage) {
+    return FromHorizontalJsonWithLookupPolicy(jsonValue, errorMessage, true);
+}
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+StatusInt BaseGCS::FromHorizontalJsonWithLookupPolicy(BeJsConst jsonValue, Utf8StringR errorMessage, bool allowCrsLookup) {
     StatusInt result = SUCCESS;
     int epsgCode = 0;
 
@@ -13241,9 +13248,7 @@ StatusInt BaseGCS::FromHorizontalJson(BeJsConst jsonValue, Utf8StringR errorMess
     // if (!jsonValue["name"].isNull())
     //     m_label = jsonValue["name"].asString();
 
-    // We first try using the keyname
-    // If we were successful then we do not we validate the definition is similar.
-    if (!jsonValue["id"].isNull() && (SUCCESS == SetFromCSName(jsonValue["id"].asString().c_str())))
+    if (allowCrsLookup && !jsonValue["id"].isNull() && (SUCCESS == SetFromCSName(jsonValue["id"].asString().c_str())))
         {
         // Even if we are all set with the keyname the description may have been overridden (PP behavior)
         if (!jsonValue["description"].isNull())
@@ -13283,6 +13288,10 @@ StatusInt BaseGCS::FromHorizontalJson(BeJsConst jsonValue, Utf8StringR errorMess
 
         SetStoredEPSGCode((short)epsgCode);
         }
+
+    // Keep the EPSG identifier as metadata without substituting a different definition on failure.
+    if (!allowCrsLookup)
+        epsgCode = 0;
 
     int datumCode = Datum::NO_DATUM_CODE;
 
