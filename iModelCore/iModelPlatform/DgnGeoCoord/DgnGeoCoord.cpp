@@ -5340,23 +5340,31 @@ static BeSQLite::Db::AppData::Key const& GetKey()
     DgnGCSAppData(DgnGCS& gcs) : m_gcs(&gcs) {;}
 };
 
+namespace
+{
+/*=================================================================================**//**
+* @bsiclass
++===============+===============+===============+===============+===============+======*/
+struct CrsRecords
+{
+    bvector<Byte> blob;
+    BeJsDocument horizontal, vertical;
+
+    struct Selection
+    {
+        bool useHorizontal;
+        bool useVertical;
+    };
+
+    explicit CrsRecords(DgnDbR project);
+    Selection Select() const;
+};
+
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
-* @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-DgnGCSP         DgnGCS::FromProject(DgnDbR project)
+CrsRecords::CrsRecords(DgnDbR project)
     {
-    // See if we already have it cached
-    auto saved = (DgnGCSAppData*) project.FindAppData(DgnGCSAppData::GetKey()).get();
-    if (NULL != saved)
-        return saved->m_gcs.get();
-
-    if (NULL != project.FindAppData(NotFoundAppData::GetKey()).get())
-        return NULL;
-
-    // Make sure GCS is initialized
-    T_HOST.GetGeoCoordinationAdmin()._GetServices();
-
     // QueryProperty reports the same error for a missing row and a failed query.
     // Select the three optional records together; let BeSQLite handle blob decompression.
     auto binaryProp = DgnProjectProperty::DgnGCS();
@@ -5371,8 +5379,6 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
         BeSQLite::BE_SQLITE_OK != stmt.BindText(4, verticalProp.GetName(), BeSQLite::Statement::MakeCopy::No))
         project.ThrowException("Cannot query DgnGCS properties", (int)DgnDbStatus::ReadError);
 
-    bvector<Byte> blob;
-    BeJsDocument horizontal, vertical;
     BeSQLite::DbResult rc;
     while (BeSQLite::BE_SQLITE_ROW == (rc = stmt.Step()))
         {
@@ -5400,7 +5406,13 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
         }
     if (BeSQLite::BE_SQLITE_DONE != rc)
         project.ThrowException("Cannot read DgnGCS properties", (int)DgnDbStatus::ReadError);
+    }
 
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+CrsRecords::Selection CrsRecords::Select() const
+    {
     Utf8String hash;
     if (!blob.empty() && (!horizontal.isNull() || !vertical.isNull()))
         hash = MD5()(blob.data(), blob.size());
@@ -5413,8 +5425,30 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
         Logging::LogMessageV("GeoCoord", LOG_INFO, "Ignoring %s because it does not match Type 66", name);
         return false;
         };
-    bool useHorizontal = hashMatches(horizontal, horizontalProp.GetName());
-    bool useVertical = hashMatches(vertical, verticalProp.GetName());
+    return {hashMatches(horizontal, DgnProjectProperty::DgnGCSHorizontalCRS().GetName()),
+            hashMatches(vertical, DgnProjectProperty::DgnGCSVerticalCRS().GetName())};
+    }
+}
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+DgnGCSP         DgnGCS::FromProject(DgnDbR project)
+    {
+    // See if we already have it cached
+    auto saved = (DgnGCSAppData*) project.FindAppData(DgnGCSAppData::GetKey()).get();
+    if (NULL != saved)
+        return saved->m_gcs.get();
+
+    if (NULL != project.FindAppData(NotFoundAppData::GetKey()).get())
+        return NULL;
+
+    // Make sure GCS is initialized
+    T_HOST.GetGeoCoordinationAdmin()._GetServices();
+
+    CrsRecords const records(project);
+    auto const [useHorizontal, useVertical] = records.Select();
+    auto const& blob = records.blob;
     DgnGCSPtr gcs;
     if (!blob.empty() && (!useHorizontal || !useVertical) &&
         (blob.size() < sizeof(short) + sizeof(GeoCoordType66) || blob.size() < s_projectionParamsOffsetInShorts * sizeof(short) + sizeof(ProjectionParams)))
@@ -5423,6 +5457,7 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
     Utf8String errorMessage;
     if (useHorizontal)
         {
+        auto const& horizontal = records.horizontal;
         if (horizontal.hasMember("verticalCRS"))
             project.ThrowException("Unexpected verticalCRS in DgnGCSHorizontalCRS property", (int)DgnDbStatus::ReadError);
         gcs = CreateGCS(project);
@@ -5458,7 +5493,7 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
         project.AddAppData(NotFoundAppData::GetKey(), new NotFoundAppData());
         return nullptr;
         }
-    if (useVertical && SUCCESS != gcs->FromVerticalJson(vertical["verticalCRS"], errorMessage))
+    if (useVertical && SUCCESS != gcs->FromVerticalJson(records.vertical["verticalCRS"], errorMessage))
         project.ThrowException(Utf8PrintfString("Invalid Vertical CRS definition in DgnGCSVerticalCRS property: %s", errorMessage.c_str()).c_str(), (int)DgnDbStatus::ReadError);
 
     gcs->m_globalOrigin = project.GeoLocation().GetGlobalOrigin();
