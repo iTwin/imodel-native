@@ -8591,6 +8591,38 @@ TEST_F(ECSqlStatementTestFixture, IssueListener)
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ECSqlStatementTestFixture, CallerECSqlErrorsAreLoggedAtTrace)
+    {
+    ASSERT_EQ(BE_SQLITE_OK, SetupECDb("missingclass.ecdb"));
+
+    TestIssueListener issueListener;
+    ASSERT_EQ(SUCCESS, m_ecdb.AddIssueListener(issueListener));
+    TestLogger logger;
+    LogCatcher logCatcher(logger);
+
+        {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb, "SELECT * FROM PresentationRules.Ruleset"));
+        EXPECT_STREQ("ECClass 'PresentationRules.Ruleset' does not exist or could not be loaded.", issueListener.GetLastMessage().c_str());
+        ASSERT_EQ(1, logger.m_messages.size());
+        EXPECT_EQ(NativeLogging::LOG_TRACE, logger.m_messages.back().first);
+        }
+
+        {
+        // Internal ECSQL failures still log as errors.
+        logger.Clear();
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb, "SELECT GREATEST()"));
+        ASSERT_EQ(1, logger.m_messages.size());
+        EXPECT_EQ(NativeLogging::LOG_ERROR, logger.m_messages.back().first);
+        }
+
+    m_ecdb.RemoveIssueListener();
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(ECSqlStatementTestFixture, GetValueWithPartialPoints)
     {
     ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("jsonreaderpartialpoints.ecdb", SchemaItem::CreateForFile("ECSqlTest.01.00.00.ecschema.xml")));
