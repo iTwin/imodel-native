@@ -665,11 +665,9 @@ DgnDbStatus JsInterop::SimplifyElementGeometry(DgnDbR db, Napi::Object simplifyA
 +---------------+---------------+---------------+---------------+---------------+------*/
 void JsInterop::UpdateProjectExtents(DgnDbR dgndb, BeJsConst newExtents) {
     try {
-        auto& geolocation = dgndb.GeoLocation();
         AxisAlignedBox3d extents;
         extents.FromJson(newExtents);
-        geolocation.SetProjectExtents(extents);
-        geolocation.Save();
+        dgndb.GeoLocation().UpdateAndSave(&extents, nullptr, nullptr, nullptr);
     } catch (std::runtime_error const& error) {
         THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);
     }
@@ -697,28 +695,23 @@ void JsInterop::UpdateIModelProps(DgnDbR dgndb, BeJsConst props) {
             }
         }
 
-        auto& geolocation = dgndb.GeoLocation();
         auto extJson = props[json_projectExtents()];
-        if (!extJson.isNull()) {
-            AxisAlignedBox3d extents;
-            extents.FromJson(props[json_projectExtents()]);
-            geolocation.SetProjectExtents(extents);
-        }
+        AxisAlignedBox3d extents;
+        if (!extJson.isNull())
+            extents.FromJson(extJson);
+
         auto orgJson = props[json_globalOrigin()];
+        DPoint3d origin;
         if (!orgJson.isNull())
-            geolocation.SetGlobalOrigin(BeJsGeomUtils::ToDPoint3d(orgJson));
+            origin = BeJsGeomUtils::ToDPoint3d(orgJson);
 
         auto ecefJson = props[json_ecefLocation()];
-        if (!ecefJson.isNull()) {
-            EcefLocation ecef;
+        EcefLocation ecef;
+        if (!ecefJson.isNull())
             ecef.FromJson(ecefJson);
-            geolocation.SetEcefLocation(ecef);
-        }
 
-        if (newGCS.IsValid())
-            geolocation.SetGCS(newGCS.get());
-
-        geolocation.Save();
+        dgndb.GeoLocation().UpdateAndSave(extJson.isNull() ? nullptr : &extents, orgJson.isNull() ? nullptr : &origin,
+            ecefJson.isNull() ? nullptr : &ecef, newGCS.get());
     } catch (std::runtime_error const& error) {
         // A native DgnDb without an associated JS iModelDb reports save errors as std::runtime_error.
         THROW_JS_DGN_DB_EXCEPTION(Env(), error.what(), DgnDbStatus::WriteError);

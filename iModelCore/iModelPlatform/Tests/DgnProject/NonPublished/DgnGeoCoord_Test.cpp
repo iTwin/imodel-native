@@ -1697,6 +1697,31 @@ TEST_F(SetAndGetDgnGeoCoord, FailedCrsWritePreservesPropertiesAndCanBeRetried)
     ASSERT_EQ(BE_SQLITE_OK, m_db->SavePropertyString(DgnProjectProperty::Description(), "uncommitted edit"));
     ASSERT_EQ(BE_SQLITE_OK, m_db->ExecuteDdl("CREATE TEMP TRIGGER fail_geolocation_units BEFORE INSERT ON be_Prop "
         "WHEN NEW.Namespace='dgn_Db' AND NEW.Name='Units' BEGIN SELECT RAISE(ABORT,'test write failure'); END"));
+
+    // An atomic update must undo the earlier CRS and extents writes, not leave a pending edit for the next save.
+    auto oldExtent = geo.GetProjectExtents();
+    auto oldOrigin = geo.GetGlobalOrigin();
+    auto oldEcef = geo.GetEcefLocation();
+    auto oldGcs = geo.GetDgnGCS();
+    auto newExtent = AxisAlignedBox3d(DRange3d::From(-100, -200, -300, 400, 500, 600));
+    auto newOrigin = DPoint3d::From(1, 2, 3);
+    EcefLocation newEcef(newOrigin, YawPitchRollAngles::FromDegrees(0, 0, 0));
+    try
+        {
+        geo.UpdateAndSave(&newExtent, &newOrigin, &newEcef, newCrs.get());
+        FAIL() << "Expected the atomic update to fail at the Units write";
+        }
+    catch (std::runtime_error const& ex)
+        {
+        EXPECT_NE(Utf8String::npos, Utf8String(ex.what()).find("Cannot save geographic coordinate system"));
+        }
+    EXPECT_EQ(oldGcs, geo.GetDgnGCS());
+    EXPECT_TRUE(oldOrigin.IsEqual(geo.GetGlobalOrigin()));
+    EXPECT_TRUE(oldExtent.IsEqual(geo.GetProjectExtents()));
+    EXPECT_EQ(oldEcef.m_isValid, geo.GetEcefLocation().m_isValid);
+    EXPECT_TRUE(oldExtent.IsEqual(geo.GetProjectExtents("pullMerge")));
+
+    // Direct native setters, in contrast, deliberately retain a pending edit for retry.
     geo.SetGCS(newCrs.get());
     geo.SetGlobalOrigin(DPoint3d::From(1, 2, 3));
     auto pending = geo.GetDgnGCS();

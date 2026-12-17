@@ -281,14 +281,23 @@ void DgnGeoLocation::InvalidateGCS()
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-void DgnGeoLocation::SetGCS(GeoCoordinates::BaseGCSCP newGCS)
+void DgnGeoLocation::ResetGCS()
     {
-    // If it had been set we must release the unstored GCS
+    // Only pending edits own a reference. A loaded GCS is borrowed from the database cache.
     if (m_GCSHasBeenSet && m_gcs != nullptr)
         m_gcs->Release();
 
     m_gcs = nullptr;
+    m_GCSHasBeenSet = false;
+    m_hasCheckedForGCS = false;
+    }
 
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+void DgnGeoLocation::SetGCS(GeoCoordinates::BaseGCSCP newGCS)
+    {
+    ResetGCS();
     m_GCSHasBeenSet = true;
 
     if (nullptr != newGCS)
@@ -443,6 +452,14 @@ DgnDbStatus DgnGeoLocation::Load()
 +---------------+---------------+---------------+---------------+---------------+------*/
 void DgnGeoLocation::Save()
     {
+    SaveProperties(nullptr);
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+void DgnGeoLocation::SaveProperties(Utf8CP extentsJson)
+    {
     BeJsDocument jsonObj;
     BeJsGeomUtils::DPoint3dToJson(jsonObj[json_globalOrigin()], m_globalOrigin);
     BeJsGeomUtils::DPoint3dToJson(jsonObj[json_initialProjectCenter()], m_initialProjectCenter);
@@ -454,26 +471,84 @@ void DgnGeoLocation::Save()
     if (ProjectExtentsSource::Calculated != m_extentSource)
         jsonObj[json_extentsSource()] = (int) m_extentSource;
 
-    // Save GCS if it has been set.
-    // Let StoreWithUnits validate the pending GCS so an invalid one fails the save instead of saving only the units.
-    if (m_GCSHasBeenSet && m_gcs)
+    // Let the writer validate the pending GCS rather than silently saving only the units.
+    auto pendingGCS = m_GCSHasBeenSet ? m_gcs : nullptr;
+    if (nullptr != pendingGCS || nullptr != extentsJson)
         {
-        auto status = m_gcs->StoreWithUnits(m_dgndb, jsonObj.Stringify().c_str());
+        auto status = DgnGCS::StoreProperties(*this, pendingGCS, jsonObj.Stringify().c_str(), extentsJson);
         if (GeoCoordinates::GEOCOORDERR_FormatNotSupported == status)
             m_dgndb.ThrowException("Cannot save geographic coordinate system: neither JSON nor Type 66 can represent it", (int)DgnDbStatus::WriteError);
         if (SUCCESS != status)
-            m_dgndb.ThrowException(Utf8PrintfString("Cannot save geographic coordinate system (status %d)", status).c_str(), (int)DgnDbStatus::WriteError);
-
-        // This will force reloading the GCS to share the same pointer as the DgnDB AppData
-        m_GCSHasBeenSet = false;
-
-        // Decrement ref (will get destroyed is no more ref)
-        m_hasCheckedForGCS = false;
-        m_gcs->Release();
-        m_gcs = nullptr;
+            m_dgndb.ThrowException(Utf8PrintfString("Cannot save %s (status %d)", nullptr != pendingGCS ? "geographic coordinate system" : "geolocation", status).c_str(), (int)DgnDbStatus::WriteError);
         }
     else if (BeSQLite::BE_SQLITE_OK != m_dgndb.SavePropertyString(DgnProjectProperty::Units(), jsonObj.Stringify()))
         m_dgndb.ThrowException("Cannot save geolocation units", (int)DgnDbStatus::WriteError);
+
+    if (nullptr != pendingGCS)
+        ResetGCS();
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+static Utf8String ProjectExtentsJson(AxisAlignedBox3dCR extents)
+    {
+    // NOTE: the serialized text is NOT byte-identical to the legacy JsonCpp form. JsonCpp sorted
+    // object keys ("high" before "low") and rendered doubles in its own style (e.g. 28.32308750),
+    // whereas RapidJson preserves insertion order (DRange3dToJson inserts low, then high) and
+    // writes the shortest round-trip form (28.3230875).
+    // This is SAFE for tile content Ids: that hash is computed from the recovered DRange3d, not
+    // from this text, and LoadProjectExtents parses with kParseFullPrecisionFlag, which recovers
+    // bit-identical doubles from either form (verified for both legacy and current output).
+    // If byte-identical output is ever required (e.g. to stop churning this stored property):
+    //   1. Emit the members in sorted key order - write "high" before "low" here instead of using
+    //      BeJsGeomUtils::DRange3dToJson, which inserts "low" first; and
+    //   2. Render each double using JsonCpp's formatting and insert it as pre-formatted text,
+    //      rather than storing a raw double and letting RapidJson's Writer render it.
+    BeJsDocument jsonObj;
+    BeJsGeomUtils::DRange3dToJson(jsonObj, extents);
+    return jsonObj.Stringify();
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+void DgnGeoLocation::UpdateAndSave(AxisAlignedBox3d const* extents, DPoint3dCP origin, EcefLocation const* ecef, GeoCoordinates::BaseGCSCP gcs)
+    {
+    DgnDb::VerifyClientThread();
+    if (nullptr != extents && extents->IsEmpty())
+        m_dgndb.ThrowException("Invalid project extents", (int)DgnDbStatus::BadArg);
+
+    // Use a separate owner for the proposed GCS. A failed addon call must not leave a pending native edit.
+    DgnGeoLocation staged(m_dgndb);
+    staged.m_initialProjectCenter = m_initialProjectCenter;
+    staged.m_extentSource = m_extentSource;
+    staged.m_ecefLocation = nullptr != ecef ? *ecef : m_ecefLocation;
+    Utf8String extentsJson;
+    if (nullptr != extents)
+        {
+        staged.m_extent = *extents;
+        extentsJson = ProjectExtentsJson(*extents);
+        // Match SetProjectExtents: derive a missing ECEF location before replacing the origin or GCS.
+        if (nullptr == ecef && !staged.m_ecefLocation.m_isValid)
+            staged.GetEcefLocation();
+        }
+    staged.m_globalOrigin = nullptr != origin ? *origin : m_globalOrigin;
+    if (nullptr != gcs)
+        staged.SetGCS(gcs);
+    staged.SaveProperties(nullptr != extents ? extentsJson.c_str() : nullptr);
+
+    // SaveProperties throws on failure, so only a successful save updates live state and notifies models.
+    if (nullptr != gcs)
+        ResetGCS();
+    if (nullptr != origin)
+        SetGlobalOrigin(*origin);
+    m_ecefLocation = staged.m_ecefLocation;
+    if (nullptr != extents)
+        {
+        m_extent = *extents;
+        NotifyProjectExtentsChanged(m_extent);
+        }
     }
 
 /*---------------------------------------------------------------------------------**//**
@@ -490,22 +565,7 @@ void DgnGeoLocation::SetProjectExtents(AxisAlignedBox3dCR newExtents)
         }
 
     m_extent = newExtents;
-
-    // NOTE: the serialized text is NOT byte-identical to the legacy JsonCpp form. JsonCpp sorted
-    // object keys ("high" before "low") and rendered doubles in its own style (e.g. 28.32308750),
-    // whereas RapidJson preserves insertion order (DRange3dToJson inserts low, then high) and
-    // writes the shortest round-trip form (28.3230875).
-    // This is SAFE for tile content Ids: that hash is computed from the recovered DRange3d, not
-    // from this text, and LoadProjectExtents parses with kParseFullPrecisionFlag, which recovers
-    // bit-identical doubles from either form (verified for both legacy and current output).
-    // If byte-identical output is ever required (e.g. to stop churning this stored property):
-    //   1. Emit the members in sorted key order - write "high" before "low" here instead of using
-    //      BeJsGeomUtils::DRange3dToJson, which inserts "low" first; and
-    //   2. Render each double using JsonCpp's formatting and insert it as pre-formatted text,
-    //      rather than storing a raw double and letting RapidJson's Writer render it.
-    BeJsDocument jsonObj;
-    BeJsGeomUtils::DRange3dToJson(jsonObj, m_extent);
-    m_dgndb.SavePropertyString(DgnProjectProperty::Extents(), jsonObj.Stringify());
+    m_dgndb.SavePropertyString(DgnProjectProperty::Extents(), ProjectExtentsJson(m_extent));
 
     if (!m_ecefLocation.m_isValid)
         {

@@ -76,8 +76,9 @@ private:
 
     void InitCacheParameters(DgnDbR cache, double paperScale);
     static DgnGCSP DecodeType66(short const* data, DgnDbR project, bool* missingDictionaryEntry = nullptr);
-    StatusInt EncodeType66(short* data, uint32_t& size, DgnDbR project, bool primary) const;
-    StatusInt StoreWithUnits(DgnDbR project, Utf8CP unitsJson);
+    StatusInt EncodeType66(short* data, uint32_t& size, DgnGeoLocation const& location, bool primary) const;
+    StatusInt StoreCrsProperties(DgnGeoLocation const& location);
+    static StatusInt StoreProperties(DgnGeoLocation const& location, DgnGCSP gcs, Utf8CP unitsJson, Utf8CP extentsJson);
 
     void SetGlobalOrigin(DPoint3dCR go) {m_globalOrigin = go;}
 

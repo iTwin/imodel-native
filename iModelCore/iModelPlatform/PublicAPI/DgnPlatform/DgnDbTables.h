@@ -628,6 +628,8 @@ private:
     DgnGeoLocation(DgnDbR db);
     ~DgnGeoLocation();
     void LoadProjectExtents() const;
+    void SaveProperties(Utf8CP extentsJson);
+    void ResetGCS();
     GeoCoordinates::BaseGCS* GetWGS84GCS() const;
 
 public:
@@ -659,6 +661,9 @@ public:
 
     DGNPLATFORM_EXPORT void Save();
     DGNPLATFORM_EXPORT DgnDbStatus Load();
+
+    //! @private Apply the supplied geolocation changes atomically, leaving omitted values unchanged.
+    DGNPLATFORM_EXPORT void UpdateAndSave(AxisAlignedBox3d const* extents, DPoint3dCP origin, EcefLocation const* ecef, GeoCoordinates::BaseGCSCP gcs);
 
     DgnDbR GetDgnDb() const {return m_dgndb;}
 

@@ -7,7 +7,7 @@ import { spawnSync } from "child_process";
 import { createHash } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { IModelStatus, OpenMode } from "@itwin/core-bentley";
+import { DbResult, IModelStatus, OpenMode } from "@itwin/core-bentley";
 import { GeoCoordStatus } from "@itwin/core-common";
 import { Point3d, Range3d } from "@itwin/core-geometry";
 import { getLocalBuildOfAddonPath, getOutputDir, iModelJsNative } from "./utils";
@@ -471,6 +471,55 @@ describe("GeoServices", () => {
     } finally {
       iModelDb.closeFile();
       fs.rmSync(iModelPath, { force: true });
+    }
+  });
+
+  it("discards failed geolocation updates before the next extents-only save", () => {
+    const file = path.join(getOutputDir(), "FailedGeolocationUpdate.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      db.createIModel(file, { rootSubject: { name: "Failed geolocation update" } });
+      // An existing ECEF location lets the old extents setter reach the subsequent CRS save.
+      db.updateIModelProps({
+        rootSubject: { name: "ignored" },
+        ecefLocation: { origin: { x: 10, y: 20, z: 30 }, orientation: { yaw: 0, pitch: 0, roll: 0 } },
+      });
+      const original = db.getIModelProps();
+      const properties = () => ["Extents", "Units", "DgnGCSHorizontalCRS", "DgnGCSVerticalCRS"].map((name) =>
+        db.queryFileProperty({ namespace: "dgn_Db", name }, true));
+      const before = properties();
+      const projectExtents = { low: { x: -100, y: -200, z: -300 }, high: { x: 400, y: 500, z: 600 } };
+      expect(db.executeSql("PRAGMA query_only=ON")).to.equal(DbResult.BE_SQLITE_OK);
+      try {
+        expect(() => db.updateIModelProps({
+          rootSubject: { name: "ignored" },
+          geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-10N" } },
+          projectExtents,
+          globalOrigin: { x: 100, y: 200, z: 300 },
+          ecefLocation: { origin: { x: 400, y: 500, z: 600 }, orientation: { yaw: 0, pitch: 0, roll: 0 } },
+        })).to.throw().with.property("errorNumber", IModelStatus.WriteError);
+        expect(db.getIModelProps()).to.deep.equal(original);
+        expect(() => db.updateProjectExtents(JSON.stringify(projectExtents))).to.throw().with.property("errorNumber", IModelStatus.WriteError);
+        expect(db.getIModelProps()).to.deep.equal(original);
+        expect(properties()).to.deep.equal(before);
+      } finally {
+        expect(db.executeSql("PRAGMA query_only=OFF")).to.equal(DbResult.BE_SQLITE_OK);
+      }
+
+      db.updateProjectExtents(JSON.stringify(projectExtents));
+      const updated = db.getIModelProps();
+      expect(Range3d.fromJSON(updated.projectExtents).isAlmostEqual(Range3d.fromJSON(projectExtents))).to.be.true;
+      expect(updated).to.deep.equal({ ...original, projectExtents: updated.projectExtents });
+      expect(db.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, false)).to.be.undefined;
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.getIModelProps()).to.deep.equal(updated);
+    } finally {
+      if (db.isOpen())
+        db.closeFile();
+      fs.rmSync(file, { force: true });
     }
   });
 

@@ -3960,7 +3960,7 @@ void                FormatType66Struct
 GeoCoordType66      &type66,
 CSParameters        &csParams,
 int32_t             coordSysId,
-DgnDbR              cache,
+DgnGeoLocation const& location,
 bool                datumOrEllipsoidFromUserLib,
 VertDatumCode       verticalDatum,
 LocalTransformerP          localTransformer,
@@ -3989,10 +3989,11 @@ const GridFileDefinition&  gridFileDefinition
         type66.gridFileDirection = (uint16_t)gridFileDefinition.GetDirection();
         CSMap::CS_stncp(type66.gridFileName,     Utf8String(gridFileDefinition.GetFileName()).c_str(),  DIM (type66.gridFileName));
         }
-    *((DPoint3d*)&type66.deprec_globorg) = cache.GeoLocation().GetGlobalOrigin();
+    *((DPoint3d*)&type66.deprec_globorg) = location.GetGlobalOrigin();
 
     // this ridiculous unit stuff is only needed in the case where this file is saved to V7. I don't think the V8 geocoord stuff used it.
 #ifdef WIP_DGN_GEOCOORD
+    DgnDbR cache = location.GetDgnDb();
     double  subPerMast          = dgnModel_getSubPerMaster(cache);
     double  uorPerSub           = dgnModel_getUorPerSub(cache);
     type66.deprec_subpermast    = DataConvert::RoundDoubleToULong(subPerMast);
@@ -4199,7 +4200,7 @@ short*              type66AppData,          // <= filled in with data. Must be a
 uint32_t&           type66AppDataBytes,     // <= set to sizeof of type66AppData in bytes
 CSParameters        &csParams,
 int32_t             coordSysId,
-DgnDbR              project,
+DgnGeoLocation const& location,
 bool                primary,
 double              paperScaleFromType66,
 bool                datumOrEllipsoidFromUserLib,
@@ -4211,7 +4212,7 @@ const GridFileDefinition&  gridFileDefinition
     GeoCoordType66      type66;
     ProjectionParams    projectionParams;
 
-    FormatType66Struct(type66, csParams, coordSysId, project, datumOrEllipsoidFromUserLib, verticalDatum, localTransformer, gridFileDefinition);
+    FormatType66Struct(type66, csParams, coordSysId, location, datumOrEllipsoidFromUserLib, verticalDatum, localTransformer, gridFileDefinition);
 
     // set map_scl only for the purpose of saving it to the type 66. We don't have CSMap handling it.
     csParams.csdef.map_scl = paperScaleFromType66;
@@ -5482,14 +5483,14 @@ DgnDbR              cache,
 bool                primary
 ) const
     {
-    auto status = EncodeType66(type66AppData, type66AppDataBytes, cache, primary);
+    auto status = EncodeType66(type66AppData, type66AppDataBytes, cache.GeoLocation(), primary);
     return status == GEOCOORDERR_FormatNotSupported ? ERROR : status;
     }
 
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-StatusInt DgnGCS::EncodeType66(short* type66AppData, uint32_t& type66AppDataBytes, DgnDbR cache, bool primary) const
+StatusInt DgnGCS::EncodeType66(short* type66AppData, uint32_t& type66AppDataBytes, DgnGeoLocation const& location, bool primary) const
     {
     if (!IsValid())
         return ERROR;
@@ -5535,7 +5536,7 @@ StatusInt DgnGCS::EncodeType66(short* type66AppData, uint32_t& type66AppDataByte
             return GEOCOORDERR_FormatNotSupported;
         }
 
-    return csf->FormatGeoCoordType66(type66AppData, type66AppDataBytes, *m_csParameters, m_coordSysId, cache, primary, m_paperScaleFromType66, storeDatumDef, storedVerticalDatum, m_localTransformer.get(), gridFileDefinition);
+    return csf->FormatGeoCoordType66(type66AppData, type66AppDataBytes, *m_csParameters, m_coordSysId, location, primary, m_paperScaleFromType66, storeDatumDef, storedVerticalDatum, m_localTransformer.get(), gridFileDefinition);
     }
 
 /*---------------------------------------------------------------------------------**//**
@@ -5543,19 +5544,20 @@ StatusInt DgnGCS::EncodeType66(short* type66AppData, uint32_t& type66AppDataByte
 +---------------+---------------+---------------+---------------+---------------+------*/
 StatusInt       DgnGCS::Store(DgnDbR project)
     {
-    return StoreWithUnits(project, nullptr);
+    return StoreProperties(project.GeoLocation(), this, nullptr, nullptr);
     }
 
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
-StatusInt DgnGCS::StoreWithUnits(DgnDbR project, Utf8CP unitsJson)
+StatusInt DgnGCS::StoreCrsProperties(DgnGeoLocation const& location)
     {
     if (!IsValid())
         return GEOCOORDERR_InvalidCoordSys;
 
-    // make sure the scale and global origin is set right.
+    DgnDbR project = location.GetDgnDb();
     InitCacheParameters(project, m_paperScaleFromType66);
+    SetGlobalOrigin(location.GetGlobalOrigin());
 
     BeJsDocument horizontal, vertical;
     // Horizontal JSON omits axis order. Preserve nonstandard quadrants through Type 66.
@@ -5574,7 +5576,7 @@ StatusInt DgnGCS::StoreWithUnits(DgnDbR project, Utf8CP unitsJson)
         }
     short type66AppData[2000];
     uint32_t type66AppDataBytes = 0;
-    status = EncodeType66(type66AppData, type66AppDataBytes, project, true);
+    status = EncodeType66(type66AppData, type66AppDataBytes, location, true);
     bool hasBlob = SUCCESS == status;
     if (!hasBlob && (!hasHorizontalJson || GEOCOORDERR_FormatNotSupported != status))
         return status;
@@ -5597,6 +5599,30 @@ StatusInt DgnGCS::StoreWithUnits(DgnDbR project, Utf8CP unitsJson)
         verticalJson = vertical.Stringify();
         }
 
+    auto expectedSuccessCode = [](bool isSave)
+        {
+        // SaveProperty/SavePropertyString returns BE_SQLITE_OK on success, DeleteProperty returns BE_SQLITE_DONE on success.
+        return isSave ? BeSQLite::BE_SQLITE_OK : BeSQLite::BE_SQLITE_DONE;
+        };
+
+    auto rc = hasBlob ? project.SaveProperty(DgnProjectProperty::DgnGCS(), type66AppData, type66AppDataBytes) : project.DeleteProperty(DgnProjectProperty::DgnGCS());
+    if (rc != expectedSuccessCode(hasBlob))
+        return rc;
+    rc = hasHorizontalJson ? project.SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), horizontalJson) : project.DeleteProperty(DgnProjectProperty::DgnGCSHorizontalCRS());
+    if (rc != expectedSuccessCode(hasHorizontalJson))
+        return rc;
+    rc = hasVertical ? project.SavePropertyString(DgnProjectProperty::DgnGCSVerticalCRS(), verticalJson) : project.DeleteProperty(DgnProjectProperty::DgnGCSVerticalCRS());
+    if (rc != expectedSuccessCode(hasVertical))
+        return rc;
+    return SUCCESS;
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+StatusInt DgnGCS::StoreProperties(DgnGeoLocation const& location, DgnGCSP gcs, Utf8CP unitsJson, Utf8CP extentsJson)
+    {
+    DgnDbR project = location.GetDgnDb();
     // A managed nested transaction calls the change tracker and is forbidden on briefcases.
     // These are uncached be_Prop rows: use a SQLite savepoint inside (never instead of) the caller's transaction.
     if (!project.IsTransactionActive())
@@ -5611,32 +5637,26 @@ StatusInt DgnGCS::StoreWithUnits(DgnDbR project, Utf8CP unitsJson)
         ~RollbackOnFailure()
             {
             if (active && BeSQLite::BE_SQLITE_OK != db.TryExecuteSql("ROLLBACK TO store_dgn_gcs; RELEASE store_dgn_gcs"))
-                Logging::LogMessageV("GeoCoord", LOG_ERROR, "Failed to roll back DgnGCS properties: %s", db.GetLastError().c_str());
+                Logging::LogMessageV("GeoCoord", LOG_ERROR, "Failed to roll back geolocation properties: %s", db.GetLastError().c_str());
             }
         } rollback{project, true};
 
-    auto expectedSuccessCode = [](bool isSave)
+    if (nullptr != gcs)
         {
-        // SaveProperty/SavePropertyString returns BE_SQLITE_OK on success, DeleteProperty returns BE_SQLITE_DONE on success.
-        return isSave ? BeSQLite::BE_SQLITE_OK : BeSQLite::BE_SQLITE_DONE;
-        };
-
-    rc = hasBlob ? project.SaveProperty(DgnProjectProperty::DgnGCS(), type66AppData, type66AppDataBytes) : project.DeleteProperty(DgnProjectProperty::DgnGCS());
-    if (rc != expectedSuccessCode(hasBlob))
+        auto status = gcs->StoreCrsProperties(location);
+        if (SUCCESS != status)
+            return status;
+        }
+    if (nullptr != extentsJson && BeSQLite::BE_SQLITE_OK != (rc = project.SavePropertyString(DgnProjectProperty::Extents(), extentsJson)))
         return rc;
-    rc = hasHorizontalJson ? project.SavePropertyString(DgnProjectProperty::DgnGCSHorizontalCRS(), horizontalJson) : project.DeleteProperty(DgnProjectProperty::DgnGCSHorizontalCRS());
-    if (rc != expectedSuccessCode(hasHorizontalJson))
-        return rc;
-    rc = hasVertical ? project.SavePropertyString(DgnProjectProperty::DgnGCSVerticalCRS(), verticalJson) : project.DeleteProperty(DgnProjectProperty::DgnGCSVerticalCRS());
-    if (rc != expectedSuccessCode(hasVertical))
-        return rc;
-    if (unitsJson && BeSQLite::BE_SQLITE_OK != (rc = project.SavePropertyString(DgnProjectProperty::Units(), unitsJson)))
+    if (nullptr != unitsJson && BeSQLite::BE_SQLITE_OK != (rc = project.SavePropertyString(DgnProjectProperty::Units(), unitsJson)))
         return rc;
     rc = project.TryExecuteSql("RELEASE store_dgn_gcs");
     if (BeSQLite::BE_SQLITE_OK != rc)
         return rc;
     rollback.active = false;
-    InvalidateCache(project);
+    if (nullptr != gcs)
+        InvalidateCache(project);
     return SUCCESS;
     }
 
