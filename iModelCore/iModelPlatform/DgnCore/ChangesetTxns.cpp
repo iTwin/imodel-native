@@ -65,6 +65,251 @@ static bool ConflictingRowDiffers(DgnDbR db, Changes::Change const& change) {
     return BE_SQLITE_ROW != stmt->Step();
 }
 
+//=======================================================================================
+// Under schema sync, SynchronousChannel.Reservations gives every briefcase the same id for an element
+// with a given federationGuid, under the briefcase id BeBriefcaseId::SchemaSyncElementReserved. Two
+// briefcases can then each insert that element, together with the same aspects and link-table
+// relationships (iTwin/itwinjs-core#9892). When a local txn is replayed onto pulled changes:
+//  - the element's own rows collide on their reserved primary key. LocalChangeSet::_OnConflict skips them,
+//    once IsSameElement confirms that the row in bis_Element is the same element.
+//  - its aspects and relationships get ids from each briefcase's own range and never collide. This
+//    filter picks out the ones that refer to a reserved id and have the values of a row another
+//    briefcase inserted, in every column but their own id. A briefcase's own rows are never matched,
+//    so its deliberate repeats stay.
+//
+// BIS maps every aspect to one of two tables, and requires link-table relationships between elements
+// to derive from ElementRefersToElements or ElementDrivesElement. So these four tables hold them all.
+// One instance serves all txns of a rebase, so each table is looked up once.
+// @bsiclass
+//=======================================================================================
+struct ReservedElementRebaseFilter {
+private:
+    struct TableSpec {
+        Utf8CP m_name;
+        Utf8CP m_keys[2]; // the columns that refer to elements
+    };
+
+    static constexpr int IdColumn = 0;
+
+    struct Table {
+        int m_columnCount = -1;
+        bvector<int> m_keyColumns;   // empty: inserts into this table are always applied
+        bvector<int> m_boundColumns; // in the order m_sql binds them
+        Utf8String m_sql;
+    };
+
+    DgnDbR m_db;
+    std::map<Utf8String, Table> m_tables;
+    bool m_elementIdentityLoaded = false;
+    bvector<int> m_elementIdentityColumns; // Id first, in the order m_elementIdentitySql binds them; empty: never the same element
+    Utf8String m_elementIdentitySql;
+
+    void LoadTable(Table&, Utf8StringCR tableName);
+    void LoadElementIdentity();
+
+public:
+    explicit ReservedElementRebaseFilter(DgnDbR db) : m_db(db) {}
+
+    //! Whether this insert is an aspect or link-table relationship another briefcase already inserted.
+    bool DuplicatesAnotherBriefcase(Changes::Change const&);
+
+    //! Whether this insert, which conflicts on its reserved primary key, is for the element already held
+    //! under that id. For bis_Element, the columns that identify an element must match. The other rows of
+    //! an element (its joined tables, the model it models) go with it and are not compared.
+    bool IsSameElement(Changes::Change const&);
+};
+
+static uint64_t BriefcaseOf(uint64_t id) { return id / BeBriefcaseBasedId::MaxLocal(); }
+
+static bool IsReservedId(DbValue const& value) {
+    return value.IsValid() && DbValueType::IntegerVal == value.GetValueType() && BriefcaseOf(value.GetValueUInt64()) == BeBriefcaseId::SchemaSyncElementReserved();
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+std::shared_ptr<ReservedElementRebaseFilter> CreateReservedElementRebaseFilter(DgnDbR db) {
+    return std::make_shared<ReservedElementRebaseFilter>(db);
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+void ReservedElementRebaseFilter::LoadTable(Table& table, Utf8StringCR tableName) {
+    static TableSpec const s_tables[] = {
+        {BIS_TABLE(BIS_CLASS_ElementMultiAspect), {"ElementId", nullptr}},
+        {BIS_TABLE(BIS_CLASS_ElementUniqueAspect), {"ElementId", nullptr}},
+        {BIS_TABLE(BIS_REL_ElementRefersToElements), {"SourceId", "TargetId"}},
+        {BIS_TABLE(BIS_REL_ElementDrivesElement), {"SourceId", "TargetId"}},
+    };
+
+    auto spec = std::find_if(std::begin(s_tables), std::end(s_tables), [&tableName](TableSpec const& candidate) { return tableName.EqualsIAscii(candidate.m_name); });
+    bvector<Utf8String> columns;
+    if (std::end(s_tables) == spec || !m_db.GetColumns(columns, tableName.c_str()) || columns.size() <= IdColumn || !columns[IdColumn].EqualsIAscii("Id"))
+        return;
+
+    table.m_columnCount = (int) columns.size();
+
+    // Known limitation, left for a follow-up: values in the table's overflow table are not compared, so an
+    // instance with an overflow row is not told apart from one without. Collapsing it orphans its overflow
+    // row, and the rebase fails with a foreign key error.
+    // The key columns are matched with =, so an index on them finds the rows: the one on ElementId for an
+    // aspect, the unique one on (SourceId,TargetId,...) for a relationship. The unary + keeps SQLite from
+    // using an index on the other columns. Without ANALYZE statistics it tends to pick the ECClassId index
+    // instead, which makes a large rebase quadratic. IS takes NULL as equal to NULL.
+    Utf8String where;
+    for (Utf8CP keyName : spec->m_keys) {
+        auto keyColumn = std::find_if(columns.begin(), columns.end(), [keyName](Utf8StringCR column) { return nullptr != keyName && column.EqualsIAscii(keyName); });
+        if (columns.end() == keyColumn)
+            continue;
+
+        table.m_keyColumns.push_back((int) (keyColumn - columns.begin()));
+        table.m_boundColumns.push_back(table.m_keyColumns.back());
+        where.append(where.empty() ? "" : " AND ").append("a.[").append(*keyColumn).append("]=?");
+    }
+
+    if (table.m_keyColumns.empty())
+        return;
+
+    for (int i = 0; i < (int) columns.size(); ++i) {
+        if (i == IdColumn || table.m_keyColumns.end() != std::find(table.m_keyColumns.begin(), table.m_keyColumns.end(), i))
+            continue;
+
+        where.append(" AND +a.[").append(columns[i]).append("] IS ? COLLATE BINARY");
+        table.m_boundColumns.push_back(i);
+    }
+
+    table.m_sql.Sprintf("SELECT a.[Id] FROM [%s] a WHERE %s", tableName.c_str(), where.c_str());
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+bool ReservedElementRebaseFilter::DuplicatesAnotherBriefcase(Changes::Change const& change) {
+    auto inserted = m_tables.insert(std::make_pair(change.GetTableName(), Table()));
+    Table& table = inserted.first->second;
+    if (inserted.second)
+        LoadTable(table, change.GetTableName());
+
+    // A txn recorded before a schema change added columns to the table has fewer columns than the table.
+    if (table.m_keyColumns.empty() || change.GetColumnCount() != table.m_columnCount)
+        return false;
+
+    if (std::none_of(table.m_keyColumns.begin(), table.m_keyColumns.end(), [&change](int column) { return IsReservedId(change.GetNewValue(column)); }))
+        return false;
+
+    const auto id = change.GetNewValue(IdColumn);
+    if (!id.IsValid() || DbValueType::IntegerVal != id.GetValueType())
+        return false;
+
+    auto stmt = m_db.GetCachedStatement(table.m_sql.c_str());
+    if (!stmt.IsValid())
+        return false;
+
+    int param = 0;
+    for (int column : table.m_boundColumns) {
+        const auto value = change.GetNewValue(column);
+        if (!value.IsValid() || BE_SQLITE_OK != stmt->BindDbValue(++param, value))
+            return false;
+    }
+
+    const auto briefcase = BriefcaseOf(id.GetValueUInt64());
+    while (BE_SQLITE_ROW == stmt->Step()) {
+        if (BriefcaseOf(stmt->GetValueUInt64(0)) != briefcase)
+            return true;
+    }
+    return false;
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+void ReservedElementRebaseFilter::LoadElementIdentity() {
+    m_elementIdentityLoaded = true;
+
+    // A reservation hands out an id for a federationGuid. A local insert under that id is the element
+    // already held only if it agrees on what identifies an element. LastMod, JsonProperties and the like
+    // may well differ between two briefcases inserting the same element.
+    static Utf8CP const s_identity[] = {"Id", "ECClassId", "FederationGuid", "CodeSpecId", "CodeScopeId", "CodeValue"};
+    bvector<Utf8String> columns;
+    if (!m_db.GetColumns(columns, BIS_TABLE(BIS_CLASS_Element)))
+        return;
+
+    bvector<int> identityColumns;
+    Utf8String where;
+    for (Utf8CP name : s_identity) {
+        auto column = std::find_if(columns.begin(), columns.end(), [name](Utf8StringCR candidate) { return candidate.EqualsIAscii(name); });
+        if (columns.end() == column)
+            return;
+
+        identityColumns.push_back((int) (column - columns.begin()));
+        // IS takes NULL as equal to NULL. BINARY so that codes differing only in case are told apart.
+        where.append(where.empty() ? "" : " AND ").append("[").append(*column).append(where.empty() ? "]=?" : "] IS ? COLLATE BINARY");
+    }
+
+    m_elementIdentityColumns = identityColumns;
+    m_elementIdentitySql.Sprintf("SELECT 1 FROM [%s] WHERE %s", BIS_TABLE(BIS_CLASS_Element), where.c_str());
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+bool ReservedElementRebaseFilter::IsSameElement(Changes::Change const& change) {
+    if (!change.GetTableName().EqualsIAscii(BIS_TABLE(BIS_CLASS_Element)))
+        return true;
+
+    if (!m_elementIdentityLoaded)
+        LoadElementIdentity();
+
+    if (m_elementIdentityColumns.empty())
+        return false;
+
+    auto stmt = m_db.GetCachedStatement(m_elementIdentitySql.c_str());
+    if (!stmt.IsValid())
+        return false;
+
+    int param = 0;
+    for (int column : m_elementIdentityColumns) {
+        if (column >= change.GetColumnCount())
+            return false;
+
+        const auto value = change.GetNewValue(column);
+        if (!value.IsValid() || BE_SQLITE_OK != stmt->BindDbValue(++param, value))
+            return false;
+    }
+    return BE_SQLITE_ROW == stmt->Step();
+}
+
+//---------------------------------------------------------------------------------------
+// Runs for every row of every replayed txn, so anything but an insert under schema sync is let through at once.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+ChangeStream::FilterChangeAction LocalChangeSet::_FilterChange(Changes::Change const& change) {
+    if (nullptr == m_reservedElementFilter || !change.IsInsert() || !m_reservedElementFilter->DuplicatesAnotherBriefcase(change))
+        return FilterChangeAction::Accept;
+
+    ++m_skippedRows[change.GetTableName()];
+    return FilterChangeAction::Skip;
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
+void LocalChangeSet::LogSkippedRows() const {
+    if (m_skippedRows.empty())
+        return;
+
+    uint64_t total = 0;
+    Utf8String tables;
+    for (auto const& skipped : m_skippedRows) {
+        total += skipped.second;
+        tables.append(tables.empty() ? "" : ", ").append(Utf8PrintfString("%s: %" PRIu64, skipped.first.c_str(), skipped.second));
+    }
+
+    LOG.infov("Schema sync: rebasing local txn %s skipped %" PRIu64 " inserted rows the pulled changes already hold under reserved element ids (%s)",
+        BeInt64Id(m_id.GetValue()).ToHexStr().c_str(), total, tables.c_str());
+}
+
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
@@ -302,6 +547,23 @@ Napi::Value JsChangesetConflictArgs::CallHandler(Napi::Function handler, Napi::O
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
+static bool HasReservedPrimaryKey(Changes::Change const& change) {
+    bool any = false;
+    for (int i = 0; i < change.GetColumnCount(); ++i) {
+        if (!change.IsPrimaryKeyColumn(i))
+            continue;
+
+        if (!IsReservedId(change.GetNewValue(i)))
+            return false;
+
+        any = true;
+    }
+    return any;
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//---------------------------------------------------------------------------------------
 ChangeSet::ConflictResolution LocalChangeSet::_OnConflict(ChangeSet::ConflictCause cause, Changes::Change iter) {
     if (m_dgndb.Schemas().GetSchemaSync().IsEnabled() && (iter.GetTableName().StartsWithIAscii("ec_") || SchemaSync::IsLocalDbInfoChange(iter))) {
         // Timeline order and sync db order can differ: two briefcases importing off the same schema
@@ -323,6 +585,17 @@ ChangeSet::ConflictResolution LocalChangeSet::_OnConflict(ChangeSet::ConflictCau
             }
             return ChangeSet::ConflictResolution::Skip;
         }
+    }
+
+    // Another briefcase pushed this element under the same reserved id first, and its row stays. A row
+    // held under the id for a different element is not ours to drop: the conflict handler decides.
+    if (nullptr != m_reservedElementFilter && cause == ChangeSet::ConflictCause::Conflict && iter.IsInsert() && HasReservedPrimaryKey(iter)) {
+        if (m_reservedElementFilter->IsSameElement(iter)) {
+            ++m_skippedRows[iter.GetTableName()];
+            return ChangeSet::ConflictResolution::Skip;
+        }
+
+        LOG.warningv("Schema sync: replayed local insert into %s has a reserved id another element already holds, with a different class, federationGuid or code. Not skipping it.", iter.GetTableName().c_str());
     }
 
     const auto jsIModelDb = m_dgndb.GetJsIModelDb();

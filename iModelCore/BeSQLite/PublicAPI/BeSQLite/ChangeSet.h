@@ -236,6 +236,8 @@ protected:
     mutable ApplyChangesArgs const* m_args = nullptr;
     static int ConflictCallback(void* pCtx, int cause, SqlChangesetIterP iter);
     static int FilterChangeCallback(void* pCtx, SqlChangesetIterP iter);
+    //! Decide whether ApplyChanges applies a row. When the ApplyChangesArgs carry a filter of their
+    //! own, a row has to pass that one first.
     virtual FilterChangeAction _FilterChange(Changes::Change const&) { return FilterChangeAction::Accept; }
     virtual ConflictResolution _OnConflict(ConflictCause clause, Changes::Change iter) = 0;
 
