@@ -2,7 +2,7 @@
 * Copyright (c) Bentley Systems, Incorporated. All rights reserved.
 * See LICENSE.md in the repository root for full copyright notice.
 *--------------------------------------------------------------------------------------------*/
-const exec = require("child_process").exec;
+const { exec, execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
@@ -56,16 +56,70 @@ function copyFolderRecursiveSync(source, target) {
   if (!fs.existsSync(target))
     fs.mkdirSync(target);
 
-  if (fs.lstatSync(source).isDirectory()) {
+  if (fs.statSync(source).isDirectory()) {
     fs.readdirSync(source).forEach(function (file) {
       const curSource = path.join(source, file);
-      if (fs.lstatSync(curSource).isDirectory()) {
+      if (fs.statSync(curSource).isDirectory()) {
         copyFolderRecursiveSync(curSource, path.join(target, path.basename(curSource)));
       } else {
         fs.writeFileSync(path.join(target, file), fs.readFileSync(curSource));
       }
     });
   }
+}
+
+function findProjectNpmrc() {
+  if (!process.env.INIT_CWD)
+    return undefined;
+
+  const homeDir = path.resolve(os.homedir());
+  const isSamePath = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  let dir = path.resolve(process.env.INIT_CWD);
+  while (true) {
+    if (isSamePath(dir, homeDir))
+      return undefined;
+    const candidate = path.join(dir, ".npmrc");
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile())
+      return candidate;
+    if (fs.existsSync(path.join(dir, "pnpm-workspace.yaml")) || fs.existsSync(path.join(dir, ".git")))
+      return undefined;
+    const parent = path.dirname(dir);
+    if (parent === dir)
+      return undefined;
+    dir = parent;
+  }
+}
+
+function runInstall(pkgSpec, cwd, callback) {
+  const userAgent = process.env.npm_config_user_agent || "";
+  if (userAgent.startsWith("pnpm/")) {
+    const pnpmArgs = ["add", "--ignore-scripts", "--no-lockfile", pkgSpec];
+    const execPath = process.env.npm_execpath;
+    if (execPath && fs.existsSync(execPath)) {
+      if (/\.[cm]?js$/i.test(execPath)) {
+        console.log(`${process.execPath} ${execPath} ${pnpmArgs.join(" ")}`);
+        execFile(process.execPath, [execPath, ...pnpmArgs], { cwd }, callback);
+        return;
+      }
+      if (process.platform === "win32" && /\.(cmd|bat)$/i.test(execPath)) {
+        console.log(`${execPath} ${pnpmArgs.join(" ")}`);
+        execFile(process.env.ComSpec || "cmd.exe", ["/d", "/c", execPath, ...pnpmArgs], { cwd }, callback);
+        return;
+      }
+      console.log(`${execPath} ${pnpmArgs.join(" ")}`);
+      execFile(execPath, pnpmArgs, { cwd }, callback);
+      return;
+    }
+
+    const cmdLine = `pnpm ${pnpmArgs.join(" ")}`;
+    console.log(cmdLine);
+    exec(cmdLine, { cwd }, callback);
+    return;
+  }
+
+  const cmdLine = `npm install --no-save --ignore-scripts ${pkgSpec}`;
+  console.log(cmdLine);
+  exec(cmdLine, { cwd }, callback);
 }
 
 if (process.env.IMODELJS_NATIVE_OVERRIDE !== undefined) {
@@ -96,12 +150,14 @@ if (process.env.IMODELJS_NATIVE_OVERRIDE !== undefined) {
 
     try {
       fs.copyFileSync(path.join(__dirname, "package.json"), path.join(installDir, "package.json"));
+      const projectNpmrc = findProjectNpmrc();
+      if (projectNpmrc)
+        fs.copyFileSync(projectNpmrc, path.join(installDir, ".npmrc"));
 
       // This platform is supported. Try to install the appropriate addon package.
       // The addon package is a prebuilt binary and never needs lifecycle scripts to run.
-      const cmdLine = `npm install --no-save --ignore-scripts @bentley/imodeljs-${process.platform}-${process.arch}@${version}`;
-      console.log(cmdLine);
-      exec(cmdLine, { cwd: installDir }, (error, stdout, stderr) => {
+      const pkgSpec = `@bentley/imodeljs-${process.platform}-${process.arch}@${version}`;
+      runInstall(pkgSpec, installDir, (error, stdout, stderr) => {
         try {
           if (error)
             throw error;
