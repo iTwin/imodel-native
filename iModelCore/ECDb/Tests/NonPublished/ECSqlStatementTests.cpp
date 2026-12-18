@@ -8591,6 +8591,43 @@ TEST_F(ECSqlStatementTestFixture, IssueListener)
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ECSqlStatementTestFixture, CallerECSqlErrorsAreLoggedAtTrace)
+    {
+    ASSERT_EQ(BE_SQLITE_OK, SetupECDb("missingclass.ecdb"));
+
+    TestIssueListener issueListener;
+    ASSERT_EQ(SUCCESS, m_ecdb.AddIssueListener(issueListener));
+    TestLogger logger;
+    LogCatcher logCatcher(logger);
+    auto const hasLog = [&] (NativeLogging::SEVERITY severity, Utf8CP text)
+        {
+        return std::any_of(logger.m_messages.begin(), logger.m_messages.end(),
+            [&] (auto const& log) { return log.first == severity && log.second.Contains(text); });
+        };
+
+        {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb, "SELECT * FROM PresentationRules.Ruleset"));
+        Utf8CP message = "ECClass 'PresentationRules.Ruleset' does not exist or could not be loaded.";
+        EXPECT_STREQ(message, issueListener.GetLastMessage().c_str());
+        EXPECT_TRUE(hasLog(NativeLogging::LOG_TRACE, message));
+        EXPECT_FALSE(hasLog(NativeLogging::LOG_ERROR, message));
+        }
+
+        {
+        // Internal ECSQL failures still log as errors.
+        logger.Clear();
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb, "SELECT GREATEST()"));
+        EXPECT_TRUE(hasLog(NativeLogging::LOG_ERROR, "Underlying SQLite statement failed to prepare"));
+        }
+
+    m_ecdb.RemoveIssueListener();
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(ECSqlStatementTestFixture, GetValueWithPartialPoints)
     {
     ASSERT_EQ(BentleyStatus::SUCCESS, SetupECDb("jsonreaderpartialpoints.ecdb", SchemaItem::CreateForFile("ECSqlTest.01.00.00.ecschema.xml")));
