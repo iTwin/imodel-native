@@ -13202,6 +13202,13 @@ StatusInt BaseGCS::ToJson(BeJsValue jsonValue, bool expandDatum) const {
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
 StatusInt BaseGCS::FromHorizontalJson(BeJsConst jsonValue, Utf8StringR errorMessage) {
+    return FromHorizontalJsonWithLookupPolicy(jsonValue, errorMessage, true);
+}
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+StatusInt BaseGCS::FromHorizontalJsonWithLookupPolicy(BeJsConst jsonValue, Utf8StringR errorMessage, bool allowCrsLookup) {
     StatusInt result = SUCCESS;
     int epsgCode = 0;
 
@@ -13241,9 +13248,7 @@ StatusInt BaseGCS::FromHorizontalJson(BeJsConst jsonValue, Utf8StringR errorMess
     // if (!jsonValue["name"].isNull())
     //     m_label = jsonValue["name"].asString();
 
-    // We first try using the keyname
-    // If we were successful then we do not we validate the definition is similar.
-    if (!jsonValue["id"].isNull() && (SUCCESS == SetFromCSName(jsonValue["id"].asString().c_str())))
+    if (allowCrsLookup && !jsonValue["id"].isNull() && (SUCCESS == SetFromCSName(jsonValue["id"].asString().c_str())))
         {
         // Even if we are all set with the keyname the description may have been overridden (PP behavior)
         if (!jsonValue["description"].isNull())
@@ -13283,6 +13288,10 @@ StatusInt BaseGCS::FromHorizontalJson(BeJsConst jsonValue, Utf8StringR errorMess
 
         SetStoredEPSGCode((short)epsgCode);
         }
+
+    // Keep the EPSG identifier as metadata without substituting a different definition on failure.
+    if (!allowCrsLookup)
+        epsgCode = 0;
 
     int datumCode = Datum::NO_DATUM_CODE;
 
@@ -14113,7 +14122,7 @@ StatusInt BaseGCS::ToHorizontalJson(BeJsValue jsonValue, bool expandDatum) const
     // of case combination ... we normalize
     Utf8String unitString;
     if (SUCCESS != MapUnitToJsonName(unitString, m_csParameters->csdef.unit))
-        return ERROR; // Currently the Json format only supports Meter, USSurveyFoot, InternationalFoot, and Degree.
+        return GEOCOORDERR_FormatNotSupported;
 
     jsonValue["unit"] = unitString;
 
@@ -14127,7 +14136,7 @@ StatusInt BaseGCS::ToHorizontalJson(BeJsValue jsonValue, bool expandDatum) const
             projectionVal["method"] = "None";
             // We only support Greenwich prime meridian
             if (!doubleSame(0.0, GetOriginLongitude()))
-                return ERROR;
+                return GEOCOORDERR_FormatNotSupported;
             break;
             }
 
@@ -14627,7 +14636,7 @@ StatusInt BaseGCS::ToHorizontalJson(BeJsValue jsonValue, bool expandDatum) const
         case GeoCoordinates::BaseGCS::pcvNonEarthScaleRotation:
         case GeoCoordinates::BaseGCS::pcvEquidistantCylindricalEllipsoid:
         case GeoCoordinates::BaseGCS::pcvPopularVisualizationPseudoMercator:
-            return ERROR;
+            return GEOCOORDERR_FormatNotSupported;
 
         default:
             return ERROR; // If we get there then a new projection method has been introduced.
@@ -25433,18 +25442,12 @@ StatusInt         Datum::ToJson(BeJsValue jsonValue, bool expandEllipsoid, bool 
 
     jsonValue["ellipsoidId"] = Utf8String(GetEllipsoidName());
 
-    EllipsoidCP theEllipsoid = Ellipsoid::CreateEllipsoid(GetEllipsoidName());
-
-    if (theEllipsoid != nullptr)
-        {
-        if (expandEllipsoid)
-            result = theEllipsoid->ToJson(jsonValue["ellipsoid"]);
-        theEllipsoid->Destroy();
-        if (SUCCESS != result)
-            return BadProperty("Ellipsoid", result);
-        }
-    else
+    EllipsoidCP theEllipsoid = GetEllipsoid();
+    if (theEllipsoid == nullptr)
         return ERROR;
+
+    if (expandEllipsoid && SUCCESS != (result = theEllipsoid->ToJson(jsonValue["ellipsoid"])))
+        return BadProperty("Ellipsoid", result);
 
     // Now we need to obtain the geodetic transformation to WGS84
     DatumCP wgs84Datum = GetWgs84Datum();
