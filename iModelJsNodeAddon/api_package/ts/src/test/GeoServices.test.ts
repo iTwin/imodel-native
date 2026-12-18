@@ -4,9 +4,10 @@
 *--------------------------------------------------------------------------------------------*/
 import { assert, expect } from "chai";
 import { spawnSync } from "child_process";
+import { createHash } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { IModelStatus, OpenMode } from "@itwin/core-bentley";
+import { DbResult, IModelStatus, OpenMode } from "@itwin/core-bentley";
 import { GeoCoordStatus } from "@itwin/core-common";
 import { Point3d, Range3d } from "@itwin/core-geometry";
 import { getLocalBuildOfAddonPath, getOutputDir, iModelJsNative } from "./utils";
@@ -312,6 +313,65 @@ describe("GeoServices", () => {
     }
   });
 
+  it("opens a legacy Type 66 iModel without coordinate dictionaries", () => {
+    const file = path.join(getOutputDir(), "LegacyType66.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      db.createIModel(file, { rootSubject: { name: "Legacy Type 66" } });
+      expect(db.getIModelProps().geographicCoordinateSystem).to.be.undefined;
+      db.updateIModelProps({
+        rootSubject: { name: "ignored" },
+        geographicCoordinateSystem: { horizontalCRS: { id: "IN83-WF" } },
+      });
+      // Passing undefined for both values deletes the JSON properties, leaving only Type 66 as in a legacy iModel.
+      for (const name of ["DgnGCSHorizontalCRS", "DgnGCSVerticalCRS"])
+        db.saveFileProperty({ namespace: "dgn_Db", name }, undefined, undefined);
+      db.saveChanges();
+      db.closeFile();
+
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.getIModelProps().geographicCoordinateSystem?.horizontalCRS?.id).to.equal("IN83-WF");
+      db.closeFile();
+
+      // The suite's dictionary workspace is process-global.
+      const script = `
+        const assert = require("node:assert/strict");
+        const addon = require(process.argv[1]);
+        const db = new addon.DgnDb();
+        db.openIModel(process.argv[2], ${OpenMode.Readonly});
+        try {
+          assert.equal(db.getIModelProps().geographicCoordinateSystem, undefined);
+        } finally {
+          db.closeFile();
+        }
+      `;
+      const result = spawnSync(process.execPath, ["-e", script, getLocalBuildOfAddonPath(), file], { encoding: "utf8" });
+      expect(result.status, result.stderr).to.equal(0);
+    } finally {
+      if (db.isOpen())
+        db.closeFile();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it("rejects a truncated Type 66 record", () => {
+    const file = path.join(getOutputDir(), "TruncatedType66.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      db.createIModel(file, { rootSubject: { name: "Truncated Type 66" } });
+      db.saveFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, undefined, new Uint8Array([1, 2]));
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(() => db.getIModelProps()).to.throw(/Truncated DgnGCS blob/).with.property("errorNumber", IModelStatus.ReadError);
+    } finally {
+      db.closeFile();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
   it("ignores named vertical coordinate reference system metadata after Type 66 changes", () => {
     const iModelPath = path.join(getOutputDir(), "StaleNamedVerticalCrs.bim");
     fs.rmSync(iModelPath, { force: true });
@@ -414,6 +474,113 @@ describe("GeoServices", () => {
     }
   });
 
+  it("discards failed geolocation updates before the next extents-only save", () => {
+    const file = path.join(getOutputDir(), "FailedGeolocationUpdate.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      db.createIModel(file, { rootSubject: { name: "Failed geolocation update" } });
+      // An existing ECEF location lets the old extents setter reach the subsequent CRS save.
+      db.updateIModelProps({
+        rootSubject: { name: "ignored" },
+        ecefLocation: { origin: { x: 10, y: 20, z: 30 }, orientation: { yaw: 0, pitch: 0, roll: 0 } },
+      });
+      const original = db.getIModelProps();
+      const properties = () => ["Extents", "Units", "DgnGCSHorizontalCRS", "DgnGCSVerticalCRS"].map((name) =>
+        db.queryFileProperty({ namespace: "dgn_Db", name }, true));
+      const before = properties();
+      const projectExtents = { low: { x: -100, y: -200, z: -300 }, high: { x: 400, y: 500, z: 600 } };
+      expect(db.executeSql("PRAGMA query_only=ON")).to.equal(DbResult.BE_SQLITE_OK);
+      try {
+        expect(() => db.updateIModelProps({
+          rootSubject: { name: "ignored" },
+          geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-10N" } },
+          projectExtents,
+          globalOrigin: { x: 100, y: 200, z: 300 },
+          ecefLocation: { origin: { x: 400, y: 500, z: 600 }, orientation: { yaw: 0, pitch: 0, roll: 0 } },
+        })).to.throw().with.property("errorNumber", IModelStatus.WriteError);
+        expect(db.getIModelProps()).to.deep.equal(original);
+        expect(() => db.updateProjectExtents(JSON.stringify(projectExtents))).to.throw().with.property("errorNumber", IModelStatus.WriteError);
+        expect(db.getIModelProps()).to.deep.equal(original);
+        expect(properties()).to.deep.equal(before);
+      } finally {
+        expect(db.executeSql("PRAGMA query_only=OFF")).to.equal(DbResult.BE_SQLITE_OK);
+      }
+
+      db.updateProjectExtents(JSON.stringify(projectExtents));
+      const updated = db.getIModelProps();
+      expect(Range3d.fromJSON(updated.projectExtents).isAlmostEqual(Range3d.fromJSON(projectExtents))).to.be.true;
+      expect(updated).to.deep.equal({ ...original, projectExtents: updated.projectExtents });
+      expect(db.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, false)).to.be.undefined;
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.getIModelProps()).to.deep.equal(updated);
+    } finally {
+      if (db.isOpen())
+        db.closeFile();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it("reports empty project extents as bad arguments on both update paths", () => {
+    const file = path.join(getOutputDir(), "EmptyProjectExtents.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    try {
+      const rootSubject = { name: "Empty project extents" };
+      db.createIModel(file, { rootSubject });
+      db.updateIModelProps({ rootSubject, geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-10N" } } });
+      db.saveChanges();
+      expect(() => db.updateProjectExtents("[]")).to.throw().with.property("errorNumber", IModelStatus.BadArg);
+      expect(() => db.updateIModelProps({
+        rootSubject, projectExtents: [],
+        geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-11N" } },
+      })).to.throw().with.property("errorNumber", IModelStatus.BadArg);
+      expect(db.getIModelProps().geographicCoordinateSystem?.horizontalCRS?.id).to.equal("UTM84-10N");
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.getIModelProps().geographicCoordinateSystem?.horizontalCRS?.id).to.equal("UTM84-10N");
+    } finally {
+      if (db.isOpen())
+        db.closeFile();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  for (const hasEcef of [true, false]) {
+    it(`does not persist the old CRS's ${hasEcef ? "existing" : "derived"} ECEF when replacing the CRS`, () => {
+      const file = path.join(getOutputDir(), "ReplaceCrsWithoutEcef.bim");
+      fs.rmSync(file, { force: true });
+      const db = new iModelJsNative.DgnDb();
+      try {
+        const rootSubject = { name: "Replace CRS without ECEF" };
+        const projectExtents = { low: { x: 499900, y: 4499900, z: 0 }, high: { x: 500100, y: 4500100, z: 100 } };
+        db.createIModel(file, { rootSubject });
+        db.updateIModelProps({
+          rootSubject, geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-10N" } },
+          ...(hasEcef ? { projectExtents, ecefLocation: { origin: { x: 10, y: 20, z: 30 }, orientation: { yaw: 0, pitch: 0, roll: 0 } } } : {}),
+        });
+        db.updateIModelProps({
+          rootSubject, geographicCoordinateSystem: { horizontalCRS: { id: "UTM84-11N" } },
+          ...(!hasEcef ? { projectExtents } : {}),
+        });
+
+        // getIModelProps recomputes ECEF, masking a stale transform in the saved Units property.
+        const units = db.queryFileProperty({ namespace: "dgn_Db", name: "Units" }, true);
+        if (typeof units !== "string")
+          assert.fail("Expected the geolocation Units file property to exist as a string");
+        expect(JSON.parse(units)).not.to.have.property("ecefLocation");
+        assert.isDefined(db.getIModelProps().ecefLocation);
+      } finally {
+        if (db.isOpen())
+          db.closeFile();
+        fs.rmSync(file, { force: true });
+      }
+    });
+  }
+
   it("persists intentional GCS replacements with other geolocation updates", () => {
     const iModelPath = path.join(getOutputDir(), "ValidGcsUpdate.bim");
     fs.rmSync(iModelPath, { force: true });
@@ -447,10 +614,72 @@ describe("GeoServices", () => {
         iModelDb.closeFile();
         iModelDb.openIModel(iModelPath, OpenMode.ReadWrite);
         expect(iModelDb.getIModelProps()).to.deep.equal(updatedProps);
+        const blob = iModelDb.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, false);
+        const horizontal = iModelDb.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCSHorizontalCRS" }, true);
+        if (!(blob instanceof Uint8Array) || typeof horizontal !== "string")
+          assert.fail("Expected both Type 66 and horizontal CRS JSON after reopening");
+        const record = JSON.parse(horizontal);
+        expect(record.horizontalCRS.id).to.equal("LL84");
+        expect(record).not.to.have.property("verticalCRS");
+        expect(record.type66Hash).to.equal(createHash("md5").update(blob).digest("hex"));
       }
     } finally {
       iModelDb.closeFile();
       fs.rmSync(iModelPath, { force: true });
+    }
+  });
+
+  it("reopens a two-step horizontal datum without a Type 66 record", () => {
+    const file = path.join(getOutputDir(), "TwoStepHorizontalCrs.bim");
+    fs.rmSync(file, { force: true });
+    const db = new iModelJsNative.DgnDb();
+    const translation = (y: number) => ({
+      method: "Geocentric" as const, sourceEllipsoid: { id: "WGS84" }, targetEllipsoid: { id: "WGS84" },
+      geocentric: { delta: { x: 0, y, z: 0 } },
+    });
+    try {
+      db.createIModel(file, { rootSubject: { name: "Two-step horizontal datum" } });
+      db.updateIModelProps({
+        rootSubject: { name: "ignored" },
+        geographicCoordinateSystem: {
+          horizontalCRS: {
+            id: "TwoStepTM", unit: "Meter", datumId: "TwoStepDatum",
+            projection: { method: "TransverseMercator", centralMeridian: 0, latitudeOfOrigin: 0, scaleFactor: 1, falseEasting: 0, falseNorthing: 0 },
+            datum: { id: "TwoStepDatum", ellipsoidId: "WGS84", transforms: [translation(100), translation(200)] },
+          },
+          verticalCRS: { id: "GEOID" },
+          additionalTransform: { helmert2DWithZOffset: { rotDeg: 0, scale: 1, translationX: 10, translationY: 20, translationZ: 30 } },
+        },
+      });
+      const convert = () => {
+        const { geoCoords } = db.getGeoCoordinatesFromIModelCoordinates({
+          target: JSON.stringify({ horizontalCRS: { id: "LL84" }, verticalCRS: { id: "GEOID" } }),
+          iModelCoords: [{ x: -10, y: -20, z: -30 }],
+        });
+        expect(geoCoords).to.have.lengthOf(1);
+        expect(geoCoords[0].s).to.equal(GeoCoordStatus.Success);
+        return Point3d.fromJSON(geoCoords[0].p);
+      };
+      const before = convert();
+      expect(before.x).to.be.closeTo(0.00269494585, 1.0e-9);
+      db.saveChanges();
+      db.closeFile();
+      db.openIModel(file, OpenMode.Readonly);
+      expect(db.queryFileProperty({ namespace: "dgn_Db", name: "DgnGCS" }, false)).to.be.undefined;
+      const restored = db.getIModelProps().geographicCoordinateSystem;
+      expect(restored?.horizontalCRS?.datum?.transforms?.map((t) => t.geocentric?.delta.y)).to.deep.equal([100, 200]);
+      expect(restored?.verticalCRS?.id).to.equal("GEOID");
+      expect(restored?.additionalTransform?.helmert2DWithZOffset?.translationZ).to.equal(30);
+      const after = convert();
+      expect(after.x).to.be.closeTo(before.x, 1.0e-9);
+      expect(after.y).to.be.closeTo(before.y, 1.0e-9);
+      expect(after.z).to.be.closeTo(before.z, 1.0e-6);
+      expect(() => db.updateIModelProps({
+        rootSubject: { name: "ignored" }, geographicCoordinateSystem: { horizontalCRS: { id: "LL84" } },
+      })).to.throw(/Cannot save geographic coordinate system/).with.property("errorNumber", IModelStatus.WriteError);
+    } finally {
+      db.closeFile();
+      fs.rmSync(file, { force: true });
     }
   });
 

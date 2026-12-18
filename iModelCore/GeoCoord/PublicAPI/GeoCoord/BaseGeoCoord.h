@@ -517,6 +517,9 @@ protected:
     +---------------+---------------+---------------+---------------+---------------+------*/
     void SetModified(bool modified);
 
+    // A stored projection can retain its dictionary ID after its parameters have been edited.
+    BASEGEOCOORD_EXPORTED StatusInt FromHorizontalJsonWithLookupPolicy(BeJsConst jsonValue, Utf8StringR errorMessage, bool allowCrsLookup);
+
 public:
     BASEGEOCOORD_EXPORTED static void EnableLocalGcsFiles(bool yesNo);
 
@@ -1162,9 +1165,9 @@ BASEGEOCOORD_EXPORTED StatusInt FromJson(BeJsConst jsonValue, Utf8StringR errorM
 /*---------------------------------------------------------------------------------**//**
 * Generates a JSon that will contain the three components of a GCS definition (horizontal,
 * vertical and additional transform) from the definition. Note that not all GCS can be fully converted to Json.
-* For example all GCS that use the Grad unit will result in an error. Likewise
-* Longitude/Latitude coordinate system that do not make use of the Greenwich meridian
-* will not be successful. The same holds for obscure projection methods.
+* Unsupported units (e.g. Grad), non-Greenwich geographic origins, and known unsupported
+* projection methods return GEOCOORDERR_FormatNotSupported. For example,
+* a longitude/latitude coordinate system using the Paris meridian cannot be fully exported.
 * If an error is returned the Json generated will still contain all the useful information it can.
 * Name, Description, source, datum and such will still be valid even if the projection is not supported.
 * In that case there will simply have an absence of the projection section. Having the keyname still enables to
@@ -1196,9 +1199,8 @@ BASEGEOCOORD_EXPORTED StatusInt FromHorizontalJson(BeJsConst jsonValue, Utf8Stri
 
 /*---------------------------------------------------------------------------------**//**
 * Generates a JSon from the definition. Note that not all GCS can be fully converted to Json.
-* For example all GCS that use the Grad unit will result in an error. Likewise
-* Longitude/Latitude coordinate system that do not make use of the Greenwich meridian
-* will not be successful. The same holds for obscure projection methods.
+* Unsupported units, non-Greenwich geographic origins, and known unsupported projection methods
+* return GEOCOORDERR_FormatNotSupported.
 * If an error is returned the Json generated will still contain all the useful information it can.
 * Name, Description, source, datum and such will still be valid even if the projection is not supported.
 * In that case there will simply have an absence of the projection section. Having the keyname still enables to
