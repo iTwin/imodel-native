@@ -63,6 +63,58 @@ Update .ts files in imodeljs-core/core/backend as necessary to react to changes 
 
 Run TypeScript tests and sample apps.
 
+## Checking the WindowsStatic x64 package
+
+To try the static package in Azure DevOps, manually run the imodel-native or
+imodel-native-internal pipeline and enable **Build the static Windows Node addon
+(MSVC)** (`windowsStaticAddon`), **Build the static Windows Node addon (Clang)**
+(`windowsClangStaticAddon`), or both. These settings default to off and are
+available for non-release runs with the production configuration.
+
+The selected job builds the static package instead of the usual Windows Node
+addon; other native targets are unchanged. The static strategy does not run the
+addon's own unit-test target. The MSVC job publishes the package as
+`imodeljs-win32-x64` for the downstream Windows iTwin.js build. The Clang job
+publishes it separately as `imodeljs-win32-x64-clang-static`.
+
+In an initialized Windows x64 BentleyBuild shell, select the opt-in strategy:
+
+```powershell
+bb -s iModelJsNodeAddon.WindowsStatic build
+```
+
+If your shared build strategies checkout does not yet include the alias, use the
+fully qualified name:
+
+```powershell
+bb -s imodel-native-internal:build/strategies/iModelJsNodeAddon.WindowsStatic build
+```
+
+This stages the candidate under `Winx64\imodeljsnodeaddon_windows_static_pkgs\imodeljs-win32-x64`
+in your output root without changing the existing release strategy or its packages.
+The strategy defaults to MSVC (VS2022). To opt into Clang, set `WINDOWS_CLANG=1`
+before building:
+
+```powershell
+$env:WINDOWS_CLANG = '1'
+bb -s iModelJsNodeAddon.WindowsStatic build
+```
+
+The Clang link step filters embedded
+export directives from temporary copies of the link inputs so that only the
+[explicit export list](./IModelJsNative-WindowsStatic.def) controls the addon exports.
+Other linker directives and the original libraries are left intact. The candidate retains
+the external Node-API shim. From the repository root, with `llvm-readobj` on `PATH`,
+check that the shim is the only iTwin DLL imported or delivered and the addon
+exports only its registration entry point:
+
+```powershell
+python .\TestingScripts\ValidateWindowsAddonPackage.py 'D:\path\to\Winx64\imodeljsnodeaddon_windows_static_pkgs\imodeljs-win32-x64' --external-napi --export _register_iModelJsNative_
+```
+
+Use `--export` once per intended PE export. The validator does not replace a Node
+smoke test or the separate test of both addon load orders.
+
 # Adopting a New Version of the Native Platform packages
 
 After the native platform packages have been built by PRG and published, you can update imodeljs-backend to depend on the new version.
