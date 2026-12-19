@@ -11,7 +11,7 @@ vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO openssl/openssl
     REF "openssl-${VERSION}"
-    SHA512 ab29a6ed40dd8c74420b9bd19c5ac119b0f191aee72d555ba5a0601456155d39c809c77300d98c7e0bce607f32c1f7a83fc7f69f86b9909fe557bba3aa2e468f
+    SHA512 8da7ce9dee11935eec89ae914cc520d721559b9cf530bef6144b5c582c831464e82da33b6cfb0cbf54a3b4ce77f194a1c695a15b01f9095d5039c174ec38fa69
     PATCHES
         cmake-config.patch
         command-line-length.patch

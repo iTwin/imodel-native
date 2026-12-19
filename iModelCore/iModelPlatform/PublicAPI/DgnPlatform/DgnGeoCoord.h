@@ -75,6 +75,10 @@ private:
     ~DgnGCS();
 
     void InitCacheParameters(DgnDbR cache, double paperScale);
+    static DgnGCSP DecodeType66(short const* data, DgnDbR project, bool* missingDictionaryEntry = nullptr);
+    StatusInt EncodeType66(short* data, uint32_t& size, DgnGeoLocation const& location, bool primary) const;
+    StatusInt StoreCrsProperties(DgnGeoLocation const& location);
+    static StatusInt StoreProperties(DgnGeoLocation const& location, DgnGCSP gcs, Utf8CP unitsJson, Utf8CP extentsJson);
 
     void SetGlobalOrigin(DPoint3dCR go) {m_globalOrigin = go;}
 
@@ -335,18 +339,21 @@ public:
     DGNPLATFORM_EXPORT Utf8CP GetDisplayName(Utf8StringR outputBuffer) const;
 
     /*---------------------------------------------------------------------------------**//**
-    * Writes the GCS parameters to the project.
+    * Writes the horizontal CRS in each supported format (JSON and/or Type 66), and applicable
+    * vertical CRS JSON, in the caller's transaction. Removes obsolete properties and fails
+    * without replacing the stored CRS if neither horizontal format can represent it.
     * @param    dgnProject        IN      The model to write the GCS to.
     * @bsimethod
     +---------------+---------------+---------------+---------------+---------------+------*/
     DGNPLATFORM_EXPORT  StatusInt Store(DgnDbR dgnProject);
 
     /*---------------------------------------------------------------------------------**//**
-    * Factory method that constructs an DgnGCS  instance by attempting to locate the DgnGCS property that saves the
-    * geographic coordinate system parameters in the project, and creating the instance based on those parameters.
+    * Loads the geographic coordinate system from the project's CRS properties. Horizontal and vertical JSON
+    * are selected independently using the stored Type 66 hash, with Type 66 as the legacy fallback.
     * If the DgnGCS for the project has previously been requested, it is cached and this call is very efficient.
     * @param    dgnProject        IN      The project to look in.
-    * @return the DgnGCS for this project or NULL if the project is not geo-located
+    * @return the DgnGCS for this project or NULL if the project is not geo-located or its
+    * legacy Type 66 horizontal definition cannot be decoded. Truncated records remain read errors.
     * @remarks Do not call delete on the returned point
     * @bsimethod
     +---------------+---------------+---------------+---------------+---------------+------*/

@@ -430,7 +430,8 @@ struct RunnableRequestQueue final {
         std::chrono::time_point<std::chrono::steady_clock> m_lastDequeueTime;
 
     private:
-        void InsertSorted(ConnectionCache&,std::unique_ptr<RunnableRequestBase>&& request);
+        //! Takes ownership of the request unless the queue is full, then returns false and leaves the request untouched.
+        bool TryInsertSorted(ConnectionCache&, std::unique_ptr<RunnableRequestBase>& request);
         uint32_t GetNextId ();
         std::unique_ptr<RunnableRequestBase> Dequeue(ConnectionCache&, std::shared_ptr<CachedConnection>&);
         std::unique_ptr<RunnableRequestBase> WaitForDequeue(ConnectionCache&, std::shared_ptr<CachedConnection>&);

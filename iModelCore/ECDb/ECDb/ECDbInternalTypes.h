@@ -22,7 +22,7 @@ struct GeomBlobHeader {
     enum {Signature = 0x0600,}; // DgnDb06
     uint32_t m_signature;    // write this so we can detect errors on read
     uint32_t m_size;
-    GeomBlobHeader(ByteStream const& geom) {m_signature = Signature; m_size=geom.GetSize();}
+    explicit GeomBlobHeader(uint32_t size) {m_signature = Signature; m_size=size;}
     GeomBlobHeader(SnappyReader& in) {uint32_t actuallyRead; in._Read((Byte*) this, sizeof(*this), actuallyRead);}
     static BentleyStatus Decompress(void const* pData, uint32_t nSize, SnappyFromMemory& reader, ByteStreamR out) {
         if (nSize == 0 || pData == nullptr) return SUCCESS;
@@ -66,7 +66,7 @@ struct GeomBlobHeader {
         if (nSize == 0 || pData == nullptr) return SUCCESS;
 
         writer.Init();
-        GeomBlobHeader header(out);
+        GeomBlobHeader header(nSize);
         writer.Write((Byte const*)&header, sizeof(header));
         writer.Write((Byte const*) pData, nSize);
         writer.SaveTo(out);

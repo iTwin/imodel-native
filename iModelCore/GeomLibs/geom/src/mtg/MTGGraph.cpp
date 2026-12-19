@@ -1440,7 +1440,7 @@ bool MTGGraph::SplitEdge (MTGNodeId &newLeftNodeId, MTGNodeId &newRightNodeId, M
     {
     MTG_Node *pNode0, *pNode1;
     MTGNodeId mateId = EdgeMate (baseNodeId);
-    MTGLabelMask maskSelector = (MTGLabelMask)(m_edgePropertyMask | m_facePropertyMask);
+    MTGMask maskSelector = m_edgePropertyMask | m_facePropertyMask;
     MTGLabelMask labelSelector = (MTGLabelMask)(MTG_LabelMask_EdgeProperty | MTG_LabelMask_FaceProperty);
     bool    boolstat;
 

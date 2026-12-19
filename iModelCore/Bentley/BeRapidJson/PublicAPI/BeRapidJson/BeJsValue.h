@@ -114,6 +114,9 @@ protected:
     virtual void toObject() = 0;
     virtual uint32_t size() const = 0;
     virtual Utf8CP ToUtf8CP() const = 0;
+    // Not pure virtual: an out-of-tree implementation of this interface would otherwise fail to
+    // compile. The default stops at the first NUL; in-tree implementations override it to keep the whole string.
+    virtual Utf8String ToUtf8String() const { return ToUtf8CP(); }
     virtual Utf8String ToJsonString() const = 0;
     virtual void operator=(double value) = 0;
     virtual void operator=(bool value) = 0;
@@ -124,6 +127,9 @@ protected:
     // compile. The default is lossy above INT64_MAX; in-tree implementations override it to be exact.
     virtual void operator=(uint64_t value) { *this = static_cast<int64_t>(value); }
     virtual void operator=(Utf8CP value) = 0;
+    // Not pure virtual: an out-of-tree implementation of this interface would otherwise fail to
+    // compile. The default stops at the first NUL; in-tree implementations override it to keep the whole string.
+    virtual void SetUtf8String(Utf8StringCR value) { *this = value.c_str(); }
     virtual double GetDouble(double defVal = 0) const = 0;
     virtual bool GetBoolean(bool defVal) const = 0;
     virtual int32_t GetInt(int32_t defVal) const = 0;
@@ -283,6 +289,18 @@ public:
     uint32_t size() const { return m_val->size(); }
     // if this is a String value, return a pointer to the value.
     Utf8CP ToUtf8CP() const { return m_val->ToUtf8CP(); }
+    // if this is a String value, return a copy of it. Unlike ToUtf8CP, the result keeps any characters after an embedded NUL.
+    Utf8String ToUtf8String() const { return m_val->ToUtf8String(); }
+    // return true if this is an "encoding=base64;" string whose payload, including anything after an embedded NUL, is not
+    // entirely valid base64. GetBinary decodes such a string only up to the first invalid character.
+    bool isMalformedBase64String() const {
+        if (!isString())
+            return false;
+        Utf8String str = ToUtf8String();
+        if (0 != str.compare(0, JsValueRef::base64HeaderLen, JsValueRef::base64Header))
+            return false;
+        return !Base64Utilities::IsValid(str.c_str() + JsValueRef::base64HeaderLen, str.size() - JsValueRef::base64HeaderLen);
+    }
     // if this is a JavaScript object with a "toJSON" method, return the stringified result of that method. Otherwise, just return ToUtf8CP
     Utf8String ToJsonString() const { return m_val->ToJsonString(); }
     // return true if this is an array or object with no entries, or isNull.
@@ -690,14 +708,15 @@ private:
             *this = val;
             return;
         }
-        if (other.isBinary()) {
+        // A malformed base64 string is copied as a string, so it is not replaced by the valid bytes before its first invalid character.
+        if (other.isBinary() && !other.isMalformedBase64String()) {
             bvector<Byte> data;
             other.GetBinary(data);
             SetBinary(data);
             return;
         }
         if (other.isString()) {
-            *this = other.ToUtf8CP();
+            m_val->SetUtf8String(other.ToUtf8String());
             return;
         }
         if (other.isJsOnlyType()) {
@@ -827,6 +846,7 @@ private:
         return 0;
     }
     virtual Utf8CP ToUtf8CP() const override { return isString() ? m_value->GetString() : ""; }
+    virtual Utf8String ToUtf8String() const override { return isString() ? Utf8String(m_value->GetString(), m_value->GetStringLength()) : Utf8String(); }
     virtual Utf8String ToJsonString() const override { return ToUtf8CP(); }
     virtual void operator=(double value) override { *m_value = value; }
     virtual void operator=(bool value) override { *m_value = value; }
@@ -835,6 +855,7 @@ private:
     virtual void operator=(int32_t value) override { *m_value = value; }
     virtual void operator=(uint32_t value) override { *m_value = value; }
     virtual void operator=(Utf8CP value) override { m_value->SetString(value, m_allocator); }
+    virtual void SetUtf8String(Utf8StringCR value) override { m_value->SetString(value.c_str(), (rapidjson::SizeType) value.size(), m_allocator); }
     virtual double GetDouble(double defVal) const override { return isNumeric() ? m_value->GetDouble() : defVal; }
     virtual bool GetBoolean(bool defVal) const override {
         if (isBool())

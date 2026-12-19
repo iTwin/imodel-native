@@ -47,6 +47,7 @@ struct IECSqlPreparedStatement
 
         IECSqlPreparedStatement(ECDb const& ecdb, ECSqlType type, bool isCompoundStmt) : m_ecdb(ecdb), m_type(type), m_isCompoundStatement(isCompoundStmt), m_dataSourceDb(nullptr), m_isInstanceQuery(false) {}
         void SetDataSourceDb(Db const& db) { m_dataSourceDb = &db; }
+        void RefreshPreparationClearCacheCounter() { m_preparationClearCacheCounter = m_ecdb.GetImpl().GetClearCacheCounter(); }
         BentleyStatus AssertIsValid() const;
 
     public:

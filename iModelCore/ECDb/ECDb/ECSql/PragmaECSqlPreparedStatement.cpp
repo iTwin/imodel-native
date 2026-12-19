@@ -647,6 +647,9 @@ ECSqlStatus PragmaECSqlPreparedStatement::_Prepare(ECSqlPrepareContext& ctx, Exp
     }
 
     SetDataSourceDb(*pragmaConn);
+    // Pragmas such as validate_persisted_mappings may clear the ECDb cache while building their
+    // self-contained result set; sync this statement's counter while prior statements stay invalidated.
+    RefreshPreparationClearCacheCounter();
     return ECSqlStatus::Success;
 }
 

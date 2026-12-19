@@ -564,7 +564,8 @@ size_t NumberGrabber::Grab(Utf8CP input, size_t start, Utf8Char const decimalSep
             dval *= f2;
             }
         m_dval = (sign < 0)? -dval : dval;
-        m_ival = (int64_t)dval;    // regardless of what we collected there it should be refreshed
+        // casting a double beyond the int64_t range is undefined, "1e1000" even parses as infinity
+        m_ival = (dval < 9223372036854775808.0) ? (int64_t)dval : INT64_MAX;
         }
     else if(iCount > 0)
         {

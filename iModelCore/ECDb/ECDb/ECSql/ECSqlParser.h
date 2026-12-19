@@ -82,7 +82,7 @@ private:
     bmap<Utf8String, std::shared_ptr<ClassNameExp::Info>, CompareIUtf8Ascii> m_classNameExpInfoList;
     int m_currentECSqlParameterIndex = 0;
     bvector<ParameterExp*> m_parameterExpList;
-    bmap<Utf8CP, int, CompareIUtf8Ascii> m_ecsqlParameterNameToIndexMapping;
+    bmap<Utf8String, int, CompareIUtf8Ascii> m_ecsqlParameterNameToIndexMapping;
     int m_aliasCount = 0;
     std::vector<ECN::ECClassCP> m_viewPrepareStack;
     std::vector<Utf8String> m_attachedTableSpaceCache;
@@ -113,7 +113,8 @@ public:
     BentleyStatus GetSubclasses(ClassListById& classes, ECN::ECClassCR ecClass);
     BentleyStatus GetConstraintClasses(ClassListById& classes, ECN::ECRelationshipConstraintCR constraintEnd);
     Utf8String GenerateAlias();
-    int TrackECSqlParameter(ParameterExp& parameterExp);
+    int AssignECSqlParameterIndex(ParameterExp const& parameterExp);
+    void TrackECSqlParameter(ParameterExp& parameterExp);
     IssueDataSource const& Issues() const { return m_issues; }
     SchemaManager const& Schemas() const { return m_ecdb.Schemas(); }
     ECDbCR GetECDb() const { return m_ecdb; }

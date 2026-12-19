@@ -333,7 +333,7 @@ export declare namespace IModelJsNative {
      * Throws if the statement cannot be prepared or bound.
      * @param args Flat `[key, type, value, ...]` triples: `key` is the parameter index or name as a string, `type` and
      * `value` are as serialized by `QueryBinder`.
-     * @param rowFlags Row rendering options: 1 = abbreviateBlobs, 2 = classIdsToClassNames, 4 = useJsName,
+     * @param rowFlags Row rendering options: 1 = abbreviateBlobs, 2 = classIdsToClassNames, 4 = useJsNames,
      * 8 = doNotConvertClassIdsToClassNamesWhenAliased.
      * @param maxRows On a read-only db, the size of the first batch, stepped by this call; 0 defers stepping.
      * A writable db never steps here, so rows reflect writes made before the first `stepBatch` call. Nor does a
@@ -481,8 +481,11 @@ export declare namespace IModelJsNative {
   interface ECSqlRowAdaptorOptions {
     abbreviateBlobs?: boolean;
     classIdsToClassNames?: boolean;
-    useJsName?: boolean;
+    useJsNames?: boolean;
     doNotConvertClassIdsToClassNamesWhenAliased?: boolean; // backward compatibility
+    /** Include null-valued properties and trailing columns; native JavaScript values are undefined. */
+    includeNulls?: boolean;
+    useClassFullNameInsteadofClassName?: boolean;
   }
 
   interface EmbeddedFileProps {
@@ -712,7 +715,8 @@ export declare namespace IModelJsNative {
     public deleteAllTxns(): void;
     public deleteElement(elemIdJson: string): void;
     public deleteElements(elementIds: Id64Array): BulkDeleteElementsResult;
-    public deleteElementAspect(aspectIdJson: string): void;
+    /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws. */
+    public deleteElementAspects(aspectIds: Id64Array): void;
     public deleteLinkTableRelationship(props: RelationshipProps): DbResult;
     public deleteLinkTableRelationships(props: ReadonlyArray<RelationshipProps>): DbResult;
     public deleteLocalValue(name: string): void;
@@ -797,7 +801,8 @@ export declare namespace IModelJsNative {
     public inlineGeometryPartReferences(): InlineGeometryPartsResult;
     public insertCodeSpec(name: string, jsonProperties: CodeSpecProperties): Id64String;
     public insertElement(elemProps: ElementProps, options?: { forceUseId?: boolean }): Id64String;
-    public insertElementAspect(aspectProps: ElementAspectProps): Id64String;
+    /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws. */
+    public insertElementAspects(aspectProps: ReadonlyArray<ElementAspectProps>): Id64String[];
     public insertLinkTableRelationship(props: RelationshipProps): Id64String;
     public insertModel(modelProps: ModelProps): Id64String;
     public isChangeCacheAttached(): boolean;
@@ -872,7 +877,10 @@ export declare namespace IModelJsNative {
     public updateElement(elemProps: Partial<ElementProps>): void;
     public changeElementParent(props: { id: Id64String, parentId: Id64String }): void;
     public changeElementModel(props: { id: Id64String, modelId: Id64String }): void;
-    public updateElementAspect(aspectProps: ElementAspectProps): void;
+    /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws.
+     * Unless `incremental` is true, every property of an aspect that is not in its props is set to null.
+     */
+    public updateElementAspects(aspectProps: ReadonlyArray<ElementAspectProps>, incremental?: boolean): void;
     public updateElementGeometryCache(props: ElementGeometryCacheRequestProps): Promise<ElementGeometryCacheResponseProps>;
     /** Throws for an invalid geographic coordinate system before changing any geolocation properties.
      * Custom vertical transforms are registered only after the entire replacement definition is valid.
