@@ -3674,6 +3674,39 @@ TEST_F(ConcurrentQueryFixture, ExtensionHooks_LifecycleAndDeduplication) {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ConcurrentQueryFixture, LeasesRespectExperimentalConfigChanges) {
+    ASSERT_EQ(BE_SQLITE_OK, SetupECDb("cq_exp_leases.ecdb"));
+    m_ecdb.AddFunction(ExperimentalGateFunc::Instance());
+    m_ecdb.GetECSqlConfig().GetExperimentalFunctions().Add("imodel_exp_gate_test");
+    ECSqlStatus status;
+    std::string error;
+    auto lease = [&](Utf8CP sql) { return ConcurrentQueryMgr::LeaseStatement(m_ecdb, sql, false, status, error); };
+    auto toggle = [&](bool enabled) {
+        auto pragma = lease(enabled ? "PRAGMA experimental_features_enabled=true" : "PRAGMA experimental_features_enabled=false");
+        ASSERT_NE(nullptr, pragma) << error;
+        ASSERT_EQ(BE_SQLITE_ROW, pragma->GetStatement()->Step());
+        ASSERT_EQ(enabled, m_ecdb.GetECSqlConfig().GetExperimentalFeaturesEnabled());
+    };
+    Utf8CP const sql = "SELECT imodel_exp_gate_test(21)";
+    for (int i = 0; i < 2; ++i) {
+        toggle(true);
+        auto outer = lease(sql);
+        ASSERT_NE(nullptr, outer) << error;
+        ASSERT_EQ(BE_SQLITE_ROW, outer->GetStatement()->Step());
+        EXPECT_EQ(42, outer->GetStatement()->GetValueInt(0));
+        auto inner = lease(sql);
+        ASSERT_NE(nullptr, inner) << error;
+        inner->Release();
+        toggle(false);
+        EXPECT_EQ(nullptr, lease(sql));
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, status);
+        outer->Release();
+        EXPECT_EQ(nullptr, lease(sql));
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, status);
+    }
+    m_ecdb.RemoveFunction(ExperimentalGateFunc::Instance());
+}
+
 TEST_F(ConcurrentQueryFixture, ECSqlConfig_ExperimentalGatingAndCTEOptionsAndCacheInvalidation) {
     ASSERT_EQ(DbResult::BE_SQLITE_OK, SetupECDb("cq_exp_gating.ecdb"));
 

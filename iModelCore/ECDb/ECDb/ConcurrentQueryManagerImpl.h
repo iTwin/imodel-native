@@ -88,6 +88,7 @@ struct CachedQueryAdaptor final: std::enable_shared_from_this<CachedQueryAdaptor
         // Set while an ECSqlStatementLease holds this entry; cleared when it is returned or invalidated.
         QueryAdaptorCache* m_leaseOwner = nullptr;
         uint64_t m_statementId = 0;
+        uint64_t m_leaseGeneration = 0;
         bool m_forLease = false;
     public:
         CachedQueryAdaptor() :m_usePrimaryConn(false) {}
@@ -139,6 +140,8 @@ struct QueryAdaptorCache final {
             std::chrono::seconds m_cursorIdleTimeout;
             uint64_t m_syncedConfigGeneration = 0;
             bool m_hasAttachedData = false;
+            uint64_t SyncConfig();
+            void CacheStatement(std::shared_ptr<CachedQueryAdaptor> entry);
     public:
         QueryAdaptorCache(CachedConnection& conn);
         ~QueryAdaptorCache(){ InvalidateLeases(); }

@@ -68,10 +68,7 @@ int QueryRetryHandler::_OnBusy(int count) const {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::TryGet(Utf8CP ecsql, ECSqlRequest const& request, std::string const& argsKey, bool& resumed, ECSqlStatus& status, std::string& ecsql_error, RunnableRequestQueue& queue, bool& isShutDownInProgress) {
-    const auto usePrimaryConn = request.UsePrimaryConnection();
-    const auto suppressLogError = request.GetSuppressLogErrors();
-    resumed = false;
+uint64_t QueryAdaptorCache::SyncConfig() {
     const uint64_t primaryConfigGen = m_conn.GetPrimaryDb().GetECSqlConfig().GetGeneration();
     if (m_syncedConfigGeneration != primaryConfigGen) {
         {
@@ -84,6 +81,28 @@ std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::TryGet(Utf8CP ecsql, ECSq
         }
         m_syncedConfigGeneration = primaryConfigGen;
     }
+    return primaryConfigGen;
+}
+
+void QueryAdaptorCache::CacheStatement(std::shared_ptr<CachedQueryAdaptor> entry) {
+    // PRAGMAs have no native statement: their side effects and results are computed at prepare time.
+    if (m_maxEntries == 0 || Utf8String::IsNullOrEmpty(entry->GetStatement().GetNativeSql()))
+        return;
+    while (m_cache.size() >= m_maxEntries) {
+        auto idle = std::find_if(m_cache.rbegin(), m_cache.rend(), [](auto const& cached) { return !cached->IsParked(); });
+        if (idle == m_cache.rend())
+            m_cache.pop_back();
+        else
+            m_cache.erase(std::next(idle).base());
+    }
+    m_cache.insert(m_cache.begin(), std::move(entry));
+}
+
+std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::TryGet(Utf8CP ecsql, ECSqlRequest const& request, std::string const& argsKey, bool& resumed, ECSqlStatus& status, std::string& ecsql_error, RunnableRequestQueue& queue, bool& isShutDownInProgress) {
+    const auto usePrimaryConn = request.UsePrimaryConnection();
+    const auto suppressLogError = request.GetSuppressLogErrors();
+    resumed = false;
+    const uint64_t primaryConfigGen = SyncConfig();
     ExpireCursors(&request, argsKey);
     auto const hashCode = ECSqlStatement::GetHashCode(ecsql);
     auto sameQuery = [&](std::shared_ptr<CachedQueryAdaptor> const& entry) {
@@ -219,19 +238,8 @@ std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::TryGet(Utf8CP ecsql, ECSq
         }
     }
 
-    if (m_maxEntries > 0) {
-        while (m_cache.size() >= m_maxEntries) {
-            auto idle = std::find_if(m_cache.rbegin(), m_cache.rend(), [](auto const& entry) { return !entry->IsParked(); });
-            if (idle == m_cache.rend())
-                m_cache.pop_back();
-            else
-                m_cache.erase(std::next(idle).base());
-        }
-        m_cache.insert(m_cache.begin(), newCachedAdaptor);
-    }
+    CacheStatement(newCachedAdaptor);
     return newCachedAdaptor;
-
-
 }
 
 static std::atomic<uint64_t> s_nextLeasedStatementId{0};
@@ -251,9 +259,11 @@ void CachedQueryAdaptor::Invalidate() {
 //---------------------------------------------------------------------------------------
 std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::Lease(Utf8CP ecsql, bool logErrors, ECSqlStatus& status, std::string& error) {
     BeAssert(m_conn.IsSync());
+    uint64_t generation;
     std::shared_ptr<CachedQueryAdaptor> entry;
     {
         recursive_guard_t lock(m_conn.GetMutex());
+        generation = SyncConfig();
         auto const hashCode = ECSqlStatement::GetHashCode(ecsql);
         auto iter = std::find_if(m_cache.begin(), m_cache.end(), [&](auto const& cached) {
             return cached->IsForLease() && cached->GetStatement().GetHashCode() == hashCode && strcmp(cached->GetStatement().GetECSql(), ecsql) == 0;
@@ -274,6 +284,7 @@ std::shared_ptr<CachedQueryAdaptor> QueryAdaptorCache::Lease(Utf8CP ecsql, bool 
         entry->SetWorkerConn(m_conn.GetDb());
         entry->SetUsePrimaryConn(true);
         entry->m_forLease = true;
+        entry->m_leaseGeneration = generation;
         ECDb& primaryDb = const_cast<ECDb&>(m_conn.GetPrimaryDb());
         ErrorListenerScope errScope(primaryDb);
         status = entry->GetStatement().Prepare(primaryDb, ecsql, logErrors);
@@ -303,18 +314,12 @@ void QueryAdaptorCache::ReturnLease(CachedQueryAdaptor& entry) {
     auto returned = std::move(*iter);
     m_leased.erase(iter);
     returned->m_leaseOwner = nullptr;
+    // A nested query can change the config while this statement is checked out.
+    if (returned->m_leaseGeneration != m_conn.GetPrimaryDb().GetECSqlConfig().GetGeneration())
+        return;
     returned->GetStatement().Reset();
     returned->GetStatement().ClearBindings();
-    if (m_maxEntries > 0) {
-        while (m_cache.size() >= m_maxEntries) {
-            auto idle = std::find_if(m_cache.rbegin(), m_cache.rend(), [](auto const& cached) { return !cached->IsParked(); });
-            if (idle == m_cache.rend())
-                m_cache.pop_back();
-            else
-                m_cache.erase(std::next(idle).base());
-        }
-        m_cache.insert(m_cache.begin(), std::move(returned));
-    }
+    CacheStatement(std::move(returned));
 }
 
 //---------------------------------------------------------------------------------------
