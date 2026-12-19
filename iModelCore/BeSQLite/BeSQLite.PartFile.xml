@@ -19,6 +19,7 @@
         <SubPart PartName="PublicAPI" />
         <SubPart PartName="BentleyDll" PartFile="iModelCore/Bentley/Bentley" />
         <SubPart LibType="Static" PartName="Compress" PartFile="iModelCore\libsrc\compress\Zlib"/>
+        <SubPart LibType="Static" PartName="Zstd" PartFile="iModelCore/libsrc/zstd/Zstd"/>
         <SubPart LibType="Static" PartName="proxyres" PartFile="iModelCore\libsrc\proxyres\proxyres"/>
         <SubPart PartName="google_re2"  PartFile="iModelCore/libsrc/google_re2/google_re2" />
         <SubPart PartName="BeSQLitePlatformDependencies-Default" />
@@ -44,6 +45,7 @@
     <Part Name="ITwinDaemon" BentleyBuildMakeFile="ITwinDaemon.mke">
         <SubPart LibType="Static" PartName="BeCurl" PartFile="iModelCore\libsrc\curl\BeCurl"/>
         <SubPart LibType="Static" PartName="Compress" PartFile="iModelCore\libsrc\compress\Zlib"/>
+        <SubPart LibType="Static" PartName="Zstd" PartFile="iModelCore/libsrc/zstd/Zstd"/>
         <SubPart LibType="Static" PartName="proxyres" PartFile="iModelCore\libsrc\proxyres\proxyres"/>
         <SubPart LibType="Static" PartName="Library" PartFile="iModelCore\libsrc\openssl\BeOpenSSL"/>
         <Bindings>
@@ -82,6 +84,7 @@
     <Part Name="SqliteShell-exe" BentleyBuildMakeFile="SqliteShell.mke" >
         <SubPart LibType="Static" PartName="BeCurl" PartFile="iModelCore\libsrc\curl\BeCurl"/>
         <SubPart LibType="Static" PartName="Compress" PartFile="iModelCore\libsrc\compress\Zlib"/>
+        <SubPart LibType="Static" PartName="Zstd" PartFile="iModelCore/libsrc/zstd/Zstd"/>
         <SubPart LibType="Static" PartName="proxyres" PartFile="iModelCore\libsrc\proxyres\proxyres"/>
         <SubPart LibType="Static" PartName="Library" PartFile="iModelCore\libsrc\openssl\BeOpenSSL"/>
         <Bindings>
@@ -124,6 +127,7 @@
     <Part Name="SqliteLib-lib" BentleyBuildMakeFile="SqliteLib.mke">
         <SubPart LibType="Static" PartName="BeCurl" PartFile="iModelCore\libsrc\curl\BeCurl"/>
         <SubPart LibType="Static" PartName="Compress" PartFile="iModelCore\libsrc\compress\Zlib"/>
+        <SubPart LibType="Static" PartName="Zstd" PartFile="iModelCore/libsrc/zstd/Zstd"/>
         <SubPart LibType="Static" PartName="proxyres" PartFile="iModelCore\libsrc\proxyres\proxyres"/>
         <SubPart LibType="Static" PartName="Library" PartFile="iModelCore\libsrc\openssl\BeOpenSSL"/>
         <Bindings>
