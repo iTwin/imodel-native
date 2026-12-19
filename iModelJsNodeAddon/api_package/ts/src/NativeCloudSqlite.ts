@@ -150,7 +150,7 @@ export namespace NativeCloudSqlite {
     localFileName: LocalFileName;
   }
 
-  export type CompressionAlgorithm = "none" | "zlib";
+  export type CompressionAlgorithm = "none" | "zlib" | "zstd";
 
   export type TransferDirection = "upload" | "download";
   export interface TransferProgress {

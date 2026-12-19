@@ -3236,6 +3236,9 @@ int sqlite3_bcv_compression(sqlite3_bcv *p, int eCompression, int flags){
 
   if( eCompression!=SQLITE_BCVCOMPRESS_NONE 
    && eCompression!=SQLITE_BCVCOMPRESS_ZLIB 
+#ifdef SQLITE_BCV_ENABLE_ZSTD
+   && eCompression!=SQLITE_BCVCOMPRESS_ZSTD
+#endif
   ){
     return bcvApiError(p, SQLITE_RANGE, 
         "unsupported compression algorithm: %d", eCompression
@@ -5134,6 +5137,12 @@ int bcvIntEncrypt(
 */
 
 #include <zlib.h>
+#ifdef SQLITE_BCV_ENABLE_ZSTD
+# include <zstd.h>
+# include <zstd_errors.h>
+/* Compression level used for zstd. */
+# define BCV_ZSTD_LEVEL 3
+#endif
 
 /*
 ** Parameter eComp is in the format of a manifest file compression type.
@@ -5154,6 +5163,11 @@ int bcvCompIsCompressed(u8 eComp){
   }else if( eComp==SQLITE_BCVCOMPRESS_ZLIB ){
     res = BCV_ISCOMPRESSED_OK;
   }
+#ifdef SQLITE_BCV_ENABLE_ZSTD
+  else if( eComp==SQLITE_BCVCOMPRESS_ZSTD ){
+    res = BCV_ISCOMPRESSED_OK;
+  }
+#endif
   return res;
 }
 
@@ -5162,6 +5176,11 @@ int bcvCompIsCompressed(u8 eComp){
 ** using compression algorithm eComp.
 */
 int bcvCompBound(u8 eComp, int nByte){
+#ifdef SQLITE_BCV_ENABLE_ZSTD
+  if( eComp==SQLITE_BCVCOMPRESS_ZSTD ){
+    return (int)ZSTD_compressBound((size_t)nByte);
+  }
+#endif
   assert( eComp==SQLITE_BCVCOMPRESS_ZLIB );
   return (int)compressBound((uLong)nByte);
 }
@@ -5185,6 +5204,32 @@ int bcvCompCompress(
   int rc = SQLITE_ERROR;
   uLongf nOut = (uLongf)(*pnDest);
   int zrc;
+
+#ifdef SQLITE_BCV_ENABLE_ZSTD
+  if( eComp==SQLITE_BCVCOMPRESS_ZSTD ){
+    /* Compress using a frame that includes a content checksum */
+    ZSTD_CCtx *pCtx = ZSTD_createCCtx();
+    size_t res;
+    if( pCtx==0 ) return SQLITE_NOMEM;
+    res = ZSTD_CCtx_setParameter(pCtx, ZSTD_c_compressionLevel, BCV_ZSTD_LEVEL);
+    if( !ZSTD_isError(res) ){
+      res = ZSTD_CCtx_setParameter(pCtx, ZSTD_c_checksumFlag, 1);
+    }
+    if( !ZSTD_isError(res) ){
+      res = ZSTD_compress2(
+          pCtx, aDest, (size_t)(*pnDest), aSrc, (size_t)nSrc
+      );
+    }
+    ZSTD_freeCCtx(pCtx);
+    if( !ZSTD_isError(res) ){
+      *pnDest = (int)res;
+      rc = SQLITE_OK;
+    }else if( ZSTD_getErrorCode(res)==ZSTD_error_memory_allocation ){
+      rc = SQLITE_NOMEM;
+    }
+    return rc;
+  }
+#endif
 
   assert( eComp==SQLITE_BCVCOMPRESS_ZLIB );
   zrc = compress(aDest, &nOut, aSrc, (uLong)nSrc);
@@ -5214,6 +5259,20 @@ int bcvCompUncompress(
   int rc = SQLITE_ERROR;
   uLongf nOut = (uLongf)nDest;
   int zrc;
+
+#ifdef SQLITE_BCV_ENABLE_ZSTD
+  if( eComp==SQLITE_BCVCOMPRESS_ZSTD ){
+    size_t res = ZSTD_decompress(
+        aDest, (size_t)nDest, aSrc, (size_t)nSrc
+    );
+    if( !ZSTD_isError(res) ){
+      if( res==(size_t)nDest ) rc = SQLITE_OK;
+    }else if( ZSTD_getErrorCode(res)==ZSTD_error_memory_allocation ){
+      rc = SQLITE_NOMEM;
+    }
+    return rc;
+  }
+#endif
 
   assert( eComp==SQLITE_BCVCOMPRESS_ZLIB );
   zrc = uncompress(aDest, &nOut, aSrc, (uLong)nSrc);

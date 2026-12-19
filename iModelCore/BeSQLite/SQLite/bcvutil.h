@@ -412,9 +412,15 @@ int sqlite3_bcv_get_compression(sqlite3_bcv *p, int *peCompression);
 **
 ** SQLITE_BCVCOMPRESS_ZLIB:
 **   Blocks are compressed using zlib according to RFC 1950.
+**
+** SQLITE_BCVCOMPRESS_ZSTD:
+**   Blocks are compressed using zstd (RFC 8878) at compression level 3.
+**   This algorithm is only available if the library is compiled with
+**   SQLITE_BCV_ENABLE_ZSTD defined (and linked against libzstd).
 */
 #define SQLITE_BCVCOMPRESS_NONE   0
 #define SQLITE_BCVCOMPRESS_ZLIB   1
+#define SQLITE_BCVCOMPRESS_ZSTD   2
 
 /*
 ** Currently defined flags for sqlite3_bcv_compression().

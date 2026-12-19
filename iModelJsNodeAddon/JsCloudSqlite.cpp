@@ -169,6 +169,8 @@ static CloudCompression parseCloudCompression(Utf8StringCR name, Napi::Env env) 
         return CloudCompression::None;
     if (name.EqualsI("zlib"))
         return CloudCompression::Zlib;
+    if (name.EqualsI("zstd"))
+        return CloudCompression::Zstd;
     THROW_JS_IMODEL_NATIVE_EXCEPTION(env, Utf8PrintfString("invalid compression algorithm: %s", name.c_str()).c_str(), IModelJsNativeErrorKey::BadArg);
     return CloudCompression::None;
 }
@@ -179,6 +181,8 @@ static Napi::Value cloudCompressionToJs(Napi::Env env, CloudCompression algo) {
         return Napi::String::New(env, "none");
     case CloudCompression::Zlib:
         return Napi::String::New(env, "zlib");
+    case CloudCompression::Zstd:
+        return Napi::String::New(env, "zstd");
     default:
         return env.Undefined();
     }

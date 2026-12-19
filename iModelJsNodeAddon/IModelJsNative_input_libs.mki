@@ -34,6 +34,10 @@ THIN_ARCHIVE_INPUTS + $(ContextSubpartsLibs)libiTwinPugixml.a
     THIN_ARCHIVE_INPUTS + $(ContextSubpartsLibs)libproxyres.a
 %endif
 
+%if $(TARGET_PLATFORM) == "Linux" || $(TARGET_PLATFORM) == "MacOS"
+    THIN_ARCHIVE_INPUTS + $(ContextSubpartsLibs)libBeZstd.a
+%endif
+
 %if defined (BENTLEYCONFIG_PARASOLID)
 THIN_ARCHIVE_INPUTS + $(ContextSubpartsLibs)libiTwinPSBRepGeometry.a
 THIN_ARCHIVE_INPUTS + $(ContextSubpartsLibs)libiTwinBRepCore.a

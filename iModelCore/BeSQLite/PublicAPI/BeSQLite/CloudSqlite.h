@@ -57,6 +57,7 @@ enum class CloudCompression : int {
     Unsupported = -1, // format 4 container (compression not enabled)
     None = 0,         // SQLITE_BCVCOMPRESS_NONE
     Zlib = 1,         // SQLITE_BCVCOMPRESS_ZLIB
+    Zstd = 2,         // SQLITE_BCVCOMPRESS_ZSTD
 };
 
 /**

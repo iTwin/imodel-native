@@ -713,6 +713,7 @@ CloudResult CloudUtil::DownloadDatabase(Utf8StringCR dbName, Utf8StringCR localN
 
 static_assert((int)CloudCompression::None == SQLITE_BCVCOMPRESS_NONE, "CloudCompression::None must match SQLITE_BCVCOMPRESS_NONE");
 static_assert((int)CloudCompression::Zlib == SQLITE_BCVCOMPRESS_ZLIB, "CloudCompression::Zlib must match SQLITE_BCVCOMPRESS_ZLIB");
+static_assert((int)CloudCompression::Zstd == SQLITE_BCVCOMPRESS_ZSTD, "CloudCompression::Zstd must match SQLITE_BCVCOMPRESS_ZSTD");
 
 /**
  * Configure the default block compression algorithm for the container.
