@@ -11,6 +11,45 @@ BEGIN_BENTLEY_DGN_NAMESPACE
 
 namespace GeometryQuery {
 
+namespace Tolerance {
+inline constexpr double Distance = 1.0e-9;        // Query coordinate units
+inline constexpr double ProjectedArea = 1.0e-12; // Square units
+inline constexpr double Volume = 1.0e-12;        // Cubic units
+inline constexpr double Determinant = 1.0e-12;
+inline constexpr double Scale = 1.0e-12;
+inline constexpr double ParallelSine = 1.0e-12;
+inline constexpr double RelativeArea = 1.0e-7;
+inline constexpr double RayHit = 1.0e-7;
+inline constexpr double BRepPropertyRelative = 1.0e-6;
+inline constexpr double MinCurveChordRatio = 1.0e-9;
+inline constexpr double MinSurfaceChordRatio = 1.0e-6;
+
+inline double Fraction(double length) {return Distance / length;}
+
+inline double NearestCutoff(double distance)
+    {
+    // A snapped zero can still tie a closer element with a smaller ID.
+    return distance == 0.0 ? Distance : distance + 1.0e-12;
+    }
+} // namespace Tolerance
+
+inline bool TransformRange3d(TransformCR transform, DRange3dCR inRange, DRange3dR outRange)
+    {
+    if (transform.IsIdentity())
+        outRange = inRange;
+    else
+        transform.Multiply(outRange, inRange);
+    return !outRange.IsNull();
+    }
+
+inline Transform FlattenXYTransform()
+    {
+    return Transform::FromRowValues(
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0);
+    }
+
 //=======================================================================================
 // Pure, stateless, interruptible geometry operations over PreparedGeometry / GeometryQueryValue.
 // Every function validates frame compatibility, coordinate dimension, and representation rules

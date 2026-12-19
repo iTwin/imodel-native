@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 #include "DgnPlatformInternal.h"
 #include "GeometryQueryValue.h"
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cfloat>
@@ -900,6 +901,11 @@ struct WktParser
             ReadWord();
             isEmpty = true;
             }
+        if (isEmpty && depth != 0)
+            {
+            err = "WKT collections do not support empty members.";
+            return false;
+            }
 
         if (typeWord == "POINT")
             {
@@ -1370,8 +1376,14 @@ static bool ParseWkbGeometry(ByteReader& r, int32_t& ioSrid, uint8_t& ioDim, Ogc
                     return false;
                     }
                 OgcType childType = OgcType::None;
+                size_t const before = entries.size();
                 if (!ParseWkbGeometry(r, ioSrid, ioDim, childType, entries, err, depth + 1))
                     return false;
+                if (entries.size() == before)
+                    {
+                    err = "WKB collections do not support empty members.";
+                    return false;
+                    }
                 if (baseType == 7 && static_cast<uint8_t>(childType) >= static_cast<uint8_t>(OgcType::MultiPoint))
                     {
                     // Entries are stored flat; nested collection grouping cannot be preserved.
@@ -2345,11 +2357,80 @@ bool TryExtractCurveVectorLinePoints(CurveVectorCR cv, bvector<DPoint3d>& outPts
     }
 
 //=======================================================================================
-// GeometryQueryValue serialization
+// Retained geometry storage
 //=======================================================================================
+static size_t EstimateCurveBytes(ICurvePrimitiveCR curve)
+    {
+    size_t const base = sizeof(ICurvePrimitive);
+    if (auto pts = curve.GetLineStringCP())
+        return base + sizeof(*pts) + pts->capacity() * sizeof(DPoint3d);
+    if (auto pts = curve.GetPointStringCP())
+        return base + sizeof(*pts) + pts->capacity() * sizeof(DPoint3d);
+    if (auto child = curve.GetChildCurveVectorCP())
+        return base + EstimateCurveVectorBytes(*child);
+    if (auto spline = curve.GetBsplineCurveCP())
+        return base + sizeof(*spline) + spline->GetNumKnots() * sizeof(double)
+            + spline->GetNumPoles() * (sizeof(DPoint3d) + (spline->rational ? sizeof(double) : 0));
+    return base + (curve.GetCurvePrimitiveType() == ICurvePrimitive::CURVE_PRIMITIVE_TYPE_Line ? sizeof(DSegment3d) : sizeof(DEllipse3d));
+    }
+
+size_t EstimateCurveVectorBytes(CurveVectorCR curves)
+    {
+    size_t bytes = sizeof(curves) + curves.capacity() * sizeof(ICurvePrimitivePtr);
+    for (auto const& curve : curves)
+        if (curve.IsValid())
+            bytes += EstimateCurveBytes(*curve);
+    return bytes;
+    }
+
+static size_t EstimateMeshBytes(PolyfaceHeaderR mesh)
+    {
+    auto storage = [](auto const& values) {return values.capacity() * sizeof(values[0]);};
+    return sizeof(mesh) + storage(mesh.Point()) + storage(mesh.PointIndex())
+        + storage(mesh.Normal()) + storage(mesh.NormalIndex()) + storage(mesh.Param()) + storage(mesh.ParamIndex())
+        + storage(mesh.IntColor()) + storage(mesh.ColorIndex()) + storage(mesh.FaceData()) + storage(mesh.FaceIndex())
+        + storage(mesh.EdgeChain());
+    }
+
+static size_t EstimateDecodedBytes(IGeometryCR geom, size_t payloadBytes)
+    {
+    size_t bytes = 0;
+    switch (geom.GetGeometryType())
+        {
+        case IGeometry::GeometryType::CurvePrimitive:
+            bytes = EstimateCurveBytes(*geom.GetAsICurvePrimitive());
+            break;
+        case IGeometry::GeometryType::CurveVector:
+            bytes = EstimateCurveVectorBytes(*geom.GetAsCurveVector());
+            break;
+        case IGeometry::GeometryType::Polyface:
+            bytes = EstimateMeshBytes(*geom.GetAsPolyfaceHeader());
+            break;
+        case IGeometry::GeometryType::BsplineSurface:
+            {
+            auto surface = geom.GetAsMSBsplineSurface();
+            bytes = sizeof(*surface) + (surface->GetNumUKnots() + surface->GetNumVKnots()) * sizeof(double)
+                + surface->GetNumPoles() * (sizeof(DPoint3d) + (surface->rational ? sizeof(double) : 0));
+            break;
+            }
+        case IGeometry::GeometryType::SolidPrimitive:
+            bytes = sizeof(ISolidPrimitive) + sizeof(DgnBoxDetail);
+            break;
+        }
+    // The payload also covers data not exposed as vectors, e.g. solid sweep profiles.
+    return sizeof(geom) + std::max(payloadBytes, bytes);
+    }
+
+size_t GeometryEntry::EstimateMemoryBytes() const
+    {
+    return sizeof(*this) + m_entryPath.capacity() + m_payload.capacity()
+        + (m_liveGeom.IsValid() ? EstimateDecodedBytes(*m_liveGeom, m_payload.size()) : 0);
+    }
+
 size_t GeometryQueryValue::EstimateMemoryBytes() const
     {
-    size_t total = sizeof(*this);
+    size_t total = sizeof(*this) + (m_parts.capacity() - m_parts.size()) * sizeof(PartDefinition)
+        + (m_entries.capacity() - m_entries.size()) * sizeof(GeometryEntry);
     for (auto const& p : m_parts)
         total += p.EstimateMemoryBytes();
     for (auto const& e : m_entries)
@@ -2362,6 +2443,7 @@ void GeometryQueryValue::RecomputeFlagsAndBBox()
     m_isEmpty = m_entries.empty();
     DRange3d computed = DRange3d::NullRange();
     bool allOgc = true;
+    bvector<bool> checkedParts(m_parts.size(), false);
 
     for (auto const& e : m_entries)
         {
@@ -2385,10 +2467,10 @@ void GeometryQueryValue::RecomputeFlagsAndBBox()
                         computed.Extend(wp);
                         }
                     }
-                for (auto const& pe : part.m_entries)
+                if (allOgc && !checkedParts[e.m_partIndex])
                     {
-                    if (!IsEntryKindOgcLossless(pe))
-                        allOgc = false;
+                    checkedParts[e.m_partIndex] = true;
+                    allOgc = std::all_of(part.m_entries.begin(), part.m_entries.end(), IsEntryKindOgcLossless);
                     }
                 }
             else
@@ -2396,7 +2478,7 @@ void GeometryQueryValue::RecomputeFlagsAndBBox()
                 allOgc = false;
                 }
             }
-        else if (!IsEntryKindOgcLossless(e))
+        else if (allOgc && !IsEntryKindOgcLossless(e))
             {
             allOgc = false;
             }
@@ -2784,10 +2866,12 @@ bool GeometryQueryValue::TryExtractQueryRangeAndFrame(void const* data, int size
 //=======================================================================================
 // PreparedEntry & PreparedGeometry
 //=======================================================================================
+PreparedEntry::PreparedEntry(PreparedGeometry const& owner, GeometryEntry const& source)
+    : m_owner(owner), m_source(&source), m_range(source.m_subRange), m_hasRange(source.m_hasSubRange)
+    {}
+
 bool PreparedEntry::EnsureDecoded(Utf8StringR err) const
     {
-    if (m_source == nullptr)
-        return false;
     if (m_geom.IsValid())
         return true;
 
@@ -2820,6 +2904,8 @@ bool PreparedEntry::EnsureDecoded(Utf8StringR err) const
                     err = "Failed to decode serialized IGeometry payload.";
                     return false;
                     }
+                if (m_owner.m_pendingCacheBytes)
+                    *m_owner.m_pendingCacheBytes += EstimateDecodedBytes(*m_geom, m_source->m_payload.size());
                 }
             if (m_geom->GetGeometryType() == IGeometry::GeometryType::Polyface)
                 m_mesh = m_geom->GetAsPolyfaceHeader();
@@ -2869,23 +2955,52 @@ PolyfaceIndexedHeapRangeTree* PreparedEntry::GetOrBuildRangeTree() const
         EnsureDecoded(err);
         }
     if (m_mesh.IsValid() && m_mesh->GetPointCount() > 0)
-        m_rangeTree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*m_mesh, true, true, true);
+        m_rangeTree = m_owner.BuildRangeTree(*m_mesh);
     return m_rangeTree.get();
+    }
+
+void PreparedEntry::SetExactTriMesh(PolyfaceHeaderPtr const& mesh) const
+    {
+    m_exactTriMesh = mesh;
+    m_owner.AccountMesh(*mesh);
+    m_exactTriRangeTree = m_owner.BuildRangeTree(*mesh);
     }
 
 DRange3d PreparedEntry::GetRange() const
     {
     if (m_hasRange)
         return m_range;
-    if (m_source != nullptr && m_source->m_hasSubRange && IsFiniteRange(m_source->m_subRange))
-        {
-        m_range = m_source->m_subRange;
-        m_hasRange = true;
-        return m_range;
-        }
     Utf8String err;
     EnsureDecoded(err);
     return m_range;
+    }
+
+size_t PreparedGeometry::EstimateBaseBytes() const
+    {
+    size_t bytes = sizeof(*this) - sizeof(m_value) + m_value.EstimateMemoryBytes()
+        + m_parts.capacity() * sizeof(PreparedPart) + m_entries.capacity() * sizeof(PreparedEntry);
+    for (auto const& part : m_parts)
+        bytes += part.m_entries.capacity() * sizeof(PreparedEntry);
+    return bytes;
+    }
+
+void PreparedGeometry::AccountMesh(PolyfaceHeaderR mesh) const
+    {
+    if (m_pendingCacheBytes)
+        *m_pendingCacheBytes += EstimateMeshBytes(mesh);
+    }
+
+PolyfaceIndexedHeapRangeTreePtr PreparedGeometry::BuildRangeTree(PolyfaceHeaderR mesh) const
+    {
+    auto tree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(mesh, true, true, true);
+    if (tree.IsValid() && m_pendingCacheBytes)
+        {
+        // One read index per facet, and a binary heap of ranges with two endpoints and a child index.
+        size_t const leaves = tree->GetNumRanges();
+        size_t const nodes = leaves == 0 ? 0 : 2 * leaves - 1;
+        *m_pendingCacheBytes += sizeof(*tree) + leaves * sizeof(size_t) + nodes * (sizeof(DRange3d) + 3 * sizeof(size_t));
+        }
+    return tree;
     }
 
 std::unique_ptr<PreparedGeometry> PreparedGeometry::CreateFromValue(GeometryQueryValue&& val)
@@ -2897,27 +3012,13 @@ std::unique_ptr<PreparedGeometry> PreparedGeometry::CreateFromValue(GeometryQuer
         {
         auto& part = p->m_parts[i];
         part.m_source = &p->m_value.m_parts[i];
-        part.m_entries.resize(part.m_source->m_entries.size());
-        for (size_t j = 0; j < part.m_source->m_entries.size(); ++j)
-            {
-            part.m_entries[j].m_source = &part.m_source->m_entries[j];
-            if (part.m_source->m_entries[j].m_hasSubRange)
-                {
-                part.m_entries[j].m_range = part.m_source->m_entries[j].m_subRange;
-                part.m_entries[j].m_hasRange = true;
-                }
-            }
+        part.m_entries.reserve(part.m_source->m_entries.size());
+        for (auto const& entry : part.m_source->m_entries)
+            part.m_entries.emplace_back(*p, entry);
         }
-    p->m_entries.resize(p->m_value.m_entries.size());
-    for (size_t i = 0; i < p->m_value.m_entries.size(); ++i)
-        {
-        p->m_entries[i].m_source = &p->m_value.m_entries[i];
-        if (p->m_value.m_entries[i].m_hasSubRange)
-            {
-            p->m_entries[i].m_range = p->m_value.m_entries[i].m_subRange;
-            p->m_entries[i].m_hasRange = true;
-            }
-        }
+    p->m_entries.reserve(p->m_value.m_entries.size());
+    for (auto const& entry : p->m_value.m_entries)
+        p->m_entries.emplace_back(*p, entry);
     return p;
     }
 

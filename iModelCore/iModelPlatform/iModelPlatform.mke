@@ -68,6 +68,8 @@ toolsHeaders                    = $(iModelPlatformToolsPublicAPISrc)KeyTree.h
 LsLocalDepends                  = $(iModelPlatformAPISrc)LsLocal.h $(iModelPlatformAPISrc)LineStyle.h $(contextDepends)
 
 PropertyDepends                 = $(DgnCoreDir)ElementECInstanceAdapter.h
+GeometryQueryDepends            = $(DgnCoreDir)GeometryQueryOps.h $(DgnCoreDir)GeometryQueryValue.h
+GeometryQueryOpsDepends         = $(DgnCoreDir)GeometryQueryOpsInternal.h $(GeometryQueryDepends)
 
 #----------------------------------------------------------------------
 #       Location for objects
@@ -233,13 +235,21 @@ $(CoreObjs)DgnSqlFuncs$(oext) :                     $(DgnCoreDir)DgnSqlFuncs.cpp
 
 $(CoreObjs)GeometryQueryValue$(oext) :              $(DgnCoreDir)GeometryQueryValue.cpp $(DgnCoreDir)GeometryQueryValue.h ${MultiCompileDepends}
 
-$(CoreObjs)GeometryQueryReader$(oext) :             $(DgnCoreDir)GeometryQueryReader.cpp $(DgnCoreDir)GeometryQueryReader.h $(DgnCoreDir)GeometryQueryValue.h ${MultiCompileDepends}
+$(CoreObjs)GeometryQueryReader$(oext) :             $(DgnCoreDir)GeometryQueryReader.cpp $(DgnCoreDir)GeometryQueryReader.h $(GeometryQueryDepends) ${MultiCompileDepends}
 
-$(CoreObjs)GeometryQueryOps$(oext) :                $(DgnCoreDir)GeometryQueryOps.cpp $(DgnCoreDir)GeometryQueryOps.h $(DgnCoreDir)GeometryQueryValue.h ${MultiCompileDepends}
+$(CoreObjs)GeometryQueryOps$(oext) :                $(DgnCoreDir)GeometryQueryOps.cpp $(GeometryQueryOpsDepends) ${MultiCompileDepends}
 
-$(CoreObjs)GeometryQueryFunctions$(oext) :          $(DgnCoreDir)GeometryQueryFunctions.cpp $(DgnCoreDir)GeometryQueryFunctions.h $(DgnCoreDir)GeometryQueryOps.h $(DgnCoreDir)GeometryQueryVTabs.h ${MultiCompileDepends}
+$(CoreObjs)GeometryQueryOgc$(oext) :                $(DgnCoreDir)GeometryQueryOgc.cpp $(GeometryQueryOpsDepends) ${MultiCompileDepends}
 
-$(CoreObjs)GeometryQueryVTabs$(oext) :              $(DgnCoreDir)GeometryQueryVTabs.cpp $(DgnCoreDir)GeometryQueryVTabs.h $(DgnCoreDir)GeometryQueryReader.h $(DgnCoreDir)GeometryQueryOps.h $(DgnCoreDir)GeometryQueryFunctions.h ${MultiCompileDepends}
+$(CoreObjs)GeometryQuerySolids$(oext) :             $(DgnCoreDir)GeometryQuerySolids.cpp $(GeometryQueryOpsDepends) ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryConversion$(oext) :         $(DgnCoreDir)GeometryQueryConversion.cpp $(GeometryQueryOpsDepends) ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryDistance$(oext) :           $(DgnCoreDir)GeometryQueryDistance.cpp $(GeometryQueryOpsDepends) ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryFunctions$(oext) :          $(DgnCoreDir)GeometryQueryFunctions.cpp $(DgnCoreDir)GeometryQueryFunctions.h $(GeometryQueryDepends) $(DgnCoreDir)GeometryQueryVTabs.h ${MultiCompileDepends}
+
+$(CoreObjs)GeometryQueryVTabs$(oext) :              $(DgnCoreDir)GeometryQueryVTabs.cpp $(DgnCoreDir)GeometryQueryVTabs.h $(DgnCoreDir)GeometryQueryReader.h $(GeometryQueryDepends) $(DgnCoreDir)GeometryQueryFunctions.h ${MultiCompileDepends}
 
 $(CoreObjs)DgnUnits$(oext) :                        $(DgnCoreDir)DgnUnits.cpp $(iModelPlatformAPISrc)DgnDb.h $(iModelPlatformAPISrc)DgnDbTables.h ${MultiCompileDepends}
 

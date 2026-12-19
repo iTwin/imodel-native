@@ -19,7 +19,7 @@ struct CapabilityEntry
     Utf8CP m_kind;                // "function", "tvf", or "rtree_match"
     Utf8CP m_signature;
     Utf8CP m_semantics;
-    Utf8CP m_approximationPolicy; // "exact", "explicit_tolerance", "conservative_broad_phase", or "metadata"
+    Utf8CP m_approximationPolicy; // "exact", "explicit_tolerance", "exact_or_explicit_tolerance", "conservative_broad_phase", or "metadata"
     Utf8CP m_status;              // "experimental"
 };
 

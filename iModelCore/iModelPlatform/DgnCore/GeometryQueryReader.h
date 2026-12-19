@@ -7,6 +7,7 @@
 #include "GeometryQueryValue.h"
 #include <list>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -44,6 +45,12 @@ struct NonIndexedSpatialElement
     DRange3d     m_range    = DRange3d::NullRange();
 };
 
+struct IndexedSpatialElement
+{
+    uint64_t m_elementId;
+    DRange3d m_range;
+};
+
 //=======================================================================================
 // O(1) mutation stamp combining external file changes (SQLITE_FCNTL_DATA_VERSION),
 // same-connection row modifications, and BeSQLite transaction/savepoint/changeset epochs.
@@ -64,15 +71,21 @@ struct DbMutationStamp
 };
 
 //=======================================================================================
-// Per-DgnDb cache of spatial 3D model IDs and nonindexed spatial 3D elements,
+// Per-DgnDb cache of 3D model frames and nonindexed spatial 3D elements,
 // invalidated automatically on any external commit, local DML, rollback, or changeset apply.
 //=======================================================================================
 struct SharedNonIndexedSpatialCache
 {
+    struct Models3d
+        {
+        std::unordered_set<uint64_t> m_spatial;
+        std::unordered_set<uint64_t> m_local;
+        };
+
     std::mutex                                               m_mutex;
     DbMutationStamp                                          m_stamp;
     bool                                                     m_spatialModelsValid = false;
-    std::shared_ptr<std::unordered_set<uint64_t> const>      m_spatialModelIds;
+    std::shared_ptr<Models3d const>                          m_models3d;
     bool                                                     m_elementsValid = false;
     std::shared_ptr<bvector<NonIndexedSpatialElement> const> m_elements;
 };
@@ -100,6 +113,47 @@ struct EntryFilter
     uint32_t m_geometryClass    = 0;
     bool     m_hasSubCategoryId = false;
     uint64_t m_subCategoryId    = 0;
+
+    bool Matches(uint64_t subCategoryId, uint32_t geometryClass) const
+        {
+        return (!m_hasGeometryClass || geometryClass == m_geometryClass)
+            && (!m_hasSubCategoryId || subCategoryId == m_subCategoryId);
+        }
+};
+
+// Borrows a decompressed stream. Part references are returned without loading their definitions.
+struct GeometryStreamEntryIterator : NonCopyableClass
+{
+private:
+    GeometryStreamIO::Collection m_ops;
+    GeometryStreamIO::Iterator   m_next;
+    Render::GeometryParams       m_params;
+    bool                         m_hasExplicitGeometryClass = false;
+    size_t                       m_entrySeq = 0;
+    size_t                       m_scannedOps = 0;
+
+public:
+    GeometryStreamEntryIterator(GeometryStreamCR stream, DgnCategoryId categoryId);
+
+    DbResult Next(GeometryEntry& entry, DgnGeometryPartId& partId, InterruptCheck const& isInterrupted, Utf8StringR err,
+        EntryFilter const& filter, TransformCR baseTransform, bool is2d, bool deferPayloadSerialization,
+        SpatialRangeFilter const* rangeFilter = nullptr);
+
+    DbResult NextLocal(GeometryEntry& entry, DgnGeometryPartId& partId, InterruptCheck const& isInterrupted, Utf8StringR err,
+        EntryFilter const& filter = {})
+        {
+        return Next(entry, partId, isInterrupted, err, filter, Transform::FromIdentity(), false, true);
+        }
+};
+
+// Only complete part definitions enter the LRU. A stopped scan owns its unfinished prefix.
+struct GeometryPartCursor : NonCopyableClass
+{
+    GeometryStream                             m_stream;
+    std::optional<GeometryStreamEntryIterator> m_decoder;
+    std::shared_ptr<PartDefinition>            m_part;
+    size_t                                     m_index = 0;
+    size_t                                     m_bytes = 0;
 };
 
 //=======================================================================================
@@ -127,6 +181,7 @@ private:
     BeSQLite::Statement            m_elem2dStreamStmt;
     BeSQLite::Statement            m_partStmt;
     BeSQLite::Statement            m_partBBoxStmt;
+    BeSQLite::Statement            m_modelIndexProbe;
     BeSQLite::Statement            m_nonIndexedByModelStmt;
     ECClassId                      m_geometryPartClassId;
 
@@ -136,7 +191,7 @@ private:
 
     // Once-per-cursor model spatial-location classification cache (shared across cursors via SharedNonIndexedSpatialCache).
     bool                                                m_spatialModelsLoaded = false;
-    std::shared_ptr<std::unordered_set<uint64_t> const> m_spatialModelsHolder;
+    std::shared_ptr<SharedNonIndexedSpatialCache::Models3d const> m_spatialModelsHolder;
 
     // Optional per-DgnDb cache shared across virtual-table modules.
     std::shared_ptr<SharedNonIndexedSpatialCache> m_sharedNonIndexedCache;
@@ -145,7 +200,9 @@ private:
     bool                           m_nonIndexedLoaded = false;
     std::shared_ptr<bvector<NonIndexedSpatialElement> const> m_nonIndexedElementsHolder;
 
-    // Per-model nonindexed spatial 3D cache used when a query is scoped to a specific ModelId.
+    // A nullopt remembers that this model exceeded the bounded index probe.
+    static constexpr size_t kMaxCachedModels = 256;
+    std::unordered_map<uint64_t, std::optional<bvector<IndexedSpatialElement>>> m_bufferedIndexes;
     std::unordered_map<uint64_t, bvector<NonIndexedSpatialElement>> m_nonIndexedByModel;
     size_t                         m_nonIndexedByModelTotal = 0;
 
@@ -181,23 +238,18 @@ private:
     bool EnsurePartStmt(Utf8StringR err);
     bool ReadPartLocalBBox(DgnGeometryPartId partId, DRange3dR outLocalBox, bool& outHasBox, Utf8StringR err);
 
-    bool DecodeStreamBuffer(
-        uint8_t const* rawData,
-        size_t rawSize,
+    bool DecodeElementStream(
+        GeometryStreamCR stream,
         DgnCategoryId categoryId,
         TransformCR baseTransform,
         bool is2d,
-        bool allowPartInstances,
         bool deferPayloadSerialization,
-        Utf8CP pathPrefix,
-        bvector<PartDefinition>& ioParts,
-        std::unordered_map<uint64_t, uint32_t>& ioPartIndexById,
+        bvector<PartDefinition>& parts,
         bvector<GeometryEntry>& outEntries,
         InterruptCheck const& isInterrupted,
         Utf8StringR err,
         SpatialRangeFilter const* rangeFilter = nullptr,
-        bool* outDeferredByBudget = nullptr,
-        EntryFilter const* entryFilter = nullptr);
+        bool* outDeferredByBudget = nullptr);
 
 public:
     explicit GeometryStreamCursorReader(
@@ -214,10 +266,19 @@ public:
 
     //! Check whether a 3D model is in the shared spatial 3D frame (neither template nor IsNotSpatiallyLocated).
     bool IsModelSpatiallyLocated(DgnModelId modelId, Utf8StringR err);
+    bool ValidateModelLocal3d(GeometryFrame const& frame, Utf8StringR err);
+    DbResult StartModelLocal3dScan(BeSQLite::Statement& stmt, uint64_t modelId);
+    static DRange3d ReadPlacementRange3d(BeSQLite::Statement& stmt);
+    static DRange3d ReadSpatialIndexRange(BeSQLite::Statement& stmt);
+    //! Returns a complete list of indexed boxes for tiny models, or nullptr to use R-tree MATCH.
+    DbResult GetBufferedModelIndex(uint64_t modelId, bvector<IndexedSpatialElement> const*& boxes);
 
     //! Read cheap element metadata and placement AABB WITHOUT reading or decompressing GeometryStream.
     //! Returns true if found as a 2D or 3D geometric element, false if not found (with err empty) or on error (err non-empty).
     bool ReadElementMetadata(DgnElementId elementId, ElementGeometryMeta& outMeta, Utf8StringR err);
+
+    bool ReadElementStream(ElementGeometryMeta const& meta, GeometryStreamR stream, Utf8StringR err);
+    static bool TransformEntry(GeometryEntry& entry, TransformCR transform, bool is2d, Utf8StringR err);
 
     //! Read and decode the full self-contained GeometryQueryValue for an element (parts deduplicated in part-local space).
     //! When rangeFilter is provided, parts/sub-ranged primitives strictly beyond rangeFilter->m_maxDistance are pruned
@@ -230,16 +291,12 @@ public:
         Utf8StringR err,
         SpatialRangeFilter const* rangeFilter = nullptr,
         bool* outDeferredByBudget = nullptr,
-        bool deferPayloadSerialization = false,
-        EntryFilter const* entryFilter = nullptr);
-
-    //! Read and decode a GeometryPart in part-local coordinates (cached in cursor memory under kMaxCursorCacheBytes).
-    bool ReadPartDefinition(
-        DgnGeometryPartId partId,
-        std::shared_ptr<PartDefinition>& outPart,
-        InterruptCheck const& isInterrupted,
-        Utf8StringR err,
         bool deferPayloadSerialization = false);
+
+    bool OpenPart(DgnGeometryPartId partId, GeometryPartCursor& part, Utf8StringR err);
+    enum class PartReadMode { Stream, Whole, Serialized };
+    DbResult NextPartEntry(GeometryPartCursor& part, GeometryEntry const*& entry, InterruptCheck const& isInterrupted,
+        Utf8StringR err, PartReadMode mode = PartReadMode::Stream);
 
     //! Load and cache all nonindexed spatial 3D elements at most once per cursor.
     bool GetNonIndexedSpatialElements(bvector<NonIndexedSpatialElement> const*& outList, InterruptCheck const& isInterrupted, Utf8StringR err);

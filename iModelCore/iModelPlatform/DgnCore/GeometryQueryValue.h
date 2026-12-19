@@ -9,6 +9,7 @@
 #include <GeomSerialization/GeomLibsFlatBufferApi.h>
 #include <cstring>
 #include <functional>
+#include <optional>
 
 BEGIN_BENTLEY_DGN_NAMESPACE
 
@@ -160,10 +161,7 @@ struct GeometryEntry
     bvector<Byte>    m_payload;          // BentleyGeometryFlatBuffer (for IGeometry kinds) or FB::BRepData (for BRepEntity)
     IGeometryPtr     m_liveGeom;         // Optional in-memory IGeometry retained to skip FlatBuffer round-trips
 
-    size_t EstimateMemoryBytes() const
-        {
-        return sizeof(*this) + m_entryPath.capacity() + m_payload.capacity() + (m_liveGeom.IsValid() && m_payload.empty() ? 256u : 0u);
-        }
+    size_t EstimateMemoryBytes() const;
 };
 
 //=======================================================================================
@@ -177,7 +175,7 @@ struct PartDefinition
 
     size_t EstimateMemoryBytes() const
         {
-        size_t total = sizeof(*this);
+        size_t total = sizeof(*this) + (m_entries.capacity() - m_entries.size()) * sizeof(GeometryEntry);
         for (auto const& entry : m_entries)
             total += entry.EstimateMemoryBytes();
         return total;
@@ -243,9 +241,13 @@ struct GeometryQueryValue
 //=======================================================================================
 // Decoded entry with lazily built acceleration structures (cached via SQLite auxdata or cursor).
 //=======================================================================================
+struct PreparedGeometry;
+struct OgcAtom;
+
 struct PreparedEntry
 {
-    GeometryEntry const*                     m_source = nullptr;
+    PreparedGeometry const&                  m_owner;
+    GeometryEntry const*                     m_source;
     mutable IGeometryPtr                     m_geom;              // Decoded once for IGeometry-backed kinds
     mutable PolyfaceHeaderPtr                m_mesh;              // Cached PolyfaceHeaderPtr (same pointer as m_geom->GetAsPolyfaceHeader())
     mutable PolyfaceIndexedHeapRangeTreePtr  m_rangeTree;         // Built lazily on first mesh search
@@ -254,10 +256,12 @@ struct PreparedEntry
     mutable DRange3d                         m_range = DRange3d::NullRange();
     mutable bool                             m_hasRange = false;
 
+    PreparedEntry(PreparedGeometry const&, GeometryEntry const&);
     bool EnsureDecoded(Utf8StringR err) const;
     IGeometryPtr GetGeometry() const;
     PolyfaceHeaderPtr GetMesh() const;
     PolyfaceIndexedHeapRangeTree* GetOrBuildRangeTree() const;
+    void SetExactTriMesh(PolyfaceHeaderPtr const&) const;
     DRange3d GetRange() const;
 };
 
@@ -267,18 +271,27 @@ struct PreparedPart
     bvector<PreparedEntry> m_entries;
 };
 
-struct PreparedGeometry
+struct PreparedGeometry : NonCopyableClass
 {
     GeometryQueryValue     m_value;
     bvector<PreparedPart>  m_parts;
     bvector<PreparedEntry> m_entries;
-    mutable std::shared_ptr<void> m_ogcAtomCache; // Lazily built OGC atoms (owned by GeometryQueryOps.cpp)
+    mutable std::shared_ptr<bvector<OgcAtom>> m_ogcAtomCache;
+
+    // Engaged only while the scalar LRU retains this value. Charge new allocations
+    // once, without walking an unchanged assembly on every cache hit.
+    mutable std::optional<size_t> m_pendingCacheBytes;
+    size_t EstimateBaseBytes() const;
+    void AccountMesh(PolyfaceHeaderR mesh) const;
+    PolyfaceIndexedHeapRangeTreePtr BuildRangeTree(PolyfaceHeaderR mesh) const;
 
     static std::unique_ptr<PreparedGeometry> CreateFromBlob(void const* data, int size, Utf8StringR err);
     static std::unique_ptr<PreparedGeometry> CreateFromValue(GeometryQueryValue&& val);
 
     bool EnsureAllDecoded(InterruptCheck const& isInterrupted, Utf8StringR err);
 };
+
+size_t EstimateCurveVectorBytes(CurveVectorCR);
 
 //=======================================================================================
 // Strict OGC WKT / WKB 2D & 3D interchange (PostGIS 3.5 compatible subset).

@@ -6,6 +6,7 @@
 #include "GeometryQueryFunctions.h"
 #include "GeometryQueryVTabs.h"
 #include <BeSQLite/RTreeMatch.h>
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -104,14 +105,12 @@ public:
         if (prepared == nullptr || len == 0 || len > kMaxItemBytes)
             return;
 
-        // Weight covers the retained blob copy plus the decoded value; decoded IGeometry and lazily built
-        // acceleration structures are approximated as one more copy of the decoded value.
-        size_t const weight = len + 2 * prepared->m_value.EstimateMemoryBytes();
+        size_t const weight = len + prepared->EstimateBaseBytes();
         if (weight > kMaxTotalBytes)
             return;
 
         while (!m_lru.empty() && (m_lru.size() >= kMaxEntries || m_totalBytes + weight > kMaxTotalBytes))
-            EvictBack();
+            Evict(std::prev(m_lru.end()));
 
         Node node;
         node.m_h1 = hash.m_h1;
@@ -119,9 +118,28 @@ public:
         node.m_blob.assign(bytes, bytes + len);
         node.m_prepared = prepared;
         node.m_weight = weight;
+        prepared->m_pendingCacheBytes = 0;
         m_lru.push_front(std::move(node));
         m_buckets[hash.m_h1].push_back(m_lru.begin());
         m_totalBytes += weight;
+        }
+
+    void ChargeGrowth(PreparedGeometry& prepared)
+        {
+        auto it = std::find_if(m_lru.begin(), m_lru.end(), [&](auto const& node) {return node.m_prepared.get() == &prepared;});
+        if (it == m_lru.end())
+            return;
+        size_t const growth = *prepared.m_pendingCacheBytes;
+        if (growth > kMaxTotalBytes - it->m_weight)
+            {
+            Evict(it);
+            return;
+            }
+        prepared.m_pendingCacheBytes = 0;
+        it->m_weight += growth;
+        m_totalBytes += growth;
+        while (m_totalBytes > kMaxTotalBytes)
+            Evict(std::prev(m_lru.end()));
         }
 
 private:
@@ -136,9 +154,9 @@ private:
     using ListType = std::list<Node>;
     using ListIt   = ListType::iterator;
 
-    void EvictBack()
+    void Evict(ListIt victim)
         {
-        ListIt victim = std::prev(m_lru.end());
+        victim->m_prepared->m_pendingCacheBytes.reset();
         uint64_t const h1 = victim->m_h1;
         size_t const bytes = victim->m_weight;
         auto bucketIt = m_buckets.find(h1);
@@ -342,6 +360,8 @@ struct PreparedArgGuard : NonCopyableClass
 
     ~PreparedArgGuard()
         {
+        if (m_shared && m_shared->m_pendingCacheBytes.value_or(0) != 0)
+            GetThreadPreparedGeometryCache().ChargeGrowth(*m_shared);
         if (m_offerAuxData && m_shared != nullptr)
             m_ctx.SetAuxData(m_argIndex, new SharedPreparedGeometry(m_shared), &DestroySharedPreparedGeometry);
         }
@@ -1721,14 +1741,14 @@ bvector<CapabilityEntry> const& GetCapabilities()
         // Virtual tables (GeomVLib)
         {"GeomVLib.ElementGeometry", "tvf", "(elementId)", "Lazy read-only element geometry metadata, cheap placement BBox, and on-demand IMGQ value.", "exact", "experimental"},
         {"GeomVLib.GeometryEntries", "tvf", "(elementId)", "Read-only stream entry iterator expanding PartInstance occurrences with EntryPath, NativeType, PartId, SubCategoryId, GeometryClass, Geometry, and IGeometry.", "exact", "experimental"},
-        {"GeomVLib.Candidates3d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative 3D spatial candidates via R-tree plus once-per-cursor cached nonindexed spatial elements.", "conservative_broad_phase", "experimental"},
-        {"GeomVLib.Candidates2d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XY-only spatial candidates ignoring Z via XY R-tree match plus cached nonindexed elements.", "conservative_broad_phase", "experimental"},
-        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId [, chordTolerance]]])", "Exact global 3D nearest-k using score-ordered R-tree best-first traversal with nonindexed population folded into stopping bound. With 4 args (or NULL chordTolerance), evaluates strict OGC 3D geometries only (errors on non-OGC). With an explicit positive 5th chordTolerance argument, supports mixed 3D geometry (solids, meshes, curved surfaces, BReps, curves, OGC) by stroking/faceting curved primitives at chordTolerance and skipping text/image-only candidates.", "exact_or_explicit_tolerance", "experimental"},
+        {"GeomVLib.Candidates3d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XYZ overlap using spatial index boxes plus nonindexed elements, or placements in a non-spatial 3D model.", "conservative_broad_phase", "experimental"},
+        {"GeomVLib.Candidates2d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XY overlap ignoring Z, using spatial index boxes plus nonindexed elements, or model-local placements.", "conservative_broad_phase", "experimental"},
+        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId [, chordTolerance]]])", "Nearest-k in a 3D frame. Spatial searches combine ordered index boxes and nonindexed elements; model-local searches scan placements. Omitted or NULL chordTolerance uses exact OGC 3D distance. A positive chordTolerance enables mixed geometry, approximating curves and surfaces and skipping text/image-only candidates.", "exact_or_explicit_tolerance", "experimental"},
         {"GeomVLib.Capabilities",    "tvf", "(kindFilter)", "Queryable capability matrix for registered geometry query functions, TVFs, and R-tree match functions (pass NULL or 'all', or filter by 'tvf'/'function'/'rtree_match').", "metadata", "experimental"},
 
         // OGC Construction & Interchange
-        {"ST_GeomFromText",  "function", "(wkt [, srid])", "Parse 2D/3D OGC WKT (Point/LineString/Polygon/Multi*/GeometryCollection, including EMPTY) into an IMGQ value.", "exact", "experimental"},
-        {"ST_GeomFromWKB",   "function", "(wkb [, srid])", "Parse 2D/3D OGC ISO/EWKB into an IMGQ value.", "exact", "experimental"},
+        {"ST_GeomFromText",  "function", "(wkt [, srid])", "Parse XY/XYZ WKT including top-level EMPTY. Collections cannot contain empty or nested collection members.", "exact", "experimental"},
+        {"ST_GeomFromWKB",   "function", "(wkb [, srid])", "Parse XY/XYZ ISO WKB or EWKB including top-level EMPTY. Collections cannot contain empty or nested collection members.", "exact", "experimental"},
         {"ST_AsText",        "function", "(geom)",         "Export supported OGC geometry value to WKT (errors on non-OGC native geometry).", "exact", "experimental"},
         {"ST_AsBinary",      "function", "(geom)",         "Export supported OGC geometry value to ISO WKB (errors on non-OGC native geometry).", "exact", "experimental"},
         {"ST_GeometryType",  "function", "(geom)",         "PostGIS-style OGC geometry type name (e.g. ST_Point, ST_Polygon).", "metadata", "experimental"},
