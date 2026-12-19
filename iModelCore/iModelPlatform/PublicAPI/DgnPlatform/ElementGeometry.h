@@ -295,9 +295,10 @@ struct GeometryStreamIO
     //=======================================================================================
     struct Reader
     {
-        DgnDbR m_db;
+        DgnDbP m_db;
 
-        Reader(DgnDbR db) : m_db(db) {}
+        Reader(DgnDbR db) : m_db(&db) {}
+        explicit Reader(DgnDbP db = nullptr) : m_db(db) {}
 
         static Header const* GetHeader(Operation const& egOp) {return (OpCode::Header == egOp.m_opCode ? (Header const*)egOp.m_data : nullptr);}
 

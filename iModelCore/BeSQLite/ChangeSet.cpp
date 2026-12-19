@@ -916,6 +916,7 @@ DbResult ChangeStream::ApplyChanges(DbR db, bool invert, bool ignoreNoop, bool f
     auto reader = _GetReader();
     DbResult result = (DbResult) sqlite3changeset_apply_v3_strm(db.GetSqlDb(), Changes::Reader::ReadCallback, (void*) reader.get(), FilterChangeCallback, ConflictCallback, (void*) this,
         nullptr,  nullptr, flags);
+    db.BumpLocalMutationEpoch();
     return result;
     }
 
@@ -947,6 +948,7 @@ DbResult ChangeStream::ApplyChanges(DbR db, ApplyChangesArgs const& args) const
         flags);
 
     m_args = nullptr;
+    db.BumpLocalMutationEpoch();
     return result;
     }
 

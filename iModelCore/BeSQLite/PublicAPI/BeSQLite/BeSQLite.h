@@ -134,6 +134,7 @@ methods to extract them into temporary locations.
 
 #include <Bentley/BeFile.h>
 #include <Bentley/BeThread.h>
+#include <atomic>
 #include <Bentley/WString.h>
 #include <Bentley/NonCopyableClass.h>
 #include <Bentley/bvector.h>
@@ -1240,6 +1241,9 @@ public:
         BE_SQLITE_EXPORT void SetResultZeroblob(int length);                          //!< see sqlite3_result_zeroblob
         BE_SQLITE_EXPORT void SetResultValue(DbValue);                                //!< see sqlite3_result_value
         BE_SQLITE_EXPORT void* GetAggregateContext(int nbytes);
+        BE_SQLITE_EXPORT void* GetAuxData(int argIndex) const;                        //!< see sqlite3_get_auxdata
+        BE_SQLITE_EXPORT void SetAuxData(int argIndex, void* data, void(*destroy)(void*)); //!< see sqlite3_set_auxdata
+        BE_SQLITE_EXPORT bool IsInterrupted() const;                                  //!< see sqlite3_is_interrupted
         };
 
 private:
@@ -2454,8 +2458,12 @@ protected:
     mutable std::function<DbProgressAction()> m_progressHandler;
     DbTxns m_txns;
     std::unique_ptr<ScalarFunction> m_regexFunc, m_regexExtractFunc, m_base36Func;
+    std::atomic<uint64_t> m_localMutationEpoch{0};
     explicit DbFile(SqlDbP sqlDb, BusyRetry* retry, BeSQLiteTxnMode defaultTxnMode, std::optional<int> busyTimeout);
     ~DbFile();
+
+    void BumpLocalMutationEpoch() noexcept { m_localMutationEpoch.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t GetLocalMutationEpoch() const noexcept { return m_localMutationEpoch.load(std::memory_order_relaxed); }
 
     DbResult SetBusyTimeout(int ms);
     DbResult StartSavepoint(Savepoint&, BeSQLiteTxnMode);
@@ -3194,6 +3202,10 @@ public:
     //! @see sqlite3_total_changes
     BE_SQLITE_EXPORT int64_t GetTotalModifiedRowCount64() const;
 
+    //! @return a monotonic counter incremented on local savepoint commits/rollbacks and changeset applications.
+    BE_SQLITE_EXPORT uint64_t GetLocalMutationEpoch() const;
+    BE_SQLITE_EXPORT void BumpLocalMutationEpoch() const;
+
     //! @return The last error message for this Db.
     //! @param[out] lastResult The last error code for this Db.
     //! @see sqlite3_errmsg, sqlite3_errcode
@@ -3202,6 +3214,10 @@ public:
     //! Causes any pending database operation to abort and return at its earliest opportunity.
     //! @see sqlite3_interrupt
     BE_SQLITE_EXPORT void Interrupt() const;
+
+    //! Returns true if Interrupt() has been called on this Db connection.
+    //! @see sqlite3_is_interrupted
+    BE_SQLITE_EXPORT bool IsInterrupted() const;
 
     //! Commit the outermost transaction, writing changes to the file. Then, restart the transaction.
     //! @param[in] changesetName The name of the operation that generated these changes. If transaction tracking is enabled,

@@ -601,7 +601,7 @@ void ECDb::Impl::ClearECDbCache() const
 //+---------------+---------------+---------------+---------------+---------------+------
 BentleyStatus ECDb::Impl::OnAddFunction(DbFunction& function) const
     {
-    BeMutexHolder lock(m_mutex);
+    BeMutexHolder lock(m_sqlFunctionsMutex);
     DbFunctionKey key(function);
     m_sqlFunctions[key] = &function;
     return SUCCESS;
@@ -612,7 +612,7 @@ BentleyStatus ECDb::Impl::OnAddFunction(DbFunction& function) const
 //+---------------+---------------+---------------+---------------+---------------+------
 void ECDb::Impl::OnRemoveFunction(DbFunction& function) const
     {
-    BeMutexHolder lock(m_mutex);
+    BeMutexHolder lock(m_sqlFunctionsMutex);
     DbFunctionKey key(function);
     m_sqlFunctions.erase(key);
     }
@@ -622,7 +622,7 @@ void ECDb::Impl::OnRemoveFunction(DbFunction& function) const
 //+---------------+---------------+---------------+---------------+---------------+------
 bool ECDb::Impl::TryGetSqlFunction(DbFunction*& function, Utf8CP name, int argCount) const
     {
-    BeMutexHolder lock(m_mutex);
+    BeMutexHolder lock(m_sqlFunctionsMutex);
     auto it = m_sqlFunctions.find(DbFunctionKey(name, argCount));
     if (it == m_sqlFunctions.end())
         {
@@ -638,6 +638,7 @@ bool ECDb::Impl::TryGetSqlFunction(DbFunction*& function, Utf8CP name, int argCo
 // @bsimethod
 //---------------+---------------+---------------+---------------+---------------+------
 bvector<DbFunction*> ECDb::Impl::GetSqlFunctions() const {
+    BeMutexHolder lock(m_sqlFunctionsMutex);
     bvector<DbFunction*> funcs;
     for (auto& it : m_sqlFunctions) {
         funcs.push_back(it.second);

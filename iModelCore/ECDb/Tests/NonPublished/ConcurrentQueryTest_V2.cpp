@@ -3572,4 +3572,269 @@ TEST_F(ConcurrentQueryFixture, IdSetParamLimit) {
     EXPECT_EQ(1000000u, ECSqlParams(atLimit).GetParam(1).GetValueIdSet().size());
 }
 
+namespace {
+
+struct ExperimentalGateFunc final : BeSQLite::ScalarFunction {
+    ExperimentalGateFunc() : ScalarFunction("imodel_exp_gate_test", 1) {}
+    void _ComputeScalar(BeSQLite::DbFunction::Context& ctx, int nArgs, BeSQLite::DbValue* args) override {
+        ctx.SetResultInt(nArgs > 0 ? args[0].GetValueInt() * 2 : 0);
+    }
+    static ExperimentalGateFunc& Instance() {
+        static ExperimentalGateFunc fn;
+        return fn;
+    }
+};
+
+struct InterruptibleSleepFunc final : BeSQLite::ScalarFunction {
+    InterruptibleSleepFunc() : ScalarFunction("imodel_interruptible_sleep", 1) {}
+    void _ComputeScalar(BeSQLite::DbFunction::Context& ctx, int nArgs, BeSQLite::DbValue* args) override {
+        int const totalMs = (nArgs > 0 && args[0].GetValueInt() > 0) ? args[0].GetValueInt() : 1000;
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(totalMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ctx.IsInterrupted()) {
+                ctx.SetResultError("Interrupted.");
+                ctx.SetResultError_code(BE_SQLITE_INTERRUPT);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ctx.SetResultInt(1);
+    }
+    static InterruptibleSleepFunc& Instance() {
+        static InterruptibleSleepFunc fn;
+        return fn;
+    }
+};
+
+struct ConfigRestorer {
+    ConcurrentQueryMgr::Config m_saved;
+    ConfigRestorer() : m_saved(ConcurrentQueryMgr::Config::Get()) {}
+    ~ConfigRestorer() { ConcurrentQueryMgr::Config::Reset(m_saved); }
+};
+
+} // namespace
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ConcurrentQueryFixture, ExtensionHooks_LifecycleAndDeduplication) {
+    ASSERT_EQ(DbResult::BE_SQLITE_OK, SetupECDb("cq_ext_hooks.ecdb"));
+
+    std::atomic<int> staleCalls{0};
+    std::atomic<int> workerConnCalls{0};
+    std::atomic<int> schemaConnCalls{0};
+    std::atomic<int> observerConnCalls{0};
+    std::atomic<int> workerCtxCreated{0};
+    std::atomic<int> workerCtxDestroyed{0};
+
+    ConcurrentQueryMgr::ExtensionHooks firstHook;
+    firstHook.m_key = "test.dedup.hook";
+    firstHook.m_onConnectionOpened = [&](ECDbR, ConcurrentQueryMgr::ConnectionRole) {
+        staleCalls.fetch_add(1);
+    };
+    ConcurrentQueryMgr::RegisterExtensionHooks(m_ecdb, std::move(firstHook));
+
+    struct WorkerGuard {
+        std::atomic<int>& m_destroyed;
+        explicit WorkerGuard(std::atomic<int>& d) : m_destroyed(d) {}
+        ~WorkerGuard() { m_destroyed.fetch_add(1); }
+    };
+
+    ConcurrentQueryMgr::ExtensionHooks replacementHook;
+    replacementHook.m_key = "test.dedup.hook";
+    replacementHook.m_onConnectionOpened = [&](ECDbR, ConcurrentQueryMgr::ConnectionRole role) {
+        if (role == ConcurrentQueryMgr::ConnectionRole::Worker)
+            workerConnCalls.fetch_add(1);
+        else if (role == ConcurrentQueryMgr::ConnectionRole::SchemaSource)
+            schemaConnCalls.fetch_add(1);
+        else if (role == ConcurrentQueryMgr::ConnectionRole::Observer)
+            observerConnCalls.fetch_add(1);
+    };
+    replacementHook.m_createWorkerContext = [&]() -> std::shared_ptr<void> {
+        workerCtxCreated.fetch_add(1);
+        return std::make_shared<WorkerGuard>(workerCtxDestroyed);
+    };
+    ConcurrentQueryMgr::RegisterExtensionHooks(m_ecdb, std::move(replacementHook));
+
+    ConcurrentQueryMgr::WithInstance(m_ecdb, [&](ConcurrentQueryMgr& mgr) {
+        auto r = mgr.Enqueue(ECSqlRequest::MakeRequest("WITH cnt(x) AS (VALUES(42)) SELECT x FROM cnt")).Get();
+        ASSERT_EQ(QueryResponse::Status::Done, r->GetStatus()) << r->GetError();
+    });
+    ConcurrentQueryMgr::Shutdown(m_ecdb);
+
+    EXPECT_EQ(0, staleCalls.load()) << "Re-registering the same hook key must replace the prior hook";
+    EXPECT_GE(workerConnCalls.load(), 1);
+    EXPECT_GE(schemaConnCalls.load(), 1);
+    EXPECT_GE(observerConnCalls.load(), 0);
+    EXPECT_GE(workerCtxCreated.load(), 1);
+    EXPECT_EQ(workerCtxCreated.load(), workerCtxDestroyed.load())
+        << "Every worker context must be destroyed cleanly when ConcurrentQueryMgr shuts down";
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ConcurrentQueryFixture, LeasesRespectExperimentalConfigChanges) {
+    ASSERT_EQ(BE_SQLITE_OK, SetupECDb("cq_exp_leases.ecdb"));
+    m_ecdb.AddFunction(ExperimentalGateFunc::Instance());
+    m_ecdb.GetECSqlConfig().GetExperimentalFunctions().Add("imodel_exp_gate_test");
+    ECSqlStatus status;
+    std::string error;
+    auto lease = [&](Utf8CP sql) { return ConcurrentQueryMgr::LeaseStatement(m_ecdb, sql, false, status, error); };
+    auto toggle = [&](bool enabled) {
+        auto pragma = lease(enabled ? "PRAGMA experimental_features_enabled=true" : "PRAGMA experimental_features_enabled=false");
+        ASSERT_NE(nullptr, pragma) << error;
+        ASSERT_EQ(BE_SQLITE_ROW, pragma->GetStatement()->Step());
+        ASSERT_EQ(enabled, m_ecdb.GetECSqlConfig().GetExperimentalFeaturesEnabled());
+    };
+    Utf8CP const sql = "SELECT imodel_exp_gate_test(21)";
+    for (int i = 0; i < 2; ++i) {
+        toggle(true);
+        auto outer = lease(sql);
+        ASSERT_NE(nullptr, outer) << error;
+        ASSERT_EQ(BE_SQLITE_ROW, outer->GetStatement()->Step());
+        EXPECT_EQ(42, outer->GetStatement()->GetValueInt(0));
+        auto inner = lease(sql);
+        ASSERT_NE(nullptr, inner) << error;
+        inner->Release();
+        toggle(false);
+        EXPECT_EQ(nullptr, lease(sql));
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, status);
+        outer->Release();
+        EXPECT_EQ(nullptr, lease(sql));
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, status);
+    }
+    m_ecdb.RemoveFunction(ExperimentalGateFunc::Instance());
+}
+
+TEST_F(ConcurrentQueryFixture, ECSqlConfig_ExperimentalGatingAndCTEOptionsAndCacheInvalidation) {
+    ASSERT_EQ(DbResult::BE_SQLITE_OK, SetupECDb("cq_exp_gating.ecdb"));
+
+    auto registerExperimentalFunc = [](ECDbR db) {
+        db.AddFunction(ExperimentalGateFunc::Instance());
+        db.GetECSqlConfig().GetExperimentalFunctions().Add("imodel_exp_gate_test");
+    };
+    registerExperimentalFunc(m_ecdb);
+
+    ConcurrentQueryMgr::ExtensionHooks hook;
+    hook.m_key = "test.exp.gate";
+    hook.m_onConnectionOpened = [&](ECDbR db, ConcurrentQueryMgr::ConnectionRole role) {
+        if (role != ConcurrentQueryMgr::ConnectionRole::Observer)
+            registerExperimentalFunc(db);
+    };
+    ConcurrentQueryMgr::RegisterExtensionHooks(m_ecdb, std::move(hook));
+
+    // Direct CTE option inheritance + local override.
+    {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb,
+            "WITH c(v) AS (SELECT imodel_exp_gate_test(21)) SELECT v FROM c"));
+    }
+    {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb,
+            "WITH c(v) AS (SELECT imodel_exp_gate_test(21)) SELECT v FROM c ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_EQ(42, stmt.GetValueInt(0));
+    }
+    {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::InvalidECSql, stmt.Prepare(m_ecdb,
+            "WITH c(v) AS (SELECT imodel_exp_gate_test(21) ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES=false) SELECT v FROM c ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
+    }
+
+    ConcurrentQueryMgr::WithInstance(m_ecdb, [&](ConcurrentQueryMgr& mgr) {
+        // 1. Gated off by default on workers (must not leak via UpdateSqlFunctions).
+        {
+            auto r = mgr.Enqueue(ECSqlRequest::MakeRequest("SELECT imodel_exp_gate_test(21)")).Get();
+            EXPECT_EQ(QueryResponse::Status::Error_ECSql_PreparedFailed, r->GetStatus()) << r->GetError();
+        }
+        // 2. Opt-in via ECSQLOPTIONS on plain query and WITH CTE query on worker.
+        {
+            auto r = mgr.Enqueue(ECSqlRequest::MakeRequest(
+                "WITH c(v) AS (SELECT imodel_exp_gate_test(21)) SELECT v FROM c ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES")).Get();
+            ASSERT_EQ(QueryResponse::Status::Done, r->GetStatus()) << r->GetError();
+            BeJsDocument rows(r->GetAsConst<ECSqlResponse>().asJsonString());
+            ASSERT_EQ(1u, rows.size());
+            EXPECT_EQ(42, rows[0][0].asInt());
+        }
+        // 3. Dynamic toggle on primary enables ungated worker queries and warms cache;
+        //    toggling back off must invalidate cached worker statements immediately.
+        m_ecdb.GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+        {
+            auto r = mgr.Enqueue(ECSqlRequest::MakeRequest("SELECT imodel_exp_gate_test(10)")).Get();
+            ASSERT_EQ(QueryResponse::Status::Done, r->GetStatus()) << r->GetError();
+            BeJsDocument rows(r->GetAsConst<ECSqlResponse>().asJsonString());
+            ASSERT_EQ(1u, rows.size());
+            EXPECT_EQ(20, rows[0][0].asInt());
+        }
+        m_ecdb.GetECSqlConfig().SetExperimentalFeaturesEnabled(false);
+        {
+            auto r = mgr.Enqueue(ECSqlRequest::MakeRequest("SELECT imodel_exp_gate_test(10)")).Get();
+            EXPECT_EQ(QueryResponse::Status::Error_ECSql_PreparedFailed, r->GetStatus())
+                << "Cached worker statement must be invalidated when primary ECSqlConfig changes";
+        }
+    });
+
+    m_ecdb.RemoveFunction(ExperimentalGateFunc::Instance());
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ConcurrentQueryFixture, InterruptCheck_SingleRowTimeoutAndCancelInterruptActiveUdf) {
+    ASSERT_EQ(DbResult::BE_SQLITE_OK, SetupECDb("cq_interrupt_udf.ecdb"));
+
+    ConfigRestorer restoreConfig;
+    auto config = ConcurrentQueryMgr::Config::Get();
+    config.SetWorkerThreadCount(1);
+    config.SetMonitorPollInterval(std::chrono::milliseconds(1000));
+    config.SetQuota(QueryQuota(std::chrono::seconds(1), 1000));
+    ConcurrentQueryMgr::Config::Reset(config);
+
+    m_ecdb.AddFunction(InterruptibleSleepFunc::Instance());
+
+    // 1. Single-row UDF exceeding time quota must be interrupted promptly via sqlite3_interrupt
+    //    and return Status::Partial with 0 rows (matching ConcurrentQuery time-limit semantics).
+    ConcurrentQueryMgr::WithInstance(m_ecdb, [&](ConcurrentQueryMgr& mgr) {
+        auto const start = std::chrono::steady_clock::now();
+        auto req = ECSqlRequest::MakeRequest("SELECT imodel_interruptible_sleep(10000)");
+        auto r = mgr.Enqueue(std::move(req)).Get();
+        auto const elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        EXPECT_EQ(QueryResponse::Status::Partial, r->GetStatus()) << r->GetError();
+        EXPECT_EQ(0u, r->GetAsConst<ECSqlResponse>().GetRowCount());
+        EXPECT_LT(elapsedMs, 6000) << "Worker step should have been interrupted promptly, not slept full 10s";
+    });
+    ConcurrentQueryMgr::Shutdown(m_ecdb);
+
+    // 2. Explicit cancellation interrupts an active worker UDF and leaves the connection reusable.
+    config.SetQuota(QueryQuota(std::chrono::seconds(30), 1000));
+    ConcurrentQueryMgr::Config::Reset(config);
+    ConcurrentQueryMgr::WithInstance(m_ecdb, [&](ConcurrentQueryMgr& mgr) {
+        {
+            auto const start = std::chrono::steady_clock::now();
+            auto req = ECSqlRequest::MakeRequest("SELECT imodel_interruptible_sleep(10000)");
+            auto future = mgr.Enqueue(std::move(req));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            future.Cancel();
+            auto r = future.Get();
+            auto const elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            EXPECT_EQ(QueryResponse::Status::Cancel, r->GetStatus()) << r->GetError();
+            EXPECT_LT(elapsedMs, 4000) << "Cancelled worker step should have been interrupted promptly";
+        }
+
+        // 3. Subsequent query on the same worker connection must succeed cleanly (Savepoint intact).
+        {
+            auto req = ECSqlRequest::MakeRequest("SELECT imodel_interruptible_sleep(1)");
+            auto r = mgr.Enqueue(std::move(req)).Get();
+            ASSERT_EQ(QueryResponse::Status::Done, r->GetStatus()) << r->GetError();
+        }
+    });
+    ConcurrentQueryMgr::Shutdown(m_ecdb);
+
+    m_ecdb.RemoveFunction(InterruptibleSleepFunc::Instance());
+}
+
 END_ECDBUNITTESTS_NAMESPACE

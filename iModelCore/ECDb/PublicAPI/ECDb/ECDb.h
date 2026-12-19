@@ -7,7 +7,11 @@
 #include <BeSQLite/BeSQLite.h>
 #include <BeSQLite/ChangeSet.h>
 #include <ECObjects/ECObjectsAPI.h>
+#include <atomic>
+#include <mutex>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 BEGIN_BENTLEY_SQLITE_EC_NAMESPACE
 
 struct SchemaManager;
@@ -92,25 +96,38 @@ struct ChangeSetArg final
 struct ECSqlConfig {
     struct DisableSqlFunctions {
         private:
+            mutable std::mutex m_mutex;
             bvector<Utf8String> m_disabledFuncList;
+            std::atomic<uint64_t>* m_generation = nullptr;
+            void BumpGeneration() {
+                if (m_generation != nullptr)
+                    m_generation->fetch_add(1, std::memory_order_release);
+            }
         public:
-            DisableSqlFunctions(){}
+            explicit DisableSqlFunctions(std::atomic<uint64_t>* generation = nullptr) : m_generation(generation) {}
             DisableSqlFunctions(const DisableSqlFunctions&)=delete;
             DisableSqlFunctions& operator=(const DisableSqlFunctions&)=delete;
             void Add(Utf8StringCR functionName) {
-                if (!Exists(functionName)) {
-                    m_disabledFuncList.push_back(functionName);
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (auto const& existing : m_disabledFuncList) {
+                    if (existing.EqualsIAscii(functionName))
+                        return;
                 }
+                m_disabledFuncList.push_back(functionName);
+                BumpGeneration();
             }
             void Remove(Utf8StringCR functionName) {
+                std::lock_guard<std::mutex> lock(m_mutex);
                 for(auto it = m_disabledFuncList.begin(); it != m_disabledFuncList.end(); ++it) {
                     if ((*it).EqualsIAscii(functionName)) {
                         m_disabledFuncList.erase(it);
+                        BumpGeneration();
                         return;
                     }
                 }
             }
-            bool Exists(Utf8String functionName) const{
+            bool Exists(Utf8StringCR functionName) const {
+                std::lock_guard<std::mutex> lock(m_mutex);
                 for(auto it = m_disabledFuncList.begin(); it != m_disabledFuncList.end(); ++it) {
                     if ((*it).EqualsIAscii(functionName)) {
                         return true;
@@ -118,32 +135,141 @@ struct ECSqlConfig {
                 }
                 return false;
             }
-            void Clear() {m_disabledFuncList.clear();}
+            void Clear() {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_disabledFuncList.empty()) {
+                    m_disabledFuncList.clear();
+                    BumpGeneration();
+                }
+            }
+            bvector<Utf8String> GetSnapshot() const {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                return m_disabledFuncList;
+            }
+            void ReplaceAll(bvector<Utf8String> funcs) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_disabledFuncList = std::move(funcs);
+                BumpGeneration();
+            }
+    };
+    struct SqlNameSet {
+        private:
+            mutable std::mutex m_mutex;
+            std::unordered_set<std::string> m_names;
+            std::atomic<uint64_t>* m_generation = nullptr;
+            void BumpGeneration() {
+                if (m_generation != nullptr)
+                    m_generation->fetch_add(1, std::memory_order_release);
+            }
+            static std::string NormalizeLowerAscii(Utf8StringCR name) {
+                std::string lowered(name.c_str(), name.size());
+                for (char& ch : lowered) {
+                    if (ch >= 'A' && ch <= 'Z')
+                        ch = static_cast<char>(ch - 'A' + 'a');
+                }
+                return lowered;
+            }
+        public:
+            explicit SqlNameSet(std::atomic<uint64_t>* generation = nullptr) : m_generation(generation) {}
+            SqlNameSet(const SqlNameSet&) = delete;
+            SqlNameSet& operator=(const SqlNameSet&) = delete;
+            void Add(Utf8StringCR name) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_names.insert(NormalizeLowerAscii(name)).second)
+                    BumpGeneration();
+            }
+            void Remove(Utf8StringCR name) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_names.empty() && m_names.erase(NormalizeLowerAscii(name)) > 0)
+                    BumpGeneration();
+            }
+            bool Exists(Utf8StringCR name) const {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_names.empty())
+                    return false;
+                return m_names.find(NormalizeLowerAscii(name)) != m_names.end();
+            }
+            void Clear() {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_names.empty()) {
+                    m_names.clear();
+                    BumpGeneration();
+                }
+            }
     };
     private:
+        std::atomic<uint64_t> m_generation{1};
         DisableSqlFunctions m_disabledFunctions;
-        bool m_experimentalFeaturesEnabled;
-        bool m_validateWriteValues;
-        bool m_purgeUnusedColumns;
+        std::atomic<bool> m_experimentalFeaturesEnabled;
+        std::atomic<bool> m_validateWriteValues;
+        std::atomic<bool> m_purgeUnusedColumns;
+        mutable std::mutex m_optionsMutex;
         mutable std::unordered_map<OptimizationOptions, bool> m_optimisationOptionsMap;
+        SqlNameSet m_experimentalFunctions;
+        SqlNameSet m_experimentalVirtualSchemas;
 
     public:
-        ECSqlConfig(): m_experimentalFeaturesEnabled(false), m_validateWriteValues(false), m_purgeUnusedColumns(false) {
+        ECSqlConfig()
+            : m_disabledFunctions(&m_generation),
+              m_experimentalFeaturesEnabled(false),
+              m_validateWriteValues(false),
+              m_purgeUnusedColumns(false),
+              m_experimentalFunctions(&m_generation),
+              m_experimentalVirtualSchemas(&m_generation) {
             m_optimisationOptionsMap[OptimizationOptions::OptimizeJoinForClassIds] = true;
             m_optimisationOptionsMap[OptimizationOptions::OptimizeJoinForNestedSelectQuery] = true;
         }
         ECSqlConfig(const ECSqlConfig&)=delete;
         ECSqlConfig& operator=(const ECSqlConfig&)=delete;
         DisableSqlFunctions& GetDisableFunctions() {return m_disabledFunctions;}
-        bool GetOptimizationOption(OptimizationOptions option) const {return m_optimisationOptionsMap[option];}
-        void SetOptimizationOption(OptimizationOptions option, bool flag) {m_optimisationOptionsMap[option] = flag;}
-        bool GetExperimentalFeaturesEnabled() const { return m_experimentalFeaturesEnabled; }
-        void SetExperimentalFeaturesEnabled(bool v)  { m_experimentalFeaturesEnabled = v; }
+        DisableSqlFunctions const& GetDisableFunctions() const {return m_disabledFunctions;}
+        SqlNameSet& GetExperimentalFunctions() {return m_experimentalFunctions;}
+        SqlNameSet const& GetExperimentalFunctions() const {return m_experimentalFunctions;}
+        SqlNameSet& GetExperimentalVirtualSchemas() {return m_experimentalVirtualSchemas;}
+        SqlNameSet const& GetExperimentalVirtualSchemas() const {return m_experimentalVirtualSchemas;}
+        bool GetOptimizationOption(OptimizationOptions option) const {
+            std::lock_guard<std::mutex> lock(m_optionsMutex);
+            return m_optimisationOptionsMap[option];
+        }
+        void SetOptimizationOption(OptimizationOptions option, bool flag) {
+            std::lock_guard<std::mutex> lock(m_optionsMutex);
+            auto it = m_optimisationOptionsMap.find(option);
+            if (it == m_optimisationOptionsMap.end() || it->second != flag) {
+                m_optimisationOptionsMap[option] = flag;
+                m_generation.fetch_add(1, std::memory_order_release);
+            }
+        }
+        bool GetExperimentalFeaturesEnabled() const { return m_experimentalFeaturesEnabled.load(std::memory_order_acquire); }
+        void SetExperimentalFeaturesEnabled(bool v) {
+            if (m_experimentalFeaturesEnabled.exchange(v, std::memory_order_acq_rel) != v)
+                m_generation.fetch_add(1, std::memory_order_release);
+        }
 
-        bool IsWriteValueValidationEnabled() const { return m_validateWriteValues; }
-        void SetWriteValueValidation(const bool v) { m_validateWriteValues = v; }
-        bool GetPurgeUnusedColumns() const { return m_purgeUnusedColumns; }
-        void SetPurgeUnusedColumns(bool v) { m_purgeUnusedColumns = v; }
+        bool IsWriteValueValidationEnabled() const { return m_validateWriteValues.load(std::memory_order_acquire); }
+        void SetWriteValueValidation(const bool v) { m_validateWriteValues.store(v, std::memory_order_release); }
+        bool GetPurgeUnusedColumns() const { return m_purgeUnusedColumns.load(std::memory_order_acquire); }
+        void SetPurgeUnusedColumns(bool v) {
+            if (m_purgeUnusedColumns.exchange(v, std::memory_order_acq_rel) != v)
+                m_generation.fetch_add(1, std::memory_order_release);
+        }
+        uint64_t GetGeneration() const noexcept { return m_generation.load(std::memory_order_acquire); }
+        void CopyDynamicSettingsFrom(ECSqlConfig const& src) {
+            if (this == &src)
+                return;
+            SetExperimentalFeaturesEnabled(src.GetExperimentalFeaturesEnabled());
+            SetPurgeUnusedColumns(src.GetPurgeUnusedColumns());
+            m_disabledFunctions.ReplaceAll(src.m_disabledFunctions.GetSnapshot());
+            std::unordered_map<OptimizationOptions, bool> optSnapshot;
+            {
+                std::lock_guard<std::mutex> lock(src.m_optionsMutex);
+                optSnapshot = src.m_optimisationOptionsMap;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_optionsMutex);
+                m_optimisationOptionsMap = std::move(optSnapshot);
+            }
+            m_generation.fetch_add(1, std::memory_order_release);
+        }
 };
 
 //=======================================================================================
