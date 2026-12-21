@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 
 BEGIN_BENTLEY_DGN_NAMESPACE
 
@@ -26,6 +27,9 @@ struct General3dPolyline
 struct SharedRangeTreeHolder
 {
     PolyfaceIndexedHeapRangeTreePtr m_tree;
+    size_t& m_setBytes;
+
+    explicit SharedRangeTreeHolder(size_t& setBytes) : m_setBytes(setBytes) {}
 };
 
 struct General3dMesh
@@ -46,16 +50,22 @@ struct General3dMesh
         if (m_sharedTree != nullptr)
             {
             if (!m_sharedTree->m_tree.IsValid() && m_mesh.IsValid())
+                {
                 m_sharedTree->m_tree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*m_mesh, true, true, true);
+                if (m_sharedTree->m_tree.IsValid())
+                    m_sharedTree->m_setBytes += EstimateRangeTreeBytes(*m_sharedTree->m_tree);
+                }
             return m_sharedTree->m_tree.get();
             }
         return nullptr;
         }
 };
 
-struct General3dGeometrySet
+struct General3dGeometrySet : NonCopyableClass
 {
     GeometryFrame              m_frame;
+    double                     m_chordTolerance = 0.0;
+    size_t                     m_bytes = 0;
     bvector<DPoint3d>          m_points;
     bvector<General3dPolyline> m_polylines;
     bvector<General3dMesh>     m_meshes;
@@ -111,7 +121,6 @@ static void CollectStrokedCurveVectorPrimitives(
 bool PrepareGeneral3dGeometry(
     PreparedGeometry const& input,
     double chordTolerance,
-    bool skipNonMathematical,
     General3dGeometrySetPtr& outSet,
     bool& outHasAnyMath,
     InterruptCheck const& isInterrupted,
@@ -128,6 +137,7 @@ bool PrepareGeneral3dGeometry(
 
     auto result = std::make_shared<General3dGeometrySet>();
     result->m_frame = input.m_value.m_frame;
+    result->m_chordTolerance = chordTolerance;
 
     if (input.m_value.m_isEmpty)
         {
@@ -164,7 +174,7 @@ bool PrepareGeneral3dGeometry(
         if (gm.m_box.IsNull())
             return true;
         gm.m_mesh = std::move(mesh);
-        gm.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
+        gm.m_sharedTree = std::make_shared<SharedRangeTreeHolder>(result->m_bytes);
         gm.m_isClosedSolid = isClosedSolid;
         result->m_meshes.push_back(std::move(gm));
         return true;
@@ -272,12 +282,7 @@ bool PrepareGeneral3dGeometry(
 
         EntryKind const kind = ref.m_entry->m_source->m_kind;
         if (kind == EntryKind::TextString || kind == EntryKind::Image)
-            {
-            if (skipNonMathematical)
-                continue;
-            err.Sprintf("Cannot evaluate non-mathematical %s entry.", EntryKindToString(kind));
-            return false;
-            }
+            continue;
 
         if (kind == EntryKind::Point || kind == EntryKind::MultiPoint || kind == EntryKind::LineString)
             {
@@ -441,7 +446,7 @@ bool PrepareGeneral3dGeometry(
                 entry.m_localRange = triMesh->PointRange();
                 entry.m_isClosedSolid = triMesh->IsClosedByEdgePairing();
                 entry.m_localMesh = std::move(triMesh);
-                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
+                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>(result->m_bytes);
                 cachedIt = partMeshCache.emplace(cacheKey, std::move(entry)).first;
                 if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, cachedIt->second.m_isClosedSolid, ref, true))
                     return false;
@@ -478,7 +483,7 @@ bool PrepareGeneral3dGeometry(
                 entry.m_localRange = mesh->PointRange();
                 entry.m_isClosedSolid = solid->IsClosedVolume() && mesh->IsClosedByEdgePairing();
                 entry.m_localMesh = std::move(mesh);
-                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
+                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>(result->m_bytes);
                 cachedIt = partMeshCache.emplace(cacheKey, std::move(entry)).first;
                 if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, cachedIt->second.m_isClosedSolid, ref, true))
                     return false;
@@ -514,7 +519,7 @@ bool PrepareGeneral3dGeometry(
                 entry.m_localRange = mesh->PointRange();
                 entry.m_isClosedSolid = false;
                 entry.m_localMesh = std::move(mesh);
-                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>();
+                entry.m_sharedTree = std::make_shared<SharedRangeTreeHolder>(result->m_bytes);
                 cachedIt = partMeshCache.emplace(cacheKey, std::move(entry)).first;
                 if (!pushInstancedLocalMesh(cachedIt->second.m_localMesh, cachedIt->second.m_localRange, cachedIt->second.m_sharedTree, nullptr, false, ref, true))
                     return false;
@@ -534,22 +539,16 @@ bool PrepareGeneral3dGeometry(
                 return false;
             IBRepEntityPtr entity;
             if (!RestoreBRepForEntry(ref, entity, err))
-                {
-                if (isInterrupted && isInterrupted())
-                    return false;
-                if (skipNonMathematical)
-                    {
-                    err.clear();
-                    continue;
-                    }
                 return false;
-                }
             if (!CheckInterrupt(isInterrupted, err))
                 return false;
             IFacetOptionsPtr opts = createTriOpts(effectiveTol);
             PolyfaceHeaderPtr mesh;
             if (!FacetBRepAtLocalOrigin(*entity, ref.m_worldBox, *opts, true, true, mesh) || !mesh.IsValid() || mesh->GetPointCount() == 0)
-                continue;
+                {
+                err = "Failed to tessellate BRepEntity for mixed-geometry 3D distance.";
+                return false;
+                }
             bool const isClosed = (entity->GetEntityType() == IBRepEntity::EntityType::Solid) && mesh->IsClosedByEdgePairing();
             if (!pushWorldMesh(std::move(mesh), isClosed))
                 return false;
@@ -870,43 +869,33 @@ static bool ComputeMeshToMeshDistance3d(
 
     PolyfaceHeaderPtr evalA = meshA.m_mesh;
     PolyfaceHeaderPtr evalB = meshB.m_mesh;
-    PolyfaceIndexedHeapRangeTree* evalTreeA = meshA.GetOrBuildTree();
-    PolyfaceIndexedHeapRangeTree* evalTreeB = meshB.GetOrBuildTree();
     PolyfaceIndexedHeapRangeTreePtr tempTreeA, tempTreeB;
     double distScale = 1.0;
 
-    if (meshA.m_meshToWorld.IsIdentity() && meshB.m_meshToWorld.IsIdentity())
+    if (!meshA.m_meshToWorld.IsIdentity() || !meshB.m_meshToWorld.IsIdentity())
         {
-        // Both already in world space; reuse both cached range trees directly.
-        }
-    else if (evalTreeA != nullptr)
-        {
-        Transform const bToA = Transform::FromProduct(meshA.m_worldToMesh, meshB.m_meshToWorld);
-        if (!bToA.IsIdentity())
+        // Prepared meshes have rigid-scale placements. Keep the larger tree in its own
+        // frame rather than rebuilding it for every small facet group in the other set.
+        bool const keepA = evalA->GetPointIndexCount() >= evalB->GetPointIndexCount();
+        auto const& fixed = keepA ? meshA : meshB;
+        auto const& moving = keepA ? meshB : meshA;
+        Transform const relative = Transform::FromProduct(fixed.m_worldToMesh, moving.m_meshToWorld);
+        if (!relative.IsIdentity())
             {
-            evalB = meshB.m_mesh->Clone();
-            evalB->Transform(bToA);
-            evalTreeB = nullptr;
+            auto& transformed = keepA ? evalB : evalA;
+            transformed = moving.m_mesh->Clone();
+            if (!transformed.IsValid())
+                {
+                err = "Failed to clone mesh for mixed-geometry 3D distance.";
+                return false;
+                }
+            transformed->Transform(relative);
             }
-        distScale = meshA.m_distScale;
-        }
-    else if (evalTreeB != nullptr)
-        {
-        Transform const aToB = Transform::FromProduct(meshB.m_worldToMesh, meshA.m_meshToWorld);
-        if (!aToB.IsIdentity())
-            {
-            evalA = meshA.m_mesh->Clone();
-            evalA->Transform(aToB);
-            evalTreeA = nullptr;
-            }
-        distScale = meshB.m_distScale;
-        }
-    else
-        {
-        if (!meshA.m_meshToWorld.IsIdentity()) { evalA = meshA.m_mesh->Clone(); evalA->Transform(meshA.m_meshToWorld); }
-        if (!meshB.m_meshToWorld.IsIdentity()) { evalB = meshB.m_mesh->Clone(); evalB->Transform(meshB.m_meshToWorld); }
+        distScale = fixed.m_distScale;
         }
 
+    auto* evalTreeA = evalA.get() == meshA.m_mesh.get() ? meshA.GetOrBuildTree() : nullptr;
+    auto* evalTreeB = evalB.get() == meshB.m_mesh.get() ? meshB.GetOrBuildTree() : nullptr;
     if (evalTreeA == nullptr)
         {
         tempTreeA = PolyfaceIndexedHeapRangeTree::CreateForPolyface(*evalA, true, true, true);
@@ -918,7 +907,8 @@ static bool ComputeMeshToMeshDistance3d(
         evalTreeB = tempTreeB.get();
         }
 
-    if (evalTreeA != nullptr && evalTreeB != nullptr)
+    bool const mayOverlap = meshA.m_box.IntersectsWith(meshB.m_box);
+    if (mayOverlap && evalTreeA != nullptr && evalTreeB != nullptr)
         {
         bvector<DSegment3dSizeSize> segs;
         if (PolyfaceQuery::SearchIntersectionSegments(*evalA, *evalB, *evalTreeA, *evalTreeB, segs)
@@ -929,7 +919,7 @@ static bool ComputeMeshToMeshDistance3d(
             }
         }
 
-    if (meshB.m_isClosedSolid)
+    if (mayOverlap && meshB.m_isClosedSolid)
         {
         bvector<DPoint3d> repsA;
         if (!CollectConnectedShellRepresentatives(*evalA, repsA, isInterrupted, err))
@@ -947,7 +937,7 @@ static bool ComputeMeshToMeshDistance3d(
             }
         }
 
-    if (meshA.m_isClosedSolid)
+    if (mayOverlap && meshA.m_isClosedSolid)
         {
         bvector<DPoint3d> repsB;
         if (!CollectConnectedShellRepresentatives(*evalB, repsB, isInterrupted, err))
@@ -1143,6 +1133,122 @@ bool ComputeGeneral3dDistance(
 
     if (best < DBL_MAX)
         outDist = (best <= Tolerance::Distance) ? 0.0 : best;
+    return true;
+    }
+
+static bool ValidateGeneral3dInput(PreparedGeometry const& geom, Utf8StringR err)
+    {
+    if (geom.m_value.m_frame.m_kind == FrameKind::ModelLocal2d)
+        {
+        err = "Mixed-geometry 3D distance requires 3D geometry (cannot evaluate 2D model frames).";
+        return false;
+        }
+    if (!geom.m_value.m_isEmpty && geom.m_value.m_coordDim == 2)
+        {
+        err = "Mixed-geometry 3D distance requires 3D geometry (2D OGC geometry has no Z coordinate).";
+        return false;
+        }
+    return true;
+    }
+
+static size_t EstimateGeneral3dSetBytes(General3dGeometrySet const& set)
+    {
+    size_t bytes = sizeof(set) + set.m_points.capacity() * sizeof(DPoint3d)
+        + set.m_polylines.capacity() * sizeof(General3dPolyline) + set.m_meshes.capacity() * sizeof(General3dMesh);
+    for (General3dPolyline const& pl : set.m_polylines)
+        bytes += pl.m_points.capacity() * sizeof(DPoint3d);
+    // Instanced meshes share one holder. Borrowed meshes are charged by PreparedEntry.
+    std::unordered_set<SharedRangeTreeHolder const*> seen;
+    for (General3dMesh const& m : set.m_meshes)
+        if (m.m_sharedTree && seen.insert(m.m_sharedTree.get()).second)
+            bytes += sizeof(SharedRangeTreeHolder) + EstimateMeshBytes(*m.m_mesh);
+    return bytes;
+    }
+
+size_t PreparedGeometry::GetGeneral3dCacheBytes() const
+    {
+    return m_general3dCache ? m_general3dCache->m_bytes : 0;
+    }
+
+static bool GetOrPrepareGeneral3dGeometry(
+    PreparedGeometry const& input,
+    double chordTolerance,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    if (input.m_general3dCache && input.m_general3dCache->m_chordTolerance == chordTolerance)
+        return true;
+
+    General3dGeometrySetPtr prepared;
+    bool hasMath = false;
+    if (!PrepareGeneral3dGeometry(input, chordTolerance, prepared, hasMath, isInterrupted, err))
+        return false;
+
+    if (input.m_pendingCacheBytes)
+        prepared->m_bytes = EstimateGeneral3dSetBytes(*prepared);
+    input.m_general3dCache = std::move(prepared);
+    return true;
+    }
+
+bool NativeGeneral3dDistance(
+    PreparedGeometry const& a,
+    PreparedGeometry const& b,
+    double chordTolerance,
+    double maxCutoffOrNeg,
+    std::optional<double>& outDist,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outDist.reset();
+    if (!IsFinitePositive(chordTolerance))
+        {
+        err = "Mixed-geometry 3D distance requires a finite positive chordTolerance.";
+        return false;
+        }
+    if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
+        return false;
+    if (!ValidateGeneral3dInput(a, err) || !ValidateGeneral3dInput(b, err))
+        return false;
+    if (a.m_value.m_isEmpty || b.m_value.m_isEmpty)
+        return true;
+
+    if (!GetOrPrepareGeneral3dGeometry(a, chordTolerance, isInterrupted, err)
+        || !GetOrPrepareGeneral3dGeometry(b, chordTolerance, isInterrupted, err))
+        return false;
+
+    return ComputeGeneral3dDistance(*a.m_general3dCache, *b.m_general3dCache, maxCutoffOrNeg, outDist, isInterrupted, err);
+    }
+
+bool NativeGeneral3dIntersects(
+    PreparedGeometry const& a,
+    PreparedGeometry const& b,
+    double chordTolerance,
+    bool& outResult,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    return NativeGeneral3dDWithin(a, b, 0.0, chordTolerance, outResult, isInterrupted, err);
+    }
+
+bool NativeGeneral3dDWithin(
+    PreparedGeometry const& a,
+    PreparedGeometry const& b,
+    double maxDistance,
+    double chordTolerance,
+    bool& outResult,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outResult = false;
+    if (!IsFiniteNonNegative(maxDistance))
+        {
+        err = "iModel_3d_dwithin requires a finite nonnegative distance.";
+        return false;
+        }
+    std::optional<double> dist;
+    if (!NativeGeneral3dDistance(a, b, chordTolerance, maxDistance, dist, isInterrupted, err))
+        return false;
+    outResult = dist.has_value() && (*dist <= maxDistance + Tolerance::Distance);
     return true;
     }
 

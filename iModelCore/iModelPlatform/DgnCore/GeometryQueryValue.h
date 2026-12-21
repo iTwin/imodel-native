@@ -243,6 +243,7 @@ struct GeometryQueryValue
 //=======================================================================================
 struct PreparedGeometry;
 struct OgcAtom;
+struct General3dGeometrySet;
 
 struct PreparedEntry
 {
@@ -277,10 +278,13 @@ struct PreparedGeometry : NonCopyableClass
     bvector<PreparedPart>  m_parts;
     bvector<PreparedEntry> m_entries;
     mutable std::shared_ptr<bvector<OgcAtom>> m_ogcAtomCache;
+    mutable std::shared_ptr<General3dGeometrySet> m_general3dCache;
+    size_t GetGeneral3dCacheBytes() const;
 
     // Engaged only while the scalar LRU retains this value. Charge new allocations
     // once, without walking an unchanged assembly on every cache hit.
     mutable std::optional<size_t> m_pendingCacheBytes;
+    size_t m_chargedGeneral3dBytes = 0;
     size_t EstimateBaseBytes() const;
     void AccountMesh(PolyfaceHeaderR mesh) const;
     PolyfaceIndexedHeapRangeTreePtr BuildRangeTree(PolyfaceHeaderR mesh) const;
@@ -292,6 +296,8 @@ struct PreparedGeometry : NonCopyableClass
 };
 
 size_t EstimateCurveVectorBytes(CurveVectorCR);
+size_t EstimateMeshBytes(PolyfaceHeaderR);
+size_t EstimateRangeTreeBytes(PolyfaceIndexedHeapRangeTree&);
 
 //=======================================================================================
 // Strict OGC WKT / WKB 2D & 3D interchange (PostGIS 3.5 compatible subset).

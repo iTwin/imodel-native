@@ -1781,7 +1781,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                     {
                     General3dGeometrySetPtr candGeneralSet;
                     bool candHasMath = false;
-                    if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, true, candGeneralSet, candHasMath, isInt, err))
+                    if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, candGeneralSet, candHasMath, isInt, err))
                         return false;
                     if (!candHasMath || candGeneralSet == nullptr)
                         return true;
@@ -1939,7 +1939,7 @@ struct Nearest3dModule final : GeometryQueryModuleBase
                             return BE_SQLITE_ERROR;
                             }
                         bool queryHasMath = false;
-                        if (!PrepareGeneral3dGeometry(*queryPrepared, chordTolerance, true, queryGeneralSet, queryHasMath, isInt, err))
+                        if (!PrepareGeneral3dGeometry(*queryPrepared, chordTolerance, queryGeneralSet, queryHasMath, isInt, err))
                             {
                             bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
                             GetTable().SetError(err.c_str());

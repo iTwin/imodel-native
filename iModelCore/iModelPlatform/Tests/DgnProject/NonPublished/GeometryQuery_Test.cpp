@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <vector>
 
 USING_NAMESPACE_BENTLEY_DGN
@@ -971,6 +972,15 @@ TEST_F(GeometryQueryTests, IndexCandidatesNearestAndCorrelatedClashJoin)
     EXPECT_TRUE(found.find(drawFar) == found.end());
     }
 
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(g.Geometry, g.Geometry, 0.01) FROM GeomVLib.ElementGeometry(?) g"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, drawNear));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    EXPECT_TRUE(m_db->GetLastError().ContainsI("2D model frames"));
+    }
+
     // 4. Correlated clash join (plan §7 F): piping vs steel using ga.BBox + iModel_solid_distance.
     {
     ECSqlStatement stmt;
@@ -1401,6 +1411,23 @@ TEST_F(GeometryQueryTests, SurfaceAreaBsplineUnionRegionLinearizeAndToleranceGua
     EXPECT_NEAR(2.0 * msGeomConst_pi, stmt.GetValueDouble(3), 0.15);
     EXPECT_TRUE(Utf8String(stmt.GetValueText(4)).StartsWith("MULTIPOLYGON Z ("));
     EXPECT_NEAR(24.0, stmt.GetValueDouble(5), 1e-4);
+    }
+
+    // The smaller triangle is transformed into the scaled box's frame in either argument order.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "WITH pair AS (SELECT g.Geometry AS boxGeom, "
+        "iModel_in_frame(ST_GeomFromText('POLYGON Z((0 0 4, 1 0 4, 0 1 4, 0 0 4))'), g.FrameId) AS triGeom "
+        "FROM GeomVLib.ElementGeometry(?) g) "
+        "SELECT iModel_3d_distance(triGeom, boxGeom, 0.01), iModel_3d_distance(boxGeom, triGeom, 0.01), "
+        "iModel_3d_dwithin(triGeom, boxGeom, 1.9, 0.01), iModel_3d_dwithin(triGeom, boxGeom, 2.0, 0.01) FROM pair"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, scaledPartHostId));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(0), 1e-9);
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(1), 1e-9);
+    EXPECT_EQ(0, stmt.GetValueInt(2));
+    EXPECT_EQ(1, stmt.GetValueInt(3));
     }
 
     // 4. Pathologically tiny chordTolerance is rejected before unbounded GeomLibs allocation.
@@ -2800,5 +2827,282 @@ TEST_F(GeometryQueryTests, ConcurrentQueryWorkerEndToEndAndMultiThread)
 
     ConcurrentQueryMgr::Shutdown(*roDb);
     roDb->CloseDb();
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// @bsitest
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, MixedGeneral3dDistanceFunctions)
+    {
+    SetupSeedProject();
+    {
+    ECSqlStatement pragmaOn;
+    ASSERT_EQ(ECSqlStatus::Success, pragmaOn.Prepare(*m_db, "PRAGMA experimental_features_enabled=true"));
+    ASSERT_EQ(BE_SQLITE_ROW, pragmaOn.Step());
+    }
+
+    PhysicalModelPtr model = DgnDbTestUtils::InsertPhysicalModel(*m_db, "MixedGeneral3dModel");
+    ASSERT_TRUE(model.IsValid());
+    DgnCategoryId catId = GetDefaultCategoryId();
+
+    // Closed solid box: [-1,-1,-1]..[1,1,1]
+    DgnElementId solidBoxId = InsertSolidBox(*model, catId, DPoint3d::From(0, 0, 0), DPoint3d::From(2, 2, 2), true);
+
+    // Open uncapped cylinder (isSolid = 0) centered at x=4, radius=1, z in [-1,1] -> distance to box x=1 is 2.0
+    DgnElementId openCylId;
+    {
+    ISolidPrimitivePtr openCyl = ISolidPrimitive::CreateDgnCone(
+        DgnConeDetail(DPoint3d::From(4, 0, -1), DPoint3d::From(4, 0, 1), 1.0, 1.0, false));
+    auto elem = GenericPhysicalObject::Create(*model, catId);
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, catId, DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*openCyl));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    openCylId = inserted->GetElementId();
+    }
+
+    // Mixed element: open cylinder + 3D line segment reaching x=1.5 + TextString annotation -> distance to box x=1 is 0.5
+    DgnElementId mixedElemId;
+    {
+    ISolidPrimitivePtr openCyl = ISolidPrimitive::CreateDgnCone(
+        DgnConeDetail(DPoint3d::From(4, 0, -1), DPoint3d::From(4, 0, 1), 1.0, 1.0, false));
+    auto line = ICurvePrimitive::CreateLine(DSegment3d::From(1.5, 0, 0, 3.0, 0, 0));
+    TextStringStylePtr tsStyle = TextStringStyle::Create();
+    tsStyle->SetFont(FontId((uint64_t)1));
+    tsStyle->SetSize(DPoint2d::From(0.5, 0.5));
+    TextStringPtr ts = TextString::Create(*m_db);
+    ts->SetText("BreakerTag");
+    ts->SetStyle(*tsStyle);
+    ts->SetOrigin(DPoint3d::From(0, 0, 0));
+
+    auto elem = GenericPhysicalObject::Create(*model, catId);
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, catId, DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*openCyl));
+    ASSERT_TRUE(gb->Append(*line));
+    ASSERT_TRUE(gb->Append(*ts));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    mixedElemId = inserted->GetElementId();
+    }
+
+    // Line completely inside the closed solid box -> distance 0 (solid containment)
+    DgnElementId insideLineId = InsertLineElement(*model, catId, DPoint3d::From(-0.2, 0, 0), DPoint3d::From(0.2, 0, 0));
+
+    // Text-only element -> no mathematical 3D geometry -> distance NULL, intersects/dwithin 0
+    DgnElementId textOnlyId;
+    {
+    auto elem = GenericPhysicalObject::Create(*model, catId);
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, catId, DPoint3d::FromZero());
+    TextStringStylePtr tsStyle = TextStringStyle::Create();
+    tsStyle->SetFont(FontId((uint64_t)1));
+    tsStyle->SetSize(DPoint2d::From(0.5, 0.5));
+    TextStringPtr ts = TextString::Create(*m_db);
+    ts->SetText("OnlyText");
+    ts->SetStyle(*tsStyle);
+    ts->SetOrigin(DPoint3d::From(0, 0, 0));
+    ASSERT_TRUE(gb->Append(*ts));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    textOnlyId = inserted->GetElementId();
+    }
+
+    m_db->SaveChanges();
+
+    // 1. Capabilities matrix exposes all three functions.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT COUNT(*) FROM GeomVLib.Capabilities('function') "
+        "WHERE Name IN ('iModel_3d_distance', 'iModel_3d_intersects', 'iModel_3d_dwithin')"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(3, stmt.GetValueInt(0));
+    }
+
+    // 2. Open uncapped cylinder (isSolid = 0) vs closed box: distance ~2.0, intersects=0, dwithin(1.5)=0, dwithin(2.1)=1.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_is_solid(o.Geometry), "
+        "       iModel_3d_distance(b.Geometry, o.Geometry, 0.005), "
+        "       iModel_3d_intersects(b.Geometry, o.Geometry, 0.005), "
+        "       iModel_3d_dwithin(b.Geometry, o.Geometry, 1.5, 0.005), "
+        "       iModel_3d_dwithin(b.Geometry, o.Geometry, 2.1, 0.005) "
+        "FROM GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) o"));
+    stmt.BindId(1, solidBoxId);
+    stmt.BindId(2, openCylId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(0, stmt.GetValueInt(0));
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(1), 0.01);
+    EXPECT_EQ(0, stmt.GetValueInt(2));
+    EXPECT_EQ(0, stmt.GetValueInt(3));
+    EXPECT_EQ(1, stmt.GetValueInt(4));
+    }
+
+    // 3. Mixed element (open cylinder + curve + text) vs closed box: closest part is curve at x=1.5 -> distance 0.5.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(b.Geometry, m.Geometry, 0.005), "
+        "       iModel_3d_intersects(b.Geometry, m.Geometry, 0.005), "
+        "       iModel_3d_dwithin(b.Geometry, m.Geometry, 0.5, 0.005), "
+        "       iModel_3d_dwithin(b.Geometry, m.Geometry, 0.4, 0.005) "
+        "FROM GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) m"));
+    stmt.BindId(1, solidBoxId);
+    stmt.BindId(2, mixedElemId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(0.5, stmt.GetValueDouble(0), 1e-6);
+    EXPECT_EQ(0, stmt.GetValueInt(1));
+    EXPECT_EQ(1, stmt.GetValueInt(2));
+    EXPECT_EQ(0, stmt.GetValueInt(3));
+    }
+
+    // 4. Curve contained inside closed solid box -> distance 0, intersects 1.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(b.Geometry, l.Geometry, 0.005), "
+        "       iModel_3d_intersects(b.Geometry, l.Geometry, 0.005) "
+        "FROM GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) l"));
+    stmt.BindId(1, solidBoxId);
+    stmt.BindId(2, insideLineId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(0), 1e-9);
+    EXPECT_EQ(1, stmt.GetValueInt(1));
+    }
+
+    // 5. Text-only and EMPTY geometries -> distance NULL, intersects/dwithin 0.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(b.Geometry, t.Geometry, 0.01), "
+        "       iModel_3d_intersects(b.Geometry, t.Geometry, 0.01), "
+        "       iModel_3d_dwithin(b.Geometry, t.Geometry, 10.0, 0.01), "
+        "       iModel_3d_distance(b.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z EMPTY'), b.FrameId), 0.01), "
+        "       iModel_3d_intersects(b.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z EMPTY'), b.FrameId), 0.01) "
+        "FROM GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) t"));
+    stmt.BindId(1, solidBoxId);
+    stmt.BindId(2, textOnlyId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_TRUE(stmt.IsValueNull(0));
+    EXPECT_EQ(0, stmt.GetValueInt(1));
+    EXPECT_EQ(0, stmt.GetValueInt(2));
+    EXPECT_TRUE(stmt.IsValueNull(3));
+    EXPECT_EQ(0, stmt.GetValueInt(4));
+    }
+
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(NULL, g.Geometry, 0.01), "
+        "       iModel_3d_intersects(g.Geometry, NULL, 0.01), "
+        "       iModel_3d_dwithin(g.Geometry, g.Geometry, NULL, 0.01), "
+        "       iModel_3d_distance(g.Geometry, g.Geometry, NULL), "
+        "       iModel_3d_intersects(g.Geometry, g.Geometry, NULL), "
+        "       iModel_3d_dwithin(g.Geometry, g.Geometry, 1.0, NULL) "
+        "FROM GeomVLib.ElementGeometry(?) g"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, solidBoxId));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    for (int i = 0; i < 6; ++i)
+        EXPECT_TRUE(stmt.IsValueNull(i));
+    }
+
+    // A text entry has no payload. Retag it as a BRep to exercise restore failure without a kernel.
+    {
+    ECSqlStatement source;
+    ASSERT_EQ(ECSqlStatus::Success, source.Prepare(*m_db, "SELECT Geometry FROM GeomVLib.ElementGeometry(?)"));
+    ASSERT_EQ(ECSqlStatus::Success, source.BindId(1, textOnlyId));
+    ASSERT_EQ(BE_SQLITE_ROW, source.Step());
+    int size = 0;
+    auto blob = static_cast<Byte const*>(source.GetValueBlob(0, &size));
+    ASSERT_GT(size, 92);
+    bvector<Byte> broken(blob, blob + size);
+    ASSERT_EQ(11, broken[92]); // First entry after IMGQ header and part/entry counts.
+    broken[92] = 10;
+    for (Utf8CP sql : {
+        "SELECT iModel_3d_distance(?, g.Geometry, 0.01) FROM GeomVLib.ElementGeometry(?) g",
+        "SELECT iModel_3d_intersects(?, g.Geometry, 0.01) FROM GeomVLib.ElementGeometry(?) g",
+        "SELECT iModel_3d_dwithin(?, g.Geometry, 1.0, 0.01) FROM GeomVLib.ElementGeometry(?) g"})
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, sql));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindBlob(1, broken.data(), size, IECSqlBinder::MakeCopy::Yes));
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(2, solidBoxId));
+        EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+        EXPECT_TRUE(m_db->GetLastError().ContainsI("Empty BRep payload"));
+        }
+    }
+
+    // Warm the scalar LRU, switch tolerances, then ensure a cached mesh cannot bypass the facet budget.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(g.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z(4.8 0.6 0)'), g.FrameId), ?) "
+        "FROM GeomVLib.ElementGeometry(?) g"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(2, openCylId));
+    // A unit circle needs 223 chords at 1e-4, below the faceter's default 600-chord cap.
+    constexpr double fineTol = 1e-4;
+    constexpr double coarseTol = 0.05;
+    std::optional<double> coarse;
+    for (double tol : {coarseTol, coarseTol, fineTol, coarseTol, fineTol})
+        {
+        ASSERT_EQ(ECSqlStatus::Success, stmt.BindDouble(1, tol));
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        ASSERT_FALSE(stmt.IsValueNull(0));
+        double const distance = stmt.GetValueDouble(0);
+        EXPECT_NEAR(0.0, distance, tol + 1e-9);
+        if (tol == coarseTol)
+            {
+            if (!coarse)
+                coarse = distance;
+            else
+                EXPECT_NEAR(*coarse, distance, 1e-9);
+            }
+        else
+            EXPECT_LT(distance, *coarse);
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Reset());
+        }
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindDouble(1, 1e-12));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    EXPECT_TRUE(m_db->GetLastError().ContainsI("tessellation budget"));
+    }
+
+    // Invalid chordTolerance, negative clearance, 2D OGC input, and mismatched frames return errors.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(b.Geometry, o.Geometry, 0.0) "
+        "FROM GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) o"));
+    stmt.BindId(1, solidBoxId);
+    stmt.BindId(2, openCylId);
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_dwithin(b.Geometry, o.Geometry, -1.0, 0.01) "
+        "FROM GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) o"));
+    stmt.BindId(1, solidBoxId);
+    stmt.BindId(2, openCylId);
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(b.Geometry, iModel_in_frame(ST_GeomFromText('POINT(0 0)'), b.FrameId), 0.01) "
+        "FROM GeomVLib.ElementGeometry(?) b"));
+    stmt.BindId(1, solidBoxId);
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(b.Geometry, ST_GeomFromText('POINT Z(0 0 0)'), 0.01) "
+        "FROM GeomVLib.ElementGeometry(?) b"));
+    stmt.BindId(1, solidBoxId);
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
     }
     }

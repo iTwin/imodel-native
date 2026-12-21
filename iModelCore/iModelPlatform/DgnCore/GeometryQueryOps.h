@@ -132,7 +132,6 @@ using General3dGeometrySetPtr = std::shared_ptr<General3dGeometrySet>;
 bool PrepareGeneral3dGeometry(
     PreparedGeometry const& input,
     double chordTolerance,
-    bool skipNonMathematical,
     General3dGeometrySetPtr& outSet,
     bool& outHasAnyMath,
     InterruptCheck const& isInterrupted,
@@ -143,6 +142,32 @@ bool ComputeGeneral3dDistance(
     General3dGeometrySet const& b,
     double maxCutoffOrNeg,
     std::optional<double>& outDist,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+bool NativeGeneral3dDistance(
+    PreparedGeometry const& a,
+    PreparedGeometry const& b,
+    double chordTolerance,
+    double maxCutoffOrNeg,
+    std::optional<double>& outDist,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+bool NativeGeneral3dIntersects(
+    PreparedGeometry const& a,
+    PreparedGeometry const& b,
+    double chordTolerance,
+    bool& outResult,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+bool NativeGeneral3dDWithin(
+    PreparedGeometry const& a,
+    PreparedGeometry const& b,
+    double maxDistance,
+    double chordTolerance,
+    bool& outResult,
     InterruptCheck const& isInterrupted,
     Utf8StringR err);
 

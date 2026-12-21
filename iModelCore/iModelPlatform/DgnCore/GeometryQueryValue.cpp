@@ -2383,7 +2383,7 @@ size_t EstimateCurveVectorBytes(CurveVectorCR curves)
     return bytes;
     }
 
-static size_t EstimateMeshBytes(PolyfaceHeaderR mesh)
+size_t EstimateMeshBytes(PolyfaceHeaderR mesh)
     {
     auto storage = [](auto const& values) {return values.capacity() * sizeof(values[0]);};
     return sizeof(mesh) + storage(mesh.Point()) + storage(mesh.PointIndex())
@@ -2990,16 +2990,19 @@ void PreparedGeometry::AccountMesh(PolyfaceHeaderR mesh) const
         *m_pendingCacheBytes += EstimateMeshBytes(mesh);
     }
 
+size_t EstimateRangeTreeBytes(PolyfaceIndexedHeapRangeTree& tree)
+    {
+    // One read index per facet, and a binary heap of ranges with two endpoints and a child index.
+    size_t const leaves = tree.GetNumRanges();
+    size_t const nodes = leaves == 0 ? 0 : 2 * leaves - 1;
+    return sizeof(tree) + leaves * sizeof(size_t) + nodes * (sizeof(DRange3d) + 3 * sizeof(size_t));
+    }
+
 PolyfaceIndexedHeapRangeTreePtr PreparedGeometry::BuildRangeTree(PolyfaceHeaderR mesh) const
     {
     auto tree = PolyfaceIndexedHeapRangeTree::CreateForPolyface(mesh, true, true, true);
     if (tree.IsValid() && m_pendingCacheBytes)
-        {
-        // One read index per facet, and a binary heap of ranges with two endpoints and a child index.
-        size_t const leaves = tree->GetNumRanges();
-        size_t const nodes = leaves == 0 ? 0 : 2 * leaves - 1;
-        *m_pendingCacheBytes += sizeof(*tree) + leaves * sizeof(size_t) + nodes * (sizeof(DRange3d) + 3 * sizeof(size_t));
-        }
+        *m_pendingCacheBytes += EstimateRangeTreeBytes(*tree);
     return tree;
     }
 

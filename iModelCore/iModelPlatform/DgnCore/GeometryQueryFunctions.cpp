@@ -124,20 +124,26 @@ public:
         m_totalBytes += weight;
         }
 
-    void ChargeGrowth(PreparedGeometry& prepared)
+    void UpdateWeight(PreparedGeometry& prepared)
         {
+        size_t const generalBytes = prepared.GetGeneral3dCacheBytes();
+        size_t const growth = *prepared.m_pendingCacheBytes;
+        if (growth == 0 && generalBytes == prepared.m_chargedGeneral3dBytes)
+            return;
         auto it = std::find_if(m_lru.begin(), m_lru.end(), [&](auto const& node) {return node.m_prepared.get() == &prepared;});
         if (it == m_lru.end())
             return;
-        size_t const growth = *prepared.m_pendingCacheBytes;
-        if (growth > kMaxTotalBytes - it->m_weight)
+        size_t const retained = it->m_weight - prepared.m_chargedGeneral3dBytes;
+        if (growth > kMaxTotalBytes - retained || generalBytes > kMaxTotalBytes - retained - growth)
             {
             Evict(it);
             return;
             }
         prepared.m_pendingCacheBytes = 0;
-        it->m_weight += growth;
-        m_totalBytes += growth;
+        prepared.m_chargedGeneral3dBytes = generalBytes;
+        m_totalBytes -= it->m_weight;
+        it->m_weight = retained + growth + generalBytes;
+        m_totalBytes += it->m_weight;
         while (m_totalBytes > kMaxTotalBytes)
             Evict(std::prev(m_lru.end()));
         }
@@ -360,8 +366,8 @@ struct PreparedArgGuard : NonCopyableClass
 
     ~PreparedArgGuard()
         {
-        if (m_shared && m_shared->m_pendingCacheBytes.value_or(0) != 0)
-            GetThreadPreparedGeometryCache().ChargeGrowth(*m_shared);
+        if (m_shared && m_shared->m_pendingCacheBytes)
+            GetThreadPreparedGeometryCache().UpdateWeight(*m_shared);
         if (m_offerAuxData && m_shared != nullptr)
             m_ctx.SetAuxData(m_argIndex, new SharedPreparedGeometry(m_shared), &DestroySharedPreparedGeometry);
         }
@@ -1527,6 +1533,123 @@ struct Func_iModel_solid_dwithin final : ScalarFunction
         }
 };
 
+struct Func_iModel_3d_intersects final : ScalarFunction
+{
+    Func_iModel_3d_intersects() : ScalarFunction("iModel_3d_intersects", 3, DbValueType::IntegerVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull() || args[2].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        double chordTol = 0.0;
+        if (!TryGetFiniteDouble(args[2], chordTol, "chordTolerance", err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+        PreparedArgGuard a(ctx, 0), b(ctx, 1);
+        if (!a.Load(args[0], err) || !b.Load(args[1], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        bool intersects = false;
+        if (!NativeGeneral3dIntersects(*a.Get(), *b.Get(), chordTol, intersects, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultInt(intersects ? 1 : 0);
+        }
+};
+
+struct Func_iModel_3d_distance final : ScalarFunction
+{
+    Func_iModel_3d_distance() : ScalarFunction("iModel_3d_distance", 3, DbValueType::FloatVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull() || args[2].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        double chordTol = 0.0;
+        if (!TryGetFiniteDouble(args[2], chordTol, "chordTolerance", err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+        PreparedArgGuard a(ctx, 0), b(ctx, 1);
+        if (!a.Load(args[0], err) || !b.Load(args[1], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        std::optional<double> dist;
+        if (!NativeGeneral3dDistance(*a.Get(), *b.Get(), chordTol, -1.0, dist, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        if (!dist.has_value())
+            ctx.SetResultNull();
+        else
+            ctx.SetResultDouble(*dist);
+        }
+};
+
+struct Func_iModel_3d_dwithin final : ScalarFunction
+{
+    Func_iModel_3d_dwithin() : ScalarFunction("iModel_3d_dwithin", 4, DbValueType::IntegerVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull() || args[2].IsNull() || args[3].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        double maxDist = 0.0;
+        if (!TryGetFiniteDouble(args[2], maxDist, "clearance", err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+        double chordTol = 0.0;
+        if (!TryGetFiniteDouble(args[3], chordTol, "chordTolerance", err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+        PreparedArgGuard a(ctx, 0), b(ctx, 1);
+        if (!a.Load(args[0], err) || !b.Load(args[1], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        bool result = false;
+        if (!NativeGeneral3dDWithin(*a.Get(), *b.Get(), maxDist, chordTol, result, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultInt(result ? 1 : 0);
+        }
+};
+
 struct Func_iModel_is_ogc final : ScalarFunction
 {
     Func_iModel_is_ogc() : ScalarFunction("iModel_is_ogc", 1, DbValueType::IntegerVal) {}
@@ -1785,6 +1908,9 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"iModel_solid_intersects","function", "(geomA, geomB)",                             "Strict occupied-solid intersection including touching and containment.", "exact", "experimental"},
         {"iModel_solid_distance",  "function", "(geomA, geomB)",                             "Strict occupied-solid distance (0 when overlapping, touching, or contained).", "exact", "experimental"},
         {"iModel_solid_dwithin",   "function", "(geomA, geomB, clearance)",                  "Strict occupied-solid clearance check (solid distance <= clearance).", "exact", "experimental"},
+        {"iModel_3d_intersects",   "function", "(geomA, geomB, chordTolerance)",             "Mixed-geometry 3D intersection (closed solids, open surfaces/meshes, and curves) with explicit chordTolerance.", "explicit_tolerance", "experimental"},
+        {"iModel_3d_distance",     "function", "(geomA, geomB, chordTolerance)",             "Mixed-geometry 3D distance across closed solids, open surfaces/meshes, and curves with explicit chordTolerance (NULL if empty or non-mathematical).", "explicit_tolerance", "experimental"},
+        {"iModel_3d_dwithin",      "function", "(geomA, geomB, clearance, chordTolerance)",  "Mixed-geometry 3D clearance check (3D distance <= clearance) with explicit chordTolerance.", "explicit_tolerance", "experimental"},
 
         // R-tree Match Functions
         {"iModel_spatial_overlap_aabb_xy", "rtree_match", "(bbox)", "XY-only R-tree broad-phase overlap ignoring Z.", "conservative_broad_phase", "experimental"},
@@ -1841,6 +1967,9 @@ void RegisterGeometryQueryExtensions(BeSQLite::EC::ECDbR db)
         new Func_iModel_solid_intersects(),
         new Func_iModel_solid_distance(),
         new Func_iModel_solid_dwithin(),
+        new Func_iModel_3d_intersects(),
+        new Func_iModel_3d_distance(),
+        new Func_iModel_3d_dwithin(),
         };
 
     static RTreeMatchFunction* s_matchFuncs[] =
