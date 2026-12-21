@@ -52,6 +52,7 @@
 #include <DgnPlatform/NullContext.h>
 #include <DgnPlatform/RenderMaterial.h>
 #include <DgnPlatform/SimplifyGraphic.h>
+#include <DgnPlatform/SMLibBRepUtil.h>
 #include <DgnPlatform/VecMath.h>
 #include <DgnPlatform/WebMercator.h>
 #include <DgnPlatform/EntityIdsChangeGroup.h>

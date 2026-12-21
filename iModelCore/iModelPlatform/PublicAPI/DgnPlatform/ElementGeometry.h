@@ -84,6 +84,7 @@ public:
         BRepEntity          = 6,
         TextString          = 7,
         Image               = 8,
+        SMLibBRepEntity     = 9,
     };
 
 protected:
@@ -98,6 +99,7 @@ protected:
     GeometricPrimitive(IBRepEntityPtr const& source);
     GeometricPrimitive(TextStringPtr const& source);
     GeometricPrimitive(ImageGraphicPtr const& source);
+    GeometricPrimitive(SMLibBRepEntityPtr const& source);
 
 public:
     DGNPLATFORM_EXPORT GeometryType GetGeometryType() const;
@@ -122,6 +124,7 @@ public:
     DGNPLATFORM_EXPORT IBRepEntityPtr GetAsIBRepEntity() const;
     DGNPLATFORM_EXPORT TextStringPtr GetAsTextString() const;
     DGNPLATFORM_EXPORT ImageGraphicPtr GetAsImage() const;
+    DGNPLATFORM_EXPORT SMLibBRepEntityPtr GetAsSMLibBRepEntity() const;
 
     DGNPLATFORM_EXPORT void AddToGraphic(Render::GraphicBuilderR) const; // Convenience method - treats as 3d geometry.
     DGNPLATFORM_EXPORT bool GetLocalCoordinateFrame(TransformR localToWorld) const;
@@ -146,6 +149,7 @@ public:
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(IBRepEntityCR source);       //!< Create a GeometricPrimitive from a clone of source
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(TextStringCR source);        //!< Create a GeometricPrimitive from a clone of source
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(ImageGraphicCR source);      //!< Create a GeometricPrimitive from a clone of source
+    DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(SMLibBRepEntityCR source);   //!< Create a GeometricPrimitive from a clone of source
 
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(ICurvePrimitivePtr const& source);   //!< Create a GeometricPrimitive using source directly
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(CurveVectorPtr const& source);       //!< Create a GeometricPrimitive using source directly
@@ -155,6 +159,7 @@ public:
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(IBRepEntityPtr const& source);       //!< Create a GeometricPrimitive using source directly
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(TextStringPtr const& source);        //!< Create a GeometricPrimitive using source directly
     DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(ImageGraphicPtr const& source);      //!< Create a GeometricPrimitive using source directly
+    DGNPLATFORM_EXPORT static GeometricPrimitivePtr Create(SMLibBRepEntityPtr const& source);   //!< Create a GeometricPrimitive using source directly
 
 }; // GeometricPrimitive
 
@@ -197,6 +202,7 @@ struct GeometryStreamIO
         BRepPolyfaceDeprecated  = 26,   //!< Polyface from Parasolid solid or sheet body (Parasolid now supported on all required platforms)
         BRepCurveVecDeprecated  = 27,   //!< CurveVector from Parasolid wire or planar sheet body (Parasolid now supported on all required platforms)
         Image                   = 28,   //!< Small single-tile raster image
+        SMLibBRep               = 30,   //!< SMLib body (uses same flatbuffer table as ParasolidBRep)
     };
 
     enum class BRepOp : uint32_t
@@ -284,8 +290,10 @@ struct GeometryStreamIO
         DGNPLATFORM_EXPORT void Append(Render::GeometryParamsCR, bool ignoreSubCategory, bool is3d); // Adds multiple op-codes...
         DGNPLATFORM_EXPORT void Append(TextStringCR);
         DGNPLATFORM_EXPORT void Append(ImageGraphicCR);
+        DGNPLATFORM_EXPORT void Append(SMLibBRepEntityCR);
 
         void AppendNonBRepRepresentation(IBRepEntityCR, IFacetOptionsCP facetOptIn = nullptr);
+        void AppendNonBRepRepresentation(SMLibBRepEntityCR, IFacetOptionsCP facetOptIn = nullptr);
         bool AppendNonBRepRepresentation(Operation const& egOp, IFacetOptionsCP facetOptIn = nullptr);
     };
 
@@ -304,6 +312,9 @@ struct GeometryStreamIO
         // Instantiate BRep from flatbuffer representation.
         DGNPLATFORM_EXPORT static IBRepEntityPtr ReadBRepEntity(uint8_t const* data, size_t dataSize);
 
+        // Instantiate SMLib BRep from flatbuffer representation.
+        DGNPLATFORM_EXPORT static SMLibBRepEntityPtr ReadSMLibBRepEntity(uint8_t const* data, size_t dataSize);
+
         bool Get(Operation const&, DPoint2dCP&, int& nPts, int8_t& boundary) const;
         bool Get(Operation const&, DPoint3dCP&, int& nPts, int8_t& boundary) const;
         bool Get(Operation const&, DEllipse3dR, int8_t& boundary) const;
@@ -313,6 +324,7 @@ struct GeometryStreamIO
         bool Get(Operation const&, ISolidPrimitivePtr&, bool applyValidation = false) const;
         bool Get(Operation const&, MSBsplineSurfacePtr&, bool applyValidation = false) const;
         DGNPLATFORM_EXPORT bool Get(Operation const&, IBRepEntityPtr&) const;
+        DGNPLATFORM_EXPORT bool Get(Operation const&, SMLibBRepEntityPtr&) const;
         DGNPLATFORM_EXPORT bool Get(Operation const&, GeometricPrimitivePtr&, bool applyValidation = false) const;
         DGNPLATFORM_EXPORT bool Get(Operation const&, DgnGeometryPartId&, TransformR) const;
         DGNPLATFORM_EXPORT bool Get(Operation const&, Render::GeometryParamsR) const; // Updated by multiple op-codes, true if changed
@@ -464,6 +476,7 @@ struct GeometryCollection
             BRepEntity          = 7,  //!< BRepEntity
             TextString          = 8,  //!< TextString
             Image               = 9, //!< ImageGraphic
+            SMLibBRepEntity     = 10, //!< SMLibBRepEntity
         };
 
     private:
@@ -769,6 +782,10 @@ public:
     //! Append a IBRepEntity to builder in either local or world coordinates.
     //! @note Only valid with 3d builder.
     DGNPLATFORM_EXPORT bool Append(IBRepEntityCR, CoordSystem coord = CoordSystem::Local);
+
+    //! Append a SMLibBRepEntity to builder in either local or world coordinates.
+    //! @note Only valid with 3d builder.
+    DGNPLATFORM_EXPORT bool Append(SMLibBRepEntityCR, CoordSystem coord = CoordSystem::Local);
 
     //! Append a IGeometry to builder in either local or world coordinates.
     DGNPLATFORM_EXPORT bool Append(IGeometryCR, CoordSystem coord = CoordSystem::Local);
