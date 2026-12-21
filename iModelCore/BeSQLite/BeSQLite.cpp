@@ -819,11 +819,14 @@ BeGuid   Db::GetDbGuid() const {return m_dbFile->m_dbGuid;}
 int32_t  Db::GetCurrentSavepointDepth() const {return (int32_t) m_dbFile->m_txns.size();}
 Utf8String Db::GetLastError(DbResult* lastResult) const {return IsDbOpen() ? m_dbFile->GetLastError(lastResult) : "Not opened";}
 void Db::Interrupt() const {return sqlite3_interrupt(GetSqlDb());}
+bool Db::IsInterrupted() const {return IsDbOpen() && sqlite3_is_interrupted(GetSqlDb()) != 0;}
 
 int64_t  Db::GetLastInsertRowId() const {return sqlite3_last_insert_rowid(GetSqlDb());}
 int      Db::GetModifiedRowCount() const {return sqlite3_changes(GetSqlDb());}
 int      Db::GetTotalModifiedRowCount() const { return sqlite3_total_changes(GetSqlDb()); }
 int64_t  Db::GetTotalModifiedRowCount64() const { return sqlite3_total_changes64(GetSqlDb()); }
+uint64_t Db::GetLocalMutationEpoch() const { return m_dbFile ? m_dbFile->GetLocalMutationEpoch() : 0; }
+void     Db::BumpLocalMutationEpoch() const { if (m_dbFile) m_dbFile->BumpLocalMutationEpoch(); }
 void     SnappyFromBlob::Finish() {m_blobIO.Close();}
 
 Utf8String ProfileVersion::ToJson() const { return ToString("{\"major\":%" PRIu16 ",\"minor\":%" PRIu16 ",\"sub1\":%" PRIu16 ",\"sub2\":%" PRIu16 "}"); }
@@ -1721,6 +1724,7 @@ void DbFile::DeactivateSavepoints(DbTxnIter pos, bool isCommit) {
         (*it)->_OnDeactivate(isCommit);
 
     m_txns.erase(pos, m_txns.end());
+    BumpLocalMutationEpoch();
 }
 
 /*---------------------------------------------------------------------------------**//**
@@ -4127,6 +4131,13 @@ void DbFunction::Context::SetResultText(Utf8CP val, int length, CopyData doCopy)
 void DbFunction::Context::SetResultZeroblob(int length){sqlite3_result_zeroblob((sqlite3_context*)this, length);}
 void DbFunction::Context::SetResultValue(DbValue val){sqlite3_result_value((sqlite3_context*)this, val.GetSqlValueP());}
 void* DbFunction::Context::GetAggregateContext(int nBytes) {return sqlite3_aggregate_context((sqlite3_context*)this, nBytes);}
+void* DbFunction::Context::GetAuxData(int argIndex) const {return sqlite3_get_auxdata((sqlite3_context*)this, argIndex);}
+void DbFunction::Context::SetAuxData(int argIndex, void* data, void(*destroy)(void*)) {sqlite3_set_auxdata((sqlite3_context*)this, argIndex, data, destroy);}
+bool DbFunction::Context::IsInterrupted() const
+    {
+    sqlite3* db = sqlite3_context_db_handle((sqlite3_context*)this);
+    return db != nullptr && sqlite3_is_interrupted(db) != 0;
+    }
 
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod

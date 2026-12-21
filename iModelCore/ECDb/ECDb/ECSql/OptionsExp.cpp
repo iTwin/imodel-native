@@ -132,6 +132,39 @@ void OptionExp::_ToECSql(ECSqlRenderContext& ctx) const
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+namespace {
+OptionExp const* FindOptionInSelectStatement(SelectStatementExp const& selectStmt, Utf8CP optionName, bool unwrapSingleSubquery) {
+    OptionExp const* opt = nullptr;
+    for (SelectStatementExp const* cur = &selectStmt; cur != nullptr; cur = cur->IsCompound() ? cur->GetRhsStatement() : nullptr) {
+        SingleSelectStatementExp const& singleSelect = cur->GetFirstStatement();
+        if (OptionsExp const* options = singleSelect.GetOptions()) {
+            if (options->TryGetOption(opt, optionName))
+                return opt;
+        }
+    }
+
+    if (unwrapSingleSubquery && !selectStmt.IsCompound()) {
+        SingleSelectStatementExp const& singleSelect = selectStmt.GetFirstStatement();
+        if (singleSelect.GetOptions() == nullptr) {
+            if (FromExp const* fromExp = singleSelect.GetFrom()) {
+                if (fromExp->GetChildrenCount() == 1) {
+                    ExpCP child = fromExp->GetChildren().Get<Exp>(0);
+                    if (child != nullptr && child->GetType() == Exp::Type::SubqueryRef) {
+                        SubqueryRefExp const* subqueryRef = child->GetAsCP<SubqueryRefExp>();
+                        if (SubqueryExp const* subquery = subqueryRef->GetSubquery()) {
+                            if (SelectStatementExp const* innerSelect = subquery->GetQuery<SelectStatementExp>())
+                                return FindOptionInSelectStatement(*innerSelect, optionName, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return nullptr;
+}
+}
+
 OptionExp const* OptionsExp::FindLocalOrInheritedOption(Utf8CP optionName, ExpCR exp) {
     OptionExp const* opt;
     ExpCP cur = exp.GetType() == Exp::Type::SingleSelect ? &exp : exp.FindParent(Exp::Type::SingleSelect);
@@ -143,6 +176,21 @@ OptionExp const* OptionsExp::FindLocalOrInheritedOption(Utf8CP optionName, ExpCR
             }
         }
         cur = cur->FindParent(Exp::Type::SingleSelect);
+    }
+
+    // CTE definitions inherit statement-level ECSQLOPTIONS from their enclosing WITH query's main SELECT
+    // (including when wrapped in ConcurrentQuery's `select * from (...) limit ... offset ...` subquery)
+    // when not overridden locally inside the CTE block.
+    ExpCP cteBlock = exp.GetType() == Exp::Type::CommonTableBlock ? &exp : exp.FindParent(Exp::Type::CommonTableBlock);
+    while (cteBlock != nullptr) {
+        ExpCP cteExp = cteBlock->GetParent();
+        if (cteExp != nullptr && cteExp->GetType() == Exp::Type::CommonTable) {
+            if (SelectStatementExp const* mainQuery = cteExp->GetAsCP<CommonTableExp>()->GetQuery()) {
+                if (OptionExp const* inherited = FindOptionInSelectStatement(*mainQuery, optionName, true))
+                    return inherited;
+            }
+        }
+        cteBlock = cteExp != nullptr ? cteExp->FindParent(Exp::Type::CommonTableBlock) : nullptr;
     }
     return nullptr;
 }
