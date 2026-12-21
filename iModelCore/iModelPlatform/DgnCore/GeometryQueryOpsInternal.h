@@ -48,7 +48,7 @@ bool FacetBRepAtLocalOrigin(IBRepEntityR, DRange3dCR, IFacetOptionsCR, bool atte
 Transform ComputeBRepTotalTransform(ResolvedEntryRef const&);
 bool RestoreBRepForEntry(ResolvedEntryRef const&, IBRepEntityPtr&, Utf8StringR err);
 
-bool HasTransverseIntersectionSegment(bvector<DSegment3dSizeSize> const&);
+bool HasTransverseIntersectionSegment(bvector<DSegment3dSizeSize> const&, DSegment3d* witness = nullptr);
 bool CollectConnectedShellRepresentatives(PolyfaceQueryCR, bvector<DPoint3d>& outReps, InterruptCheck const&, Utf8StringR err);
 bool IsPointStrictlyInsideClosedMesh(DPoint3dCR, PolyfaceQueryCR, PolyfaceIndexedHeapRangeTree*, bool& outInside, InterruptCheck const&, Utf8StringR err);
 

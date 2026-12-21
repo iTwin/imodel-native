@@ -4327,6 +4327,24 @@ CSGeodeticTransformDef const* geodeticTransform
 +---------------+---------------+---------------+---------------+---------------+------*/
 DgnGCS::DgnGCS
 (
+CSParameters&   csParameters,
+double          paperScale,
+int32_t         coordSysId,
+DPoint3dCR      globalOrigin,
+bool            datumOrEllipsoidFromUserLibrary,
+CSGeodeticTransformDef const* geodeticTransform
+) : BaseGCS (csParameters, coordSysId, geodeticTransform)
+    {
+    m_paperScaleFromType66 = paperScale;
+    m_uorsPerBaseUnit = 1.0;
+    m_globalOrigin = globalOrigin;
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+DgnGCS::DgnGCS
+(
 BaseGCSCP       baseGCS,
 DgnDbR     modelRef
 ) : BaseGCS (*baseGCS)
@@ -5151,6 +5169,14 @@ DgnDbR          cache
 +---------------+---------------+---------------+---------------+---------------+------*/
 DgnGCSP DgnGCS::DecodeType66(short const* type66AppData, DgnDbR cache, bool* missingDictionaryEntry)
     {
+    return DecodeType66WithOrigin(type66AppData, cache.GeoLocation().GetGlobalOrigin(), missingDictionaryEntry);
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+DgnGCSP DgnGCS::DecodeType66WithOrigin(short const* type66AppData, DPoint3dCR globalOrigin, bool* missingDictionaryEntry)
+    {
     if (nullptr != missingDictionaryEntry)
         *missingDictionaryEntry = false;
     // extract the parameters from the type 66.
@@ -5273,14 +5299,14 @@ DgnGCSP DgnGCS::DecodeType66(short const* type66AppData, DgnDbR cache, bool* mis
     if (SOURCELIB_USER == extracted.dtmOrElpsdFromUserLib && ConvertType_GENGRID == (WGS84ConvertCode) extracted.to84_via && gridFileDefinition.GetFormat() != GridFileFormat::FORMAT_NONE)
         {
         GeodeticTransform* transform = GeodeticTransform::CreateGeodeticTransform(gridFileDefinition);
-        mstnGCS = new DgnGCS (*csParameters, paperScale, extracted.coordsys, cache, SOURCELIB_USER == extracted.dtmOrElpsdFromUserLib, transform->GetCSGeodeticTransformDef());
+        mstnGCS = new DgnGCS (*csParameters, paperScale, extracted.coordsys, globalOrigin, SOURCELIB_USER == extracted.dtmOrElpsdFromUserLib, transform->GetCSGeodeticTransformDef());
         if (nullptr != transform)
             transform->Destroy();
         }
     else
         {
         // from the parameters, construct a new DgnGCS .
-        mstnGCS = new DgnGCS (*csParameters, paperScale, extracted.coordsys, cache, SOURCELIB_USER == extracted.dtmOrElpsdFromUserLib);
+        mstnGCS = new DgnGCS (*csParameters, paperScale, extracted.coordsys, globalOrigin, SOURCELIB_USER == extracted.dtmOrElpsdFromUserLib);
         }
 
     // if the VerticalDatumValid is set correctly, extract VerticalDatum code.
@@ -5500,6 +5526,153 @@ DgnGCSP         DgnGCS::FromProject(DgnDbR project)
 
     project.AddAppData(DgnGCSAppData::GetKey(), new DgnGCSAppData(*gcs));
     return gcs.get();
+    }
+
+DgnGCSPtr DgnGCS::FromDbReadOnly(BeSQLite::DbR db, Utf8StringR err)
+    {
+    if (auto* dgnDb = dynamic_cast<DgnDb*>(&db))
+        {
+        DgnGCSP gcs = dgnDb->GeoLocation().GetDgnGCS();
+        if (gcs == nullptr || !gcs->IsValid())
+            {
+            err = "ST_Transform: iModel does not define a valid Geographic Coordinate System (GCS).";
+            return nullptr;
+            }
+        return DgnGCSPtr(gcs);
+        }
+
+    // Standalone read-only ECDb (e.g. ConcurrentQuery worker): read CRS & global origin directly from be_Prop.
+    T_HOST.GetGeoCoordinationAdmin()._GetServices();
+
+    DPoint3d globalOrigin = DPoint3d::FromZero();
+    Utf8String unitsJson;
+    if (BeSQLite::BE_SQLITE_ROW == db.QueryProperty(unitsJson, DgnProjectProperty::Units()) && !unitsJson.empty())
+        {
+        BeJsDocument unitsDoc;
+        unitsDoc.Parse(unitsJson);
+        if (!unitsDoc.hasParseError() && unitsDoc.isMember("globalOrigin"))
+            BeJsGeomUtils::DPoint3dFromJson(globalOrigin, unitsDoc["globalOrigin"]);
+        }
+
+    auto binaryProp = DgnProjectProperty::DgnGCS();
+    auto horizontalProp = DgnProjectProperty::DgnGCSHorizontalCRS();
+    auto verticalProp = DgnProjectProperty::DgnGCSVerticalCRS();
+    BeSQLite::Statement stmt;
+    if (BeSQLite::BE_SQLITE_OK != stmt.Prepare(db, "SELECT Name,StrData,coalesce(nullif(RawSize,0),length(Data)) FROM " BEDB_TABLE_Property
+            " WHERE Namespace=? AND Id=0 AND SubId=0 AND Name IN (?,?,?)") ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(1, binaryProp.GetNamespace(), BeSQLite::Statement::MakeCopy::No) ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(2, binaryProp.GetName(), BeSQLite::Statement::MakeCopy::No) ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(3, horizontalProp.GetName(), BeSQLite::Statement::MakeCopy::No) ||
+        BeSQLite::BE_SQLITE_OK != stmt.BindText(4, verticalProp.GetName(), BeSQLite::Statement::MakeCopy::No))
+        {
+        err = "ST_Transform: failed to query iModel GCS properties.";
+        return nullptr;
+        }
+
+    bvector<Byte> blob;
+    BeJsDocument horizontal, vertical;
+    BeSQLite::DbResult rc;
+    while (BeSQLite::BE_SQLITE_ROW == (rc = stmt.Step()))
+        {
+        Utf8CP name = stmt.GetValueText(0);
+        if (0 == strcmp(name, binaryProp.GetName()))
+            {
+            auto size = stmt.GetValueInt64(2);
+            if (size <= 0 || size > UINT32_MAX)
+                {
+                err = "ST_Transform: invalid DgnGCS blob size.";
+                return nullptr;
+                }
+            blob.resize(static_cast<uint32_t>(size));
+            if (BeSQLite::BE_SQLITE_ROW != db.QueryProperty(blob.data(), static_cast<uint32_t>(size), binaryProp))
+                {
+                err = "ST_Transform: failed to read DgnGCS blob.";
+                return nullptr;
+                }
+            }
+        else
+            {
+            bool const isHorizontal = (0 == strcmp(name, horizontalProp.GetName()));
+            auto& doc = isHorizontal ? horizontal : vertical;
+            Utf8CP crsKey = isHorizontal ? "horizontalCRS" : "verticalCRS";
+            Utf8CP json = stmt.GetValueText(1);
+            if (json)
+                doc.Parse(json);
+            if (doc.hasParseError() || !doc.isObject() || !doc[crsKey].isObject() || !doc["type66Hash"].isString())
+                {
+                err.Sprintf("ST_Transform: invalid %s property.", name);
+                return nullptr;
+                }
+            }
+        }
+    if (BeSQLite::BE_SQLITE_DONE != rc)
+        {
+        err = "ST_Transform: failed reading iModel GCS properties.";
+        return nullptr;
+        }
+
+    Utf8String hash;
+    if (!blob.empty() && (!horizontal.isNull() || !vertical.isNull()))
+        hash = MD5()(blob.data(), blob.size());
+    bool const useHorizontal = !horizontal.isNull() && hash.Equals(horizontal["type66Hash"].asString());
+    bool const useVertical = !vertical.isNull() && hash.Equals(vertical["type66Hash"].asString());
+
+    if (!blob.empty() && (!useHorizontal || !useVertical) &&
+        (blob.size() < sizeof(short) + sizeof(GeoCoordType66) || blob.size() < s_projectionParamsOffsetInShorts * sizeof(short) + sizeof(ProjectionParams)))
+        {
+        err = "ST_Transform: truncated DgnGCS blob.";
+        return nullptr;
+        }
+
+    DgnGCSPtr gcs;
+    Utf8String errorMessage;
+    if (useHorizontal)
+        {
+        if (horizontal.hasMember("verticalCRS"))
+            {
+            err = "ST_Transform: unexpected verticalCRS in DgnGCSHorizontalCRS property.";
+            return nullptr;
+            }
+        gcs = new DgnGCS();
+        BeJsConst definition = horizontal["horizontalCRS"];
+        if (SUCCESS != gcs->FromHorizontalJsonWithLookupPolicy(definition, errorMessage, !definition.hasMember("projection")) ||
+            (!horizontal["additionalTransform"].isNull() && SUCCESS != gcs->FromLocalTransformerJson(horizontal["additionalTransform"], errorMessage)))
+            {
+            err.Sprintf("ST_Transform: invalid horizontal CRS in iModel (%s).", errorMessage.c_str());
+            return nullptr;
+            }
+        if (horizontal.hasMember("paperScale") && horizontal["paperScale"].isNumeric())
+            gcs->m_paperScaleFromType66 = horizontal["paperScale"].asDouble();
+        if (!useVertical && !blob.empty())
+            {
+            GeoCoordType66 header;
+            if (SUCCESS == CoordinateSystemDgnFormatter::ExtractHeader(header, reinterpret_cast<short const*>(blob.data())))
+                {
+                auto code = GEOCOORD66_VerticalDatumValid == header.verticalDatumValid ? static_cast<VertDatumCode>(header.verticalDatum) : vdcFromDatum;
+                gcs->SetVerticalDatumCode(code);
+                }
+            }
+        }
+    else if (!blob.empty())
+        {
+        bool missingDictionaryEntry = false;
+        gcs = DecodeType66WithOrigin(reinterpret_cast<short const*>(blob.data()), globalOrigin, &missingDictionaryEntry);
+        }
+
+    if (gcs.IsNull() || !gcs->IsValid())
+        {
+        err = "ST_Transform: iModel does not define a valid Geographic Coordinate System (GCS).";
+        return nullptr;
+        }
+    if (useVertical && SUCCESS != gcs->FromVerticalJson(vertical["verticalCRS"], errorMessage))
+        {
+        err.Sprintf("ST_Transform: invalid vertical CRS in iModel (%s).", errorMessage.c_str());
+        return nullptr;
+        }
+
+    gcs->m_globalOrigin = globalOrigin;
+    gcs->SetReprojectElevation(true);
+    return gcs;
     }
 
 void DgnGCS::InvalidateCache(DgnDbR project)

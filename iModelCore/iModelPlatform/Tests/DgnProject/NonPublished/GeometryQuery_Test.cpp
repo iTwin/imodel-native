@@ -209,7 +209,7 @@ TEST_F(GeometryQueryTests, ExperimentalGate)
     ASSERT_EQ(ECSqlStatus::Success, tvfStmt.Prepare(*m_db,
         "SELECT COUNT(*) FROM GeomVLib.Capabilities('tvf') ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES"));
     ASSERT_EQ(BE_SQLITE_ROW, tvfStmt.Step());
-    EXPECT_EQ(6, tvfStmt.GetValueInt(0));
+    EXPECT_EQ(9, tvfStmt.GetValueInt(0));
     }
     }
 
@@ -508,6 +508,44 @@ TEST_F(GeometryQueryTests, StrictNativeSolidsAndExplicitConversions)
         EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step()) << predicate;
         EXPECT_TRUE(m_db->GetLastError().ContainsI("lossless OGC")) << m_db->GetLastError().c_str();
         }
+
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_contains(a.Geometry,b.Geometry), iModel_3d_within(b.Geometry,a.Geometry), "
+        "iModel_3d_contains(b.Geometry,a.Geometry), iModel_3d_penetration_depth(a.Geometry,b.Geometry), "
+        "iModel_3d_penetration_depth(a.Geometry,c.Geometry), iModel_3d_penetration_depth(a.Geometry,d.Geometry), "
+        "ST_3DLength(iModel_3d_closest_points(a.Geometry,d.Geometry)), "
+        "ST_3DLength(iModel_3d_closest_points(a.Geometry,b.Geometry)), iModel_3d_contains(a.Geometry,a.Geometry) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b, "
+        "GeomVLib.ElementGeometry(?) c, GeomVLib.ElementGeometry(?) d"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, boxA));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(2, boxInside));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(3, boxTouching));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(4, boxSeparated));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step()) << m_db->GetLastError().c_str();
+    for (int i = 0; i < 9; ++i)
+        ASSERT_FALSE(stmt.IsValueNull(i));
+    EXPECT_EQ(1, stmt.GetValueInt(0));
+    EXPECT_EQ(1, stmt.GetValueInt(1));
+    EXPECT_EQ(0, stmt.GetValueInt(2));
+    EXPECT_NEAR(1.5, stmt.GetValueDouble(3), 1e-9);
+    EXPECT_EQ(0.0, stmt.GetValueDouble(4));
+    EXPECT_EQ(0.0, stmt.GetValueDouble(5));
+    EXPECT_NEAR(1.5, stmt.GetValueDouble(6), 1e-9);
+    EXPECT_EQ(0.0, stmt.GetValueDouble(7));
+    EXPECT_EQ(1, stmt.GetValueInt(8));
+    }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_penetration_depth(a.Geometry,b.Geometry) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, boxA));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(2, openMesh));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    EXPECT_TRUE(m_db->GetLastError().ContainsI("closed"));
+    }
 
     // Volume, surface area, is_solid, containment, touching, separation.
     {
@@ -1233,6 +1271,16 @@ TEST_F(GeometryQueryTests, Coplanar3dDistanceLinePiercingAndMultiShellContainmen
     EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-5);
     EXPECT_EQ(1, stmt.GetValueInt(3));
     }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_contains(a.Geometry, m.Geometry) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) m"));
+    stmt.BindId(1, boxA);
+    stmt.BindId(2, multiShellId);
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    EXPECT_TRUE(m_db->GetLastError().ContainsI("non-convex")) << m_db->GetLastError().c_str();
+    }
     }
 
 //---------------------------------------------------------------------------------------
@@ -1413,6 +1461,23 @@ TEST_F(GeometryQueryTests, SurfaceAreaBsplineUnionRegionLinearizeAndToleranceGua
     EXPECT_NEAR(24.0, stmt.GetValueDouble(5), 1e-4);
     }
 
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_penetration_depth(a.Geometry, a.Geometry), "
+        "       iModel_3d_penetration_depth(a.Geometry, b.Geometry), "
+        "       ST_3DLength(iModel_3d_closest_points(a.Geometry, b.Geometry)) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b"));
+    stmt.BindId(1, scaledPartHostId);
+    stmt.BindId(2, mirroredBoxId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step()) << m_db->GetLastError().c_str();
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(0), 1e-9);
+    ASSERT_FALSE(stmt.IsValueNull(1));
+    ASSERT_FALSE(stmt.IsValueNull(2));
+    EXPECT_EQ(0.0, stmt.GetValueDouble(1));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-9);
+    }
+
     // The smaller triangle is transformed into the scaled box's frame in either argument order.
     {
     ECSqlStatement stmt;
@@ -1519,7 +1584,7 @@ TEST_F(GeometryQueryTests, RTreeMatchVTabConstraintAndParserHardening)
     ASSERT_EQ(ECSqlStatus::Success, capJoin.Prepare(*m_db,
         "SELECT COUNT(*) FROM (SELECT 'tvf' AS k FROM BisCore.Subject LIMIT 1) p, GeomVLib.Capabilities(p.k) c"));
     ASSERT_EQ(BE_SQLITE_ROW, capJoin.Step());
-    EXPECT_EQ(6, capJoin.GetValueInt(0));
+    EXPECT_EQ(9, capJoin.GetValueInt(0));
     }
 
     // 3. Strict WKT number grammar, strict FrameId parsing, and hostile WKB/IMGQ blob rejection.
@@ -3106,3 +3171,898 @@ TEST_F(GeometryQueryTests, MixedGeneral3dDistanceFunctions)
     EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
     }
     }
+
+//---------------------------------------------------------------------------------------
+// P1: ST_Centroid (2D OGC centroid: polygon area, holes, line length, points, empty,
+// frame/SRID preservation, strict rejection of non-OGC solids).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, STCentroid2d)
+    {
+    SetupSeedProject();
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+    DgnElementId boxId = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(1, 1, 1), DPoint3d::From(2, 2, 2));
+    ASSERT_TRUE(boxId.IsValid());
+    m_db->SaveChanges();
+
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // Basic polygon, polygon with asymmetric hole, multipolygon area weighting,
+    // linestring length weighting, multipoint average, mixed GeometryCollection (highest dim wins).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Distance(ST_Centroid(ST_GeomFromText('POLYGON((0 0, 4 0, 4 2, 0 2, 0 0))')), ST_GeomFromText('POINT(2 1)')),"
+        "       ST_Distance(ST_Centroid(ST_GeomFromText('POLYGON((0 0, 4 0, 4 4, 0 4, 0 0), (0 0, 2 0, 2 4, 0 4, 0 0))')), ST_GeomFromText('POINT(3 2)')),"
+        "       ST_Distance(ST_Centroid(ST_GeomFromText('LINESTRING(0 0, 2 0, 2 6)')), ST_GeomFromText('POINT(1.75 2.25)')),"
+        "       ST_Distance(ST_Centroid(ST_GeomFromText('MULTIPOINT((0 0), (6 0), (6 9))')), ST_GeomFromText('POINT(4 3)')),"
+        "       ST_Distance(ST_Centroid(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(100 100), POLYGON((0 0, 2 0, 2 2, 0 2, 0 0)))')), ST_GeomFromText('POINT(1 1)')),"
+        "       ST_AsText(ST_Centroid(ST_GeomFromText('POLYGON((0 0, 4 0, 4 2, 0 2, 0 0))')))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    // 4x2 rectangle -> (2, 1)
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(0), 1e-9);
+    // 4x4 square minus left half (0..2 x 0..4) leaves right half (2..4 x 0..4) -> (3, 2)
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(1), 1e-9);
+    // Line segments: len 2 at mid (1,0) + len 6 at mid (2,3) -> (1.75, 2.25)
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-9);
+    // MultiPoint average -> (4, 3)
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(3), 1e-9);
+    // Highest dimension wins: Polygon (1,1) ignores Point(100,100)
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(4), 1e-9);
+    EXPECT_STREQ("POINT(2 1)", stmt.GetValueText(5));
+    }
+
+    // Empty geometry -> POINT EMPTY; NULL -> NULL; frame & SRID preserved.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_IsEmpty(ST_Centroid(ST_GeomFromText('POLYGON EMPTY'))),"
+        "       ST_GeometryType(ST_Centroid(ST_GeomFromText('POLYGON EMPTY'))),"
+        "       ST_Centroid(NULL),"
+        "       ST_SRID(ST_Centroid(ST_GeomFromText('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))', 4326))),"
+        "       ST_Distance(ST_Centroid(iModel_in_frame(ST_GeomFromText('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'), 'spatial3d')),"
+        "                   iModel_in_frame(ST_GeomFromText('POINT(1 1)'), 'spatial3d'))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(1, stmt.GetValueInt(0));
+    EXPECT_STREQ("ST_Point", stmt.GetValueText(1));
+    EXPECT_TRUE(stmt.IsValueNull(2));
+    EXPECT_EQ(4326, stmt.GetValueInt(3));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(4), 1e-9);
+    }
+
+    // Strict rejection of non-OGC solid geometry.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Centroid(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    stmt.BindId(1, boxId);
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// P1: GeomVLib.Nearest2d (spatial3d ignoring Z + model2d) and pre-limit categoryId /
+// classFilter on both Nearest3d and Nearest2d.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, Nearest2dAndPreLimitFilters)
+    {
+    SetupSeedProject();
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    DgnCategoryId catA = InsertCategory("NearestFilterCatA");
+    DgnCategoryId catB = InsertCategory("NearestFilterCatB");
+    ASSERT_TRUE(catA.IsValid() && catB.IsValid());
+
+    // Rectangles at varying XY distances and very different Z elevations.
+    DgnElementId rCatAClose = InsertRectangleElement(*model, catA, 2, 0, 3, 1, 0.0);    // XY dist from (0,0) = 2, 3D dist = 2
+    DgnElementId rCatAHighZ = InsertRectangleElement(*model, catA, 1, 0, 2, 1, 100.0);  // XY dist = 1, 3D dist > 100
+    DgnElementId rCatBMid   = InsertRectangleElement(*model, catB, 4, 0, 5, 1, 0.0);    // XY dist = 4, 3D dist = 4
+    DgnElementId rCatBFar   = InsertRectangleElement(*model, catB, 8, 0, 9, 1, 0.0);    // XY dist = 8, 3D dist = 8
+    DgnElementId boxCatB    = InsertSolidBox(*model, catB, DPoint3d::From(6.5, 0.5, 50.0), DPoint3d::From(1, 1, 1)); // XY dist = 6
+    ASSERT_TRUE(rCatAClose.IsValid() && rCatAHighZ.IsValid() && rCatBMid.IsValid() && rCatBFar.IsValid() && boxCatB.IsValid());
+
+    // 2D DrawingModel elements.
+    DgnCategoryId drawCatA = DgnDbTestUtils::InsertDrawingCategory(*m_db, "Nearest2dDrawCatA");
+    DgnCategoryId drawCatB = DgnDbTestUtils::InsertDrawingCategory(*m_db, "Nearest2dDrawCatB");
+    DocumentListModelPtr docList = DgnDbTestUtils::InsertDocumentListModel(*m_db, "Nearest2dDrawList");
+    DrawingPtr drawing = DgnDbTestUtils::InsertDrawing(*docList, "Nearest2dDrawing");
+    DrawingModelPtr drawingModel = DgnDbTestUtils::InsertDrawingModel(*drawing);
+    ASSERT_TRUE(drawingModel.IsValid());
+    DgnElementId dCloseA = InsertDrawingRect(*drawingModel, drawCatA, 1, 0, 2, 1); // dist 1
+    DgnElementId dMidB   = InsertDrawingRect(*drawingModel, drawCatB, 3, 0, 4, 1); // dist 3
+    DgnElementId dFarB   = InsertDrawingRect(*drawingModel, drawCatB, 9, 0, 10, 1); // dist 9
+    ASSERT_TRUE(dCloseA.IsValid() && dMidB.IsValid() && dFarB.IsValid());
+
+    m_db->SaveChanges();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. Nearest2d in spatial3d ignores Z (rCatAHighZ at Z=100 is closest in XY!) and supports mixed mode.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance FROM GeomVLib.Nearest2d("
+        "  iModel_in_frame(ST_GeomFromText('POINT(0 0)'), 'spatial3d'), 3, NULL, ?, 0.01)"));
+    stmt.BindId(1, model->GetModelId());
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(rCatAHighZ, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(1.0, stmt.GetValueDouble(1), 1e-6);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(rCatAClose, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(1), 1e-6);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(rCatBMid, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(4.0, stmt.GetValueDouble(1), 1e-6);
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // 2. Pre-limit categoryId filter on Nearest2d: requesting k=2 for catB skips closer catA items
+    //    and returns BOTH rCatBMid (4.0) and boxCatB (6.0).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance FROM GeomVLib.Nearest2d("
+        "  iModel_in_frame(ST_GeomFromText('POINT(0 0)'), 'spatial3d'), 2, NULL, ?, 0.01, ?)"));
+    stmt.BindId(1, model->GetModelId());
+    stmt.BindId(2, catB);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(rCatBMid, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(4.0, stmt.GetValueDouble(1), 1e-6);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(boxCatB, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(6.0, stmt.GetValueDouble(1), 1e-6);
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // 3. Pre-limit categoryId + polymorphic & ONLY classFilter on Nearest3d.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance FROM GeomVLib.Nearest3d("
+        "  iModel_in_frame(ST_GeomFromText('POINT Z(0 0 0)'), 'spatial3d'), 2, NULL, ?, 0.01, ?, 'BisCore:PhysicalElement')"));
+    stmt.BindId(1, model->GetModelId());
+    stmt.BindId(2, catB);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(rCatBMid, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(4.0, stmt.GetValueDouble(1), 1e-6);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(rCatBFar, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(8.0, stmt.GetValueDouble(1), 1e-6);
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // ONLY BisCore:PhysicalElement excludes subclasses (Generic:PhysicalObject -> 0 rows).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId FROM GeomVLib.Nearest3d("
+        "  iModel_in_frame(ST_GeomFromText('POINT Z(0 0 0)'), 'spatial3d'), 5, NULL, ?, 0.01, NULL, 'ONLY BisCore:PhysicalElement')"));
+    stmt.BindId(1, model->GetModelId());
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // Unknown classFilter produces a deterministic error.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId FROM GeomVLib.Nearest3d("
+        "  iModel_in_frame(ST_GeomFromText('POINT Z(0 0 0)'), 'spatial3d'), 5, NULL, ?, 0.01, NULL, 'BisCore:NoSuchClass')"));
+    stmt.BindId(1, model->GetModelId());
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+
+    // 4. Nearest2d in model2d:<drawingModelId> with pre-limit categoryId filter.
+    {
+    Utf8PrintfString frameId("model2d:0x%" PRIx64, drawingModel->GetModelId().GetValue());
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance FROM GeomVLib.Nearest2d("
+        "  iModel_in_frame(ST_GeomFromText('POINT(0 0)'), ?), 2, NULL, NULL, NULL, ?)"));
+    stmt.BindText(1, frameId.c_str(), IECSqlBinder::MakeCopy::Yes);
+    stmt.BindId(2, drawCatB);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(dMidB, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(3.0, stmt.GetValueDouble(1), 1e-6);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(dFarB, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(9.0, stmt.GetValueDouble(1), 1e-6);
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// P1: GeomVLib.RayHits (ordered hits, HitPoint, maxHits=1 early exit, inside-solid t=0,
+// line/curve hits, pre-limit filters, validation errors).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, RayHits3d)
+    {
+    SetupSeedProject();
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    DgnCategoryId catWall = InsertCategory("RayCatWall");
+    DgnCategoryId catPipe = InsertCategory("RayCatPipe");
+    ASSERT_TRUE(catWall.IsValid() && catPipe.IsValid());
+
+    // Three boxes along +X at x=[4..6], x=[10..12], x=[18..20], plus one off-ray box at y=10.
+    DgnElementId box1   = InsertSolidBox(*model, catWall, DPoint3d::From(5, 0, 0), DPoint3d::From(2, 2, 2));
+    DgnElementId box2   = InsertSolidBox(*model, catPipe, DPoint3d::From(11, 0, 0), DPoint3d::From(2, 2, 2));
+    DgnElementId box3   = InsertSolidBox(*model, catWall, DPoint3d::From(19, 0, 0), DPoint3d::From(2, 2, 2));
+    DgnElementId boxOff = InsertSolidBox(*model, catWall, DPoint3d::From(8, 10, 0), DPoint3d::From(2, 2, 2));
+    DgnElementId lineCrossing = InsertLineElement(*model, catPipe, DPoint3d::From(8, -2, 0), DPoint3d::From(8, 2, 0));
+    ASSERT_TRUE(box1.IsValid() && box2.IsValid() && box3.IsValid() && boxOff.IsValid() && lineCrossing.IsValid());
+
+    m_db->SaveChanges();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. All hits along ray (0,0,0) -> (20,0,0): box1 (d=4), lineCrossing (d=8), box2 (d=10), box3 (d=18).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance, Fraction, ST_AsText(HitPoint), "
+        "       ST_3DDistance(HitPoint, iModel_in_frame(ST_GeomFromText('POINT Z(0 0 0)'), 'spatial3d')) "
+        "FROM GeomVLib.RayHits(iModel_in_frame(ST_GeomFromText('LINESTRING Z(0 0 0, 20 0 0)'), 'spatial3d'), 0.01, NULL, NULL, ?)"));
+    stmt.BindId(1, model->GetModelId());
+
+    struct Expected { DgnElementId id; double dist; Utf8CP wkt; };
+    Expected expected[] = {
+        {box1, 4.0, "POINT Z (4 0 0)"},
+        {lineCrossing, 8.0, "POINT Z (8 0 0)"},
+        {box2, 10.0, "POINT Z (10 0 0)"},
+        {box3, 18.0, "POINT Z (18 0 0)"},
+    };
+    for (Expected const& exp : expected)
+        {
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_EQ(exp.id, stmt.GetValueId<DgnElementId>(0));
+        EXPECT_NEAR(exp.dist, stmt.GetValueDouble(1), 1e-5);
+        EXPECT_NEAR(exp.dist / 20.0, stmt.GetValueDouble(2), 1e-6);
+        EXPECT_STREQ(exp.wkt, stmt.GetValueText(3));
+        EXPECT_NEAR(exp.dist, stmt.GetValueDouble(4), 1e-5);
+        }
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // 2. maxHits = 1 with category filter returns only the closest catPipe hit (lineCrossing at d=8).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance FROM GeomVLib.RayHits("
+        "  iModel_in_frame(ST_GeomFromText('LINESTRING Z(0 0 0, 20 0 0)'), 'spatial3d'), 0.01, 1, NULL, ?, ?)"));
+    stmt.BindId(1, model->GetModelId());
+    stmt.BindId(2, catPipe);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(lineCrossing, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(8.0, stmt.GetValueDouble(1), 1e-5);
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // 3. Ray starting strictly inside box1 reports Distance = 0, Fraction = 0, HitPoint = origin.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance, Fraction, ST_AsText(HitPoint) FROM GeomVLib.RayHits("
+        "  iModel_in_frame(ST_GeomFromText('LINESTRING Z(5 0 0, 20 0 0)'), 'spatial3d'), 0.01, 1, NULL, ?)"));
+    stmt.BindId(1, model->GetModelId());
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(box1, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(1), 1e-9);
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-9);
+    EXPECT_STREQ("POINT Z (5 0 0)", stmt.GetValueText(3));
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // 4. Error cases: 3-point linestring, zero-length ray, 2D ray, unframed ray.
+    for (Utf8CP wkt : {
+        "iModel_in_frame(ST_GeomFromText('LINESTRING Z(0 0 0, 5 0 0, 10 0 0)'), 'spatial3d')",
+        "iModel_in_frame(ST_GeomFromText('LINESTRING Z(1 1 1, 1 1 1)'), 'spatial3d')",
+        "iModel_in_frame(ST_GeomFromText('LINESTRING(0 0, 10 0)'), 'spatial3d')",
+        "ST_GeomFromText('LINESTRING Z(0 0 0, 10 0 0)')"})
+        {
+        Utf8PrintfString sql("SELECT ElementId FROM GeomVLib.RayHits(%s, 0.01)", wkt);
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, sql.c_str()));
+        EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+        }
+    }
+
+//---------------------------------------------------------------------------------------
+// P1: GeomVLib.Corridor (diagonal pruning, curved centerline stroking, exact Distance /
+// Station / Fraction, deterministic ordering, categoryId & classFilter).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, Corridor3d)
+    {
+    SetupSeedProject();
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+
+    DgnCategoryId catUtility = InsertCategory("CorridorCatUtility");
+    DgnCategoryId catSign    = InsertCategory("CorridorCatSign");
+    ASSERT_TRUE(catUtility.IsValid() && catSign.IsValid());
+
+    // Diagonal alignment from (0,0,0) -> (100,100,0) (total length = 100*sqrt(2) ~= 141.421356).
+    // Place boxes:
+    // - nearStart: centered at (10,10,0), size 2x2x2 -> intersects centerline around station ~ 10*sqrt(2) - sqrt(2)
+    // - nearMid:   centered at (50,53,0), size 2x2x2 -> perpendicular distance from y=x is (3/sqrt(2) - sqrt(2)) ~= 0.707 (within radius 3)
+    // - offCorner: centered at (10,90,0), size 2x2x2 -> inside diagonal's overall AABB [0..100]^2, but ~56m from alignment!
+    DgnElementId nearStart = InsertSolidBox(*model, catUtility, DPoint3d::From(10, 10, 0), DPoint3d::From(2, 2, 2));
+    DgnElementId nearMid   = InsertSolidBox(*model, catSign,    DPoint3d::From(50, 53, 0), DPoint3d::From(2, 2, 2));
+    DgnElementId offCorner = InsertSolidBox(*model, catUtility, DPoint3d::From(10, 90, 0), DPoint3d::From(2, 2, 2));
+
+    // Also insert a curved arc alignment element: quarter circle of radius 10 in XY from (10,0,0) to (0,10,0), center (0,0,0).
+    auto arcElem = GenericPhysicalObject::Create(*model, catUtility);
+    ASSERT_TRUE(arcElem.IsValid());
+    {
+    GeometryBuilderPtr gb = GeometryBuilder::Create(*model, catUtility, DPoint3d::FromZero());
+    DEllipse3d arc = DEllipse3d::From(0, 0, 0, 10, 0, 0, 0, 10, 0, 0.0, msGeomConst_piOver2);
+    ASSERT_TRUE(gb->Append(*ICurvePrimitive::CreateArc(arc)));
+    ASSERT_EQ(SUCCESS, gb->Finish(*arcElem->ToGeometrySourceP()));
+    }
+    auto insertedArc = m_db->Elements().Insert(*arcElem);
+    ASSERT_TRUE(insertedArc.IsValid());
+    DgnElementId arcElemId = insertedArc->GetElementId();
+    // Element right outside midpoint of quarter circle: angle 45 deg is at (7.071, 7.071, 0), station = 5*pi/2 ~= 7.854.
+    DgnElementId arcNeighbor = InsertLineElement(*model, catSign, DPoint3d::From(7.0710678, 7.0710678, 1.0), DPoint3d::From(7.0710678, 7.0710678, 2.0));
+    ASSERT_TRUE(nearStart.IsValid() && nearMid.IsValid() && offCorner.IsValid() && arcNeighbor.IsValid());
+
+    m_db->SaveChanges();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. Diagonal corridor (radius 3.0): finds arcNeighbor (station 10, d=1), nearStart (station 9*sqrt(2), d=0),
+    //    then nearMid (station 51.5*sqrt(2), d=1/sqrt(2)) ordered by Station ASC, and excludes offCorner.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance, Station, Fraction "
+        "FROM GeomVLib.Corridor("
+        "  iModel_in_frame(ST_GeomFromText('LINESTRING Z(0 0 0, 100 100 0)'), 'spatial3d'), 3.0, 0.05, ?, ?)"));
+    stmt.BindId(1, arcElemId);
+    stmt.BindId(2, model->GetModelId());
+
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(arcNeighbor, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(1.0, stmt.GetValueDouble(1), 1e-5);
+    EXPECT_NEAR(10.0, stmt.GetValueDouble(2), 1e-4);
+
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(nearStart, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(1), 1e-6);
+    EXPECT_NEAR(9.0 * std::sqrt(2.0), stmt.GetValueDouble(2), 1e-4);
+    EXPECT_NEAR(0.09, stmt.GetValueDouble(3), 1e-4);
+
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(nearMid, stmt.GetValueId<DgnElementId>(0));
+    // Box [49..51]x[52..54]x[-1..1]: closest corner to y=x is (51, 52, 0), distance = 1/sqrt(2), closest pt on y=x is (51.5, 51.5, 0) -> station 51.5*sqrt(2).
+    EXPECT_NEAR(1.0 / std::sqrt(2.0), stmt.GetValueDouble(1), 1e-4);
+    EXPECT_NEAR(51.5 * std::sqrt(2.0), stmt.GetValueDouble(2), 1e-3);
+    EXPECT_NEAR(0.515, stmt.GetValueDouble(3), 1e-4);
+
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // 2. Curved element centerline (arcElemId) stroked at chordTolerance=0.01 finds arcNeighbor at distance 1.0 and station ~ pi*5/2.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT c.ElementId, c.Distance, c.Station, c.Fraction "
+        "FROM GeomVLib.ElementGeometry(?) a, "
+        "     GeomVLib.Corridor(a.Geometry, 1.5, 0.01, ?, ?, ?) c"));
+    stmt.BindId(1, arcElemId);
+    stmt.BindId(2, arcElemId);
+    stmt.BindId(3, model->GetModelId());
+    stmt.BindId(4, catSign);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(arcNeighbor, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(1.0, stmt.GetValueDouble(1), 0.02);
+    EXPECT_NEAR(0.5 * (msGeomConst_piOver2 * 10.0), stmt.GetValueDouble(2), 0.1);
+    EXPECT_NEAR(0.5, stmt.GetValueDouble(3), 0.02);
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
+
+    // 3. Validation errors: negative radius, zero chordTolerance, non-line centerline.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId FROM GeomVLib.Corridor("
+        "  iModel_in_frame(ST_GeomFromText('LINESTRING Z(0 0 0, 10 0 0)'), 'spatial3d'), -1.0, 0.01)"));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId FROM GeomVLib.Corridor("
+        "  iModel_in_frame(ST_GeomFromText('POINT Z(0 0 0)'), 'spatial3d'), 1.0, 0.01)"));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// P2: GeoJSON interchange (ST_GeomFromGeoJSON / ST_AsGeoJSON) and Capabilities entries.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, P2GeoJsonAndCapabilities)
+    {
+    SetupSeedProject();
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+    DgnElementId boxId = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(0, 0, 0), DPoint3d::From(2, 2, 2));
+    ASSERT_TRUE(boxId.IsValid());
+    m_db->SaveChanges();
+
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. All 10 P2 functions are registered in GeomVLib.Capabilities as experimental.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT COUNT(*) FROM GeomVLib.Capabilities('function') "
+        "WHERE Status = 'experimental' AND Name IN ("
+        "  'ST_AsGeoJSON', 'ST_GeomFromGeoJSON', 'ST_ConvexHull', "
+        "  'ST_LineLocatePoint', 'ST_LineInterpolatePoint', "
+        "  'ST_Intersection', 'ST_Difference', 'ST_Union', 'ST_Buffer', 'ST_Transform'"
+        ")"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(10, stmt.GetValueInt(0));
+    }
+
+    // 2. Default SRID=4326, custom SRID override, and round-trip across all 7 OGC geometry types (2D & 3D).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_SRID(ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[-75.5,40.1]}')),"
+        "       ST_SRID(ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[10,20]}', 3857)),"
+        "       ST_CoordDim(ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[1,2,3]}')),"
+        "       ST_AsText(ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[1,2,3]}')),"
+        "       ST_AsText(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('LINESTRING(0 0, 5 5, 10 0)')))),"
+        "       ST_Area(ST_GeomFromGeoJSON('{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[4,2],[4,4],[2,4],[2,2]]]}')),"
+        "       ST_GeometryType(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('MULTIPOINT((0 0),(3 4))')))),"
+        "       ST_Length(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('MULTILINESTRING((0 0, 3 0),(0 4, 0 8))')))),"
+        "       ST_Area(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((5 5,8 5,8 8,5 8,5 5)))')))),"
+        "       ST_GeometryType(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(0 0,4 0))'))))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(4326, stmt.GetValueInt(0));
+    EXPECT_EQ(3857, stmt.GetValueInt(1));
+    EXPECT_EQ(3, stmt.GetValueInt(2));
+    EXPECT_STREQ("POINT Z (1 2 3)", stmt.GetValueText(3));
+    EXPECT_STREQ("LINESTRING(0 0,5 5,10 0)", stmt.GetValueText(4));
+    EXPECT_NEAR(96.0, stmt.GetValueDouble(5), 1e-9);
+    EXPECT_STREQ("ST_MultiPoint", stmt.GetValueText(6));
+    EXPECT_NEAR(7.0, stmt.GetValueDouble(7), 1e-9);
+    EXPECT_NEAR(13.0, stmt.GetValueDouble(8), 1e-9);
+    EXPECT_STREQ("ST_GeometryCollection", stmt.GetValueText(9));
+    }
+
+    // 3. Empty geometries round-trip & NULL propagation.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_IsEmpty(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('POINT EMPTY')))),"
+        "       ST_IsEmpty(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('POLYGON EMPTY')))),"
+        "       ST_IsEmpty(ST_GeomFromGeoJSON(ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')))),"
+        "       ST_AsGeoJSON(NULL),"
+        "       ST_GeomFromGeoJSON(NULL),"
+        "       ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[0,0]}', NULL)"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(1, stmt.GetValueInt(0));
+    EXPECT_EQ(1, stmt.GetValueInt(1));
+    EXPECT_EQ(1, stmt.GetValueInt(2));
+    EXPECT_TRUE(stmt.IsValueNull(3));
+    EXPECT_TRUE(stmt.IsValueNull(4));
+    EXPECT_TRUE(stmt.IsValueNull(5));
+    }
+
+    // 4. Validation errors: Feature, FeatureCollection, malformed JSON, mixed 2D/3D, unclosed ring, non-OGC native solid.
+    Utf8CP badGeoJsonSql[] =
+        {
+        "SELECT ST_GeomFromGeoJSON('{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[0,0]}}') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromGeoJSON('{\"type\":\"FeatureCollection\",\"features\":[]}') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromGeoJSON('{not json') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromGeoJSON('{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1,2]]}') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromGeoJSON('{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[1,0],[1,1],[0,1]]]}') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[0,0]}', -1) FROM BisCore.Subject LIMIT 1",
+        };
+    for (Utf8CP sql : badGeoJsonSql)
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, sql)) << sql;
+        EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step()) << sql;
+        }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, "SELECT ST_AsGeoJSON(g.Geometry) FROM GeomVLib.ElementGeometry(?) g"));
+    stmt.BindId(1, boxId);
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// P2: ST_ConvexHull, ST_LineLocatePoint, ST_LineInterpolatePoint.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, P2ConvexHullAndLinearReferencing)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. ST_ConvexHull: concave L-polygon -> square hull, collinear -> LineString, single point -> Point, empty -> empty,
+    //    State Plane precision & frame/SRID preservation.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_GeometryType(ST_ConvexHull(ST_GeomFromText('POLYGON((0 0, 4 0, 4 1, 1 1, 1 4, 0 4, 0 0))'))),"
+        "       ST_Area(ST_ConvexHull(ST_GeomFromText('POLYGON((0 0, 4 0, 4 1, 1 1, 1 4, 0 4, 0 0))'))),"
+        "       ST_GeometryType(ST_ConvexHull(ST_GeomFromText('MULTIPOINT((0 0),(2 2),(5 5))'))),"
+        "       ST_Length(ST_ConvexHull(ST_GeomFromText('MULTIPOINT((0 0),(2 2),(5 5))'))),"
+        "       ST_GeometryType(ST_ConvexHull(ST_GeomFromText('POINT(3 4)'))),"
+        "       ST_IsEmpty(ST_ConvexHull(ST_GeomFromText('POINT EMPTY'))),"
+        "       ST_SRID(ST_ConvexHull(ST_GeomFromText('MULTIPOINT((0 0),(10 0),(5 5))', 3857))),"
+        "       ST_Area(ST_ConvexHull(ST_GeomFromText('MULTIPOINT((2500000 5500000),(2500010 5500000),(2500005 5500002),(2500000 5500010),(2500010 5500010))')))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    // L-shape hull vertices: (0,0), (4,0), (4,1), (1,4), (0,4) -> 16 - 0.5*3*3 = 11.5
+    EXPECT_STREQ("ST_Polygon", stmt.GetValueText(0));
+    EXPECT_NEAR(11.5, stmt.GetValueDouble(1), 1e-9);
+    EXPECT_STREQ("ST_LineString", stmt.GetValueText(2));
+    EXPECT_NEAR(std::sqrt(50.0), stmt.GetValueDouble(3), 1e-9);
+    EXPECT_STREQ("ST_Point", stmt.GetValueText(4));
+    EXPECT_EQ(1, stmt.GetValueInt(5));
+    EXPECT_EQ(3857, stmt.GetValueInt(6));
+    EXPECT_NEAR(100.0, stmt.GetValueDouble(7), 1e-6);
+    }
+
+    // 2. ST_LineLocatePoint & ST_LineInterpolatePoint (2D & 3D, off-line projection, clamping, degenerate line, empty/NULL).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0, 10 10)'), ST_GeomFromText('POINT(0 0)')),"
+        "       ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0, 10 10)'), ST_GeomFromText('POINT(5 3)')),"
+        "       ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0, 10 10)'), ST_GeomFromText('POINT(10 0)')),"
+        "       ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0, 10 10)'), ST_GeomFromText('POINT(15 5)')),"
+        "       ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0, 10 10)'), ST_GeomFromText('POINT(10 20)')),"
+        "       ST_LineLocatePoint(ST_GeomFromText('LINESTRING(5 5, 5 5)'), ST_GeomFromText('POINT(9 9)')),"
+        "       ST_LineLocatePoint(ST_GeomFromText('LINESTRING EMPTY'), ST_GeomFromText('POINT(0 0)')),"
+        "       ST_AsText(ST_LineInterpolatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0, 10 10)'), 0.25)),"
+        "       ST_AsText(ST_LineInterpolatePoint(ST_GeomFromText('LINESTRING Z(0 0 0, 10 0 10, 10 10 30)'), 0.75)),"
+        "       ST_CoordDim(ST_LineInterpolatePoint(ST_GeomFromText('LINESTRING Z(0 0 0, 10 0 10)'), 0.5)),"
+        "       ST_IsEmpty(ST_LineInterpolatePoint(ST_GeomFromText('LINESTRING EMPTY'), 0.5))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(0), 1e-9);
+    EXPECT_NEAR(0.25, stmt.GetValueDouble(1), 1e-9);
+    EXPECT_NEAR(0.5, stmt.GetValueDouble(2), 1e-9);
+    EXPECT_NEAR(0.75, stmt.GetValueDouble(3), 1e-9);
+    EXPECT_NEAR(1.0, stmt.GetValueDouble(4), 1e-9);
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(5), 1e-9);
+    EXPECT_TRUE(stmt.IsValueNull(6));
+    EXPECT_STREQ("POINT(5 0)", stmt.GetValueText(7));
+    EXPECT_STREQ("POINT Z (10 5 20)", stmt.GetValueText(8));
+    EXPECT_EQ(3, stmt.GetValueInt(9));
+    EXPECT_EQ(1, stmt.GetValueInt(10));
+    }
+
+    // 3. Validation errors: out-of-range fraction, wrong geometry types, frame mismatch.
+    Utf8CP badLinearSql[] =
+        {
+        "SELECT ST_LineInterpolatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0)'), -0.1) FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_LineInterpolatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0)'), 1.1) FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_LineInterpolatePoint(ST_GeomFromText('POINT(0 0)'), 0.5) FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_LineLocatePoint(ST_GeomFromText('POINT(0 0)'), ST_GeomFromText('POINT(1 1)')) FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0)'), ST_GeomFromText('LINESTRING(0 0, 1 0)')) FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0, 10 0)', 4326), ST_GeomFromText('POINT(5 0)', 3857)) FROM BisCore.Subject LIMIT 1",
+        };
+    for (Utf8CP sql : badLinearSql)
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, sql)) << sql;
+        EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step()) << sql;
+        }
+    }
+
+//---------------------------------------------------------------------------------------
+// P2: 2D OGC Set Operations (ST_Intersection, ST_Difference, ST_Union).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, P2SetOperations2d)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. Overlapping squares [0,4]x[0,4] and [2,6]x[2,6]: Area(A)=16, Area(B)=16, Inter=4, Diff=12, Union=28.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Area(ST_Intersection(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((2 2,6 2,6 6,2 6,2 2))'))),"
+        "       ST_Area(ST_Difference(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((2 2,6 2,6 6,2 6,2 2))'))),"
+        "       ST_Area(ST_Union(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((2 2,6 2,6 6,2 6,2 2))'))),"
+        // Disjoint squares -> Intersection EMPTY, Union MultiPolygon with area 8
+        "       ST_IsEmpty(ST_Intersection(ST_GeomFromText('POLYGON((0 0,2 0,2 2,0 2,0 0))'), ST_GeomFromText('POLYGON((5 5,7 5,7 7,5 7,5 5))'))),"
+        "       ST_GeometryType(ST_Union(ST_GeomFromText('POLYGON((0 0,2 0,2 2,0 2,0 0))'), ST_GeomFromText('POLYGON((5 5,7 5,7 7,5 7,5 5))'))),"
+        "       ST_Area(ST_Union(ST_GeomFromText('POLYGON((0 0,2 0,2 2,0 2,0 0))'), ST_GeomFromText('POLYGON((5 5,7 5,7 7,5 7,5 5))')))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(4.0, stmt.GetValueDouble(0), 1e-9);
+    EXPECT_NEAR(12.0, stmt.GetValueDouble(1), 1e-9);
+    EXPECT_NEAR(28.0, stmt.GetValueDouble(2), 1e-9);
+    EXPECT_EQ(1, stmt.GetValueInt(3));
+    EXPECT_STREQ("ST_MultiPolygon", stmt.GetValueText(4));
+    EXPECT_NEAR(8.0, stmt.GetValueDouble(5), 1e-9);
+    }
+
+    // 2. Boundary-touching polygons: shared edge -> LineString (len 4); shared corner -> Point.
+    //    Hole creation (Difference) and hole filling (Union).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_GeometryType(ST_Intersection(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((4 0,8 0,8 4,4 4,4 0))'))),"
+        "       ST_Length(ST_Intersection(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((4 0,8 0,8 4,4 4,4 0))'))),"
+        "       ST_GeometryType(ST_Intersection(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((4 4,8 4,8 8,4 8,4 4))'))),"
+        "       ST_Distance(ST_Intersection(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((4 4,8 4,8 8,4 8,4 4))')), ST_GeomFromText('POINT(4 4)')),"
+        "       ST_Area(ST_Difference(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), ST_GeomFromText('POLYGON((3 3,7 3,7 7,3 7,3 3))'))),"
+        "       ST_Area(ST_Union(ST_Difference(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), ST_GeomFromText('POLYGON((3 3,7 3,7 7,3 7,3 3))')), ST_GeomFromText('POLYGON((3 3,7 3,7 7,3 7,3 3))')))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_STREQ("ST_LineString", stmt.GetValueText(0));
+    EXPECT_NEAR(4.0, stmt.GetValueDouble(1), 1e-9);
+    EXPECT_STREQ("ST_Point", stmt.GetValueText(2));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(3), 1e-9);
+    EXPECT_NEAR(84.0, stmt.GetValueDouble(4), 1e-9);
+    EXPECT_NEAR(100.0, stmt.GetValueDouble(5), 1e-9);
+    }
+
+    // 3. Lower-dimension mixes (Line x Polygon, Line x Line crossing & overlap, Point x Polygon) + State Plane precision.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Length(ST_Intersection(ST_GeomFromText('LINESTRING(-5 5, 15 5)'), ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'))),"
+        "       ST_Length(ST_Difference(ST_GeomFromText('LINESTRING(-5 5, 15 5)'), ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'))),"
+        "       ST_Distance(ST_Intersection(ST_GeomFromText('LINESTRING(0 0, 10 10)'), ST_GeomFromText('LINESTRING(0 10, 10 0)')), ST_GeomFromText('POINT(5 5)')),"
+        "       ST_Length(ST_Intersection(ST_GeomFromText('LINESTRING(0 0, 10 0)'), ST_GeomFromText('LINESTRING(4 0, 14 0)'))),"
+        "       ST_IsEmpty(ST_Difference(ST_GeomFromText('POINT(5 5)'), ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'))),"
+        "       ST_Area(ST_Intersection("
+        "         ST_GeomFromText('POLYGON((2500000 5500000, 2500010 5500000, 2500010 5500010, 2500000 5500010, 2500000 5500000))'),"
+        "         ST_GeomFromText('POLYGON((2500005 5500005, 2500015 5500005, 2500015 5500015, 2500005 5500015, 2500005 5500005))')))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(10.0, stmt.GetValueDouble(0), 1e-6);
+    EXPECT_NEAR(10.0, stmt.GetValueDouble(1), 1e-6);
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-9);
+    EXPECT_NEAR(6.0, stmt.GetValueDouble(3), 1e-9);
+    EXPECT_EQ(1, stmt.GetValueInt(4));
+    EXPECT_NEAR(25.0, stmt.GetValueDouble(5), 1e-6);
+    }
+
+    // 4. Frame mismatch errors.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Union(ST_GeomFromText('POINT(0 0)', 4326), ST_GeomFromText('POINT(1 1)', 3857)) FROM BisCore.Subject LIMIT 1"));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// P2: ST_Buffer (2D rounded-cap/rounded-join buffer, positive & negative, chordTolerance).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, P2Buffer2d)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. Point buffer, LineString stadium buffer, Polygon positive expansion, negative erosion, excessive erosion -> EMPTY.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Area(ST_Buffer(ST_GeomFromText('POINT(0 0)'), 5.0)),"
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POINT(0 0)'), 5.0, 0.001)),"
+        "       ST_Area(ST_Buffer(ST_GeomFromText('LINESTRING(0 0, 10 0)'), 2.0)),"
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), 1.0)),"
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), -1.0)),"
+        "       ST_IsEmpty(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), -6.0)),"
+        // Polygon with hole: 10x10 minus 4x4 (area 84); positive buffer +0.5 shrinks hole to 3x3 (area 9) and expands outer to 100+20+0.25*pi
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))'), 0.5)),"
+        // Negative buffer -0.5 shrinks outer to 9x9 (81) and expands hole to 5x5 (25) with rounded corners? No, expanding hole = union with B(dHole, 0.5) => 16 + 8 + 0.25*pi = 24 + 0.25*pi => 81 - (24 + 0.25*pi)
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))'), -0.5)),"
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), 0.0)),"
+        "       ST_IsEmpty(ST_Buffer(ST_GeomFromText('POINT(0 0)'), 0.0))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    double const pi = msGeomConst_pi;
+    double const circleAreaDefault = stmt.GetValueDouble(0);
+    double const circleAreaFine = stmt.GetValueDouble(1);
+    EXPECT_NEAR(25.0 * pi, circleAreaDefault, 0.6);
+    EXPECT_NEAR(25.0 * pi, circleAreaFine, 0.05);
+    EXPECT_LT(std::abs(circleAreaFine - 25.0 * pi), std::abs(circleAreaDefault - 25.0 * pi));
+    // Stadium: 2 * 2 * 10 + pi * 4 = 40 + 4*pi
+    EXPECT_NEAR(40.0 + 4.0 * pi, stmt.GetValueDouble(2), 0.25);
+    // Rounded square: 100 + 40*1 + pi*1
+    EXPECT_NEAR(140.0 + pi, stmt.GetValueDouble(3), 0.15);
+    // Eroded square: 8 * 8 = 64
+    EXPECT_NEAR(64.0, stmt.GetValueDouble(4), 1e-4);
+    EXPECT_EQ(1, stmt.GetValueInt(5));
+    // Outer +0.5 (100 + 20 + 0.25*pi) minus shrunk hole 3x3 (9) = 111 + 0.25*pi
+    EXPECT_NEAR(111.0 + 0.25 * pi, stmt.GetValueDouble(6), 0.15);
+    // Outer -0.5 (81) minus expanded hole (16 + 8 + 0.25*pi) = 57 - 0.25*pi
+    EXPECT_NEAR(57.0 - 0.25 * pi, stmt.GetValueDouble(7), 0.15);
+    EXPECT_NEAR(100.0, stmt.GetValueDouble(8), 1e-9);
+    EXPECT_EQ(1, stmt.GetValueInt(9));
+    }
+
+    // 2. Real-world stress regressions: collinear subdivided polygon (State Plane coords), tiny annulus,
+    //    non-convex L-shape (+ and -), and multi-segment LineString with 90-degree bend.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        // Collinear-subdivided 0.18m x 0.09m flange at State Plane coordinates (formerly hung RG AreaUnion)
+        "SELECT ST_Area(ST_Buffer(ST_GeomFromText("
+        "         'POLYGON((255703.648521771 5366089.10280566,255703.636988075 5366089.08380764,"
+        "                   255703.625454379 5366089.06480963,255703.617011127 5366089.05090212,"
+        "                   255703.613920682 5366089.04581162,255703.77108763 5366088.95039554,"
+        "                   255703.774178075 5366088.95548604,255703.782621326 5366088.96939355,"
+        "                   255703.794155023 5366088.98839156,255703.805688719 5366089.00738958,"
+        "                   255703.814131971 5366089.02129709,255703.817222416 5366089.02638759,"
+        "                   255703.660055468 5366089.12180367,255703.656965023 5366089.11671317,"
+        "                   255703.648521771 5366089.10280566))'), 1.0)),"
+        // Tiny 4cm annulus buffered by +1.0m (hole completely closes) and eroded by -0.1m (EMPTY)
+        "       ST_Area(ST_Buffer(ST_GeomFromText("
+        "         'POLYGON((0.02 0,0 0.02,-0.02 0,0 -0.02,0.02 0),(0.01 0,0 -0.01,-0.01 0,0 0.01,0.01 0))'), 1.0)),"
+        "       ST_IsEmpty(ST_Buffer(ST_GeomFromText("
+        "         'POLYGON((0.02 0,0 0.02,-0.02 0,0 -0.02,0.02 0),(0.01 0,0 -0.01,-0.01 0,0 0.01,0.01 0))'), -0.1)),"
+        // Non-convex L-shape [0..10]x[0..4] U [0..4]x[4..10] (area = 40 + 24 = 64):
+        //   +1.0m buffer: original 64 + outer strips (40 - 2*1? exact: 64 + 10+4+6+6+4+10? Wait: concave corner overlaps 1x1!)
+        //   exact area(+1): 64 + (10+4+6+6+4+10)*1 - 1 + (5/4)*pi = 103 + 1.25*pi
+        //   exact area(-1): [1..9]x[1..3] (16) + [1..3]x[3..9] (12) + ([3..4]x[3..4] \ QuarterDisk((4,4),1)) (1 - pi/4) = 29 - pi/4
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 4,4 4,4 10,0 10,0 0))'), 1.0)),"
+        "       ST_Area(ST_Buffer(ST_GeomFromText('POLYGON((0 0,10 0,10 4,4 4,4 10,0 10,0 0))'), -1.0)),"
+        // Multi-segment L-shaped LineString (0,0)->(10,0)->(10,10) buffered by +1.0:
+        //   two 10x2 strips (40) - overlap at inside corner (1) + 2 end semicircles (pi) + 1 outer quarter circle (pi/4) = 39 + 1.25*pi
+        "       ST_Area(ST_Buffer(ST_GeomFromText('LINESTRING(0 0, 10 0, 10 10)'), 1.0))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    double const pi = msGeomConst_pi;
+    // 0.184m x 0.089m rectangle buffered by 1.0m: area ~ 0.0163 + 2*(0.184+0.089)*1 + pi*1 ~ 3.70
+    EXPECT_NEAR(3.70, stmt.GetValueDouble(0), 0.1);
+    EXPECT_NEAR(pi + 0.08 * std::sqrt(2.0), stmt.GetValueDouble(1), 0.1);
+    EXPECT_EQ(1, stmt.GetValueInt(2));
+    EXPECT_NEAR(103.0 + 1.25 * pi, stmt.GetValueDouble(3), 0.2);
+    EXPECT_NEAR(29.0 - 0.25 * pi, stmt.GetValueDouble(4), 0.05);
+    EXPECT_NEAR(39.0 + 1.25 * pi, stmt.GetValueDouble(5), 0.2);
+    }
+
+    // 3. Invalid chordTolerance <= 0 errors; NULL propagates.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Buffer(ST_GeomFromText('POINT(0 0)'), 1.0, 0.0) FROM BisCore.Subject LIMIT 1"));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Buffer(ST_GeomFromText('POINT(0 0)'), NULL) FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_TRUE(stmt.IsValueNull(0));
+    }
+    }
+
+//---------------------------------------------------------------------------------------
+// P2: ST_Transform (EPSG <-> EPSG and 'spatial3d' <-> EPSG, including ConcurrentQuery).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, P2TransformAndConcurrentQuery)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // 1. Un-georeferenced iModel errors when transforming to/from 'spatial3d'.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Transform(ST_GeomFromText('POINT(-75.6 40.0)', 4326), 'spatial3d') FROM BisCore.Subject LIMIT 1"));
+    EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step());
+    }
+
+    // 2. EPSG:4326 <-> EPSG:3857 round-trip (Point, LineString, Polygon).
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_SRID(ST_Transform(ST_GeomFromText('POINT(-75.6 40.0)', 4326), 3857)),"
+        "       ST_Distance(ST_Transform(ST_GeomFromText('POINT(-75.6 40.0)', 4326), 3857),"
+        "                   ST_GeomFromText('POINT(-8415753.204 4865942.279)', 3857)),"
+        "       ST_Distance(ST_Transform(ST_Transform(ST_GeomFromText('POINT(-75.6 40.0)', 4326), 3857), 4326),"
+        "                   ST_GeomFromText('POINT(-75.6 40.0)', 4326)),"
+        "       ST_GeometryType(ST_Transform(ST_GeomFromText('POLYGON((-75.61 40.00,-75.59 40.00,-75.59 40.02,-75.61 40.02,-75.61 40.00))', 4326), 3857))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(3857, stmt.GetValueInt(0));
+    EXPECT_LT(stmt.GetValueDouble(1), 1.0); // within 1m of reference Web Mercator coords
+    EXPECT_LT(stmt.GetValueDouble(2), 1e-7); // round-trip degree precision
+    EXPECT_STREQ("ST_Polygon", stmt.GetValueText(3));
+    }
+
+    // 3. Configure a real GCS (UTM84-18N) + project origin on the iModel, insert a spatial element,
+    //    and verify 'spatial3d' <-> EPSG:4326 round-trip & GeoJSON polygon query against the element.
+    GeoCoordinates::BaseGCSPtr utm18n = GeoCoordinates::BaseGCS::CreateGCS("UTM84-18N");
+    ASSERT_TRUE(utm18n.IsValid() && utm18n->IsValid());
+    m_db->GeoLocation().SetGCS(utm18n.get());
+    // Cartesian = UOR - GlobalOrigin, so negative GlobalOrigin places spatial (0,0,0) at UTM (450000, 4430000, 100).
+    m_db->GeoLocation().SetGlobalOrigin(DPoint3d::From(-450000.0, -4430000.0, -100.0));
+    m_db->GeoLocation().Save();
+
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+    // Box centered at spatial (10, 20, 5) -> UTM (450010, 4430020, 105)
+    DgnElementId boxId = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(10, 20, 5), DPoint3d::From(4, 4, 4));
+    ASSERT_TRUE(boxId.IsValid());
+    m_db->SaveChanges();
+
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_SRID(ST_Transform(iModel_in_frame(ST_GeomFromText('POINT Z(10 20 5)'), 'spatial3d'), 4326)),"
+        "       ST_3DDistance("
+        "         ST_Transform(ST_Transform(iModel_in_frame(ST_GeomFromText('POINT Z(10 20 5)'), 'spatial3d'), 4326), 'spatial3d'),"
+        "         iModel_in_frame(ST_GeomFromText('POINT Z(10 20 5)'), 'spatial3d')),"
+        "       ST_SRID(ST_Transform(ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[-75.58,40.02]}'), 'spatial3d')),"
+        // Build a WGS84 buffer around the element's transformed center, transform back to 'spatial3d', and intersect with box footprint!
+        "       ST_Intersects("
+        "         iModel_footprint(g.Geometry),"
+        "         ST_Transform(ST_Buffer(ST_Transform(iModel_in_frame(ST_GeomFromText('POINT(10 20)'), 'spatial3d'), 4326), 0.001), 'spatial3d'))"
+        " FROM GeomVLib.ElementGeometry(?) g"));
+    stmt.BindId(1, boxId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(4326, stmt.GetValueInt(0));
+    EXPECT_LT(stmt.GetValueDouble(1), 1e-3); // sub-millimeter 3D round-trip
+    EXPECT_EQ(0, stmt.GetValueInt(2));
+    EXPECT_EQ(1, stmt.GetValueInt(3));
+    }
+
+    // 4. Verify ST_Transform ('spatial3d' <-> 4326) and other P2 functions work on ConcurrentQuery read-only workers!
+    {
+    using namespace BeSQLite::EC;
+    ConcurrentQueryMgr::WithInstance(*m_db, [&](ConcurrentQueryMgr& mgr)
+        {
+        auto req = ECSqlRequest::MakeRequest(
+            "SELECT ST_SRID(ST_Transform(iModel_in_frame(ST_GeomFromText('POINT Z(10 20 5)'), 'spatial3d'), 4326)),"
+            "       ST_3DDistance("
+            "         ST_Transform(ST_Transform(iModel_in_frame(ST_GeomFromText('POINT Z(10 20 5)'), 'spatial3d'), 4326), 'spatial3d'),"
+            "         iModel_in_frame(ST_GeomFromText('POINT Z(10 20 5)'), 'spatial3d')),"
+            "       ST_Area(ST_Buffer(ST_GeomFromText('POINT(0 0)'), 2.0))"
+            " FROM BisCore.Subject LIMIT 1 ECSQLOPTIONS ENABLE_EXPERIMENTAL_FEATURES");
+        req->SetUsePrimaryConnection(false);
+        auto resp = mgr.Enqueue(std::move(req)).Get();
+        ASSERT_EQ(QueryResponse::Status::Done, resp->GetStatus()) << resp->GetError();
+        BeJsDocument rows(resp->GetAsConst<ECSqlResponse>().asJsonString());
+        ASSERT_EQ(1u, rows.size());
+        EXPECT_EQ(4326, rows[0][0].asInt());
+        EXPECT_LT(rows[0][1].asDouble(), 1e-3);
+        EXPECT_NEAR(4.0 * msGeomConst_pi, rows[0][2].asDouble(), 0.2);
+        });
+    ConcurrentQueryMgr::Shutdown(*m_db);
+    }
+
+    // 5. Validation errors: SRID 0 source, unknown EPSG, invalid text target.
+    Utf8CP badTransformSql[] =
+        {
+        "SELECT ST_Transform(ST_GeomFromText('POINT(0 0)'), 4326) FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_Transform(ST_GeomFromText('POINT(0 0)', 4326), 9999999) FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_Transform(ST_GeomFromText('POINT(0 0)', 4326), 'invalid_frame') FROM BisCore.Subject LIMIT 1",
+        "SELECT ST_Transform(ST_GeomFromText('POINT(0 0)', 4326), 0) FROM BisCore.Subject LIMIT 1",
+        };
+    for (Utf8CP sql : badTransformSql)
+        {
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db, sql)) << sql;
+        EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step()) << sql;
+        }
+    }
+
+

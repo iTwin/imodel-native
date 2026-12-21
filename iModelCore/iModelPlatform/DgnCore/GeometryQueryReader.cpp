@@ -214,6 +214,7 @@ void GeometryStreamCursorReader::Reset()
     m_partBBoxStmt.Finalize();
     m_geometryPartClassId.Invalidate();
     m_modelIndexProbe.Finalize();
+    m_categoryIndexProbe.Finalize();
     m_nonIndexedByModelStmt.Finalize();
     m_hasCursorStamp = false;
     m_cursorStamp = DbMutationStamp();
@@ -222,6 +223,7 @@ void GeometryStreamCursorReader::Reset()
     m_nonIndexedLoaded = false;
     m_nonIndexedElementsHolder.reset();
     m_bufferedIndexes.clear();
+    m_bufferedCategories.clear();
     m_nonIndexedByModel.clear();
     m_nonIndexedByModelTotal = 0;
     m_partCache.clear();
@@ -245,6 +247,7 @@ bool GeometryStreamCursorReader::SyncCursorMutationStamp()
         m_nonIndexedLoaded = false;
         m_nonIndexedElementsHolder.reset();
         m_bufferedIndexes.clear();
+        m_bufferedCategories.clear();
         m_nonIndexedByModel.clear();
         m_nonIndexedByModelTotal = 0;
         m_partCache.clear();
@@ -506,7 +509,7 @@ bool GeometryStreamCursorReader::EnsureElem3dMetaStmt(Utf8StringR err)
         "SELECT e.ModelId, g.CategoryId, g.InSpatialIndex,"
         " g.Origin_X, g.Origin_Y, g.Origin_Z, g.Yaw, g.Pitch, g.Roll,"
         " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z,"
-        " (g.GeometryStream IS NOT NULL)"
+        " (g.GeometryStream IS NOT NULL), e.ECClassId"
         " FROM bis_Element e"
         " JOIN bis_GeometricElement3d g ON g.ElementId = e.Id"
         " WHERE e.Id = ?");
@@ -540,7 +543,7 @@ bool GeometryStreamCursorReader::EnsureElem2dMetaStmt(Utf8StringR err)
         "SELECT e.ModelId, g.CategoryId,"
         " g.Origin_X, g.Origin_Y, g.Rotation,"
         " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxHigh_X, g.BBoxHigh_Y,"
-        " (g.GeometryStream IS NOT NULL)"
+        " (g.GeometryStream IS NOT NULL), e.ECClassId"
         " FROM bis_Element e"
         " JOIN bis_GeometricElement2d g ON g.ElementId = e.Id"
         " WHERE e.Id = ?");
@@ -841,6 +844,7 @@ bool GeometryStreamCursorReader::ReadElementMetadata(DgnElementId elementId, Ele
         outMeta.m_elementId = elementId;
         outMeta.m_modelId = m_elem3dMetaStmt.GetValueId<DgnModelId>(0);
         outMeta.m_categoryId = m_elem3dMetaStmt.GetValueId<DgnCategoryId>(1);
+        outMeta.m_classId = m_elem3dMetaStmt.GetValueId<ECClassId>(16);
         outMeta.m_is3d = true;
         outMeta.m_coordDim = 3;
         outMeta.m_inSpatialIndex = !m_elem3dMetaStmt.IsColumnNull(2) && (m_elem3dMetaStmt.GetValueInt(2) != 0);
@@ -914,6 +918,7 @@ bool GeometryStreamCursorReader::ReadElementMetadata(DgnElementId elementId, Ele
         outMeta.m_elementId = elementId;
         outMeta.m_modelId = m_elem2dMetaStmt.GetValueId<DgnModelId>(0);
         outMeta.m_categoryId = m_elem2dMetaStmt.GetValueId<DgnCategoryId>(1);
+        outMeta.m_classId = m_elem2dMetaStmt.GetValueId<ECClassId>(10);
         outMeta.m_is3d = false;
         outMeta.m_coordDim = 2;
         outMeta.m_inSpatialIndex = false;
@@ -1536,8 +1541,28 @@ DbResult GeometryStreamCursorReader::StartModelLocal3dScan(BeSQLite::Statement& 
         DbResult const rc = stmt.Prepare(m_db,
             "SELECT e.Id, e.ModelId,"
             " g.Origin_X, g.Origin_Y, g.Origin_Z, g.Yaw, g.Pitch, g.Roll,"
-            " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z"
+            " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z,"
+            " e.ECClassId, g.CategoryId"
             " FROM bis_Element e JOIN bis_GeometricElement3d g ON g.ElementId = e.Id"
+            " WHERE e.ModelId = ? AND g.GeometryStream IS NOT NULL");
+        if (rc != BE_SQLITE_OK)
+            return rc;
+        }
+    else
+        stmt.Reset();
+    return stmt.BindUInt64(1, modelId);
+    }
+
+DbResult GeometryStreamCursorReader::StartModelLocal2dScan(BeSQLite::Statement& stmt, uint64_t modelId)
+    {
+    if (!stmt.IsPrepared())
+        {
+        DbResult const rc = stmt.Prepare(m_db,
+            "SELECT e.Id, e.ModelId,"
+            " g.Origin_X, g.Origin_Y, g.Rotation,"
+            " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxHigh_X, g.BBoxHigh_Y,"
+            " e.ECClassId, g.CategoryId"
+            " FROM bis_Element e JOIN bis_GeometricElement2d g ON g.ElementId = e.Id"
             " WHERE e.ModelId = ? AND g.GeometryStream IS NOT NULL");
         if (rc != BE_SQLITE_OK)
             return rc;
@@ -1567,6 +1592,156 @@ DRange3d GeometryStreamCursorReader::ReadPlacementRange3d(BeSQLite::Statement& s
     return DRange3d::NullRange();
     }
 
+DRange3d GeometryStreamCursorReader::ReadPlacementRange2d(BeSQLite::Statement& stmt)
+    {
+    if (!stmt.IsColumnNull(2) && !stmt.IsColumnNull(3)
+        && !stmt.IsColumnNull(5) && !stmt.IsColumnNull(6)
+        && !stmt.IsColumnNull(7) && !stmt.IsColumnNull(8))
+        {
+        DPoint2d origin = DPoint2d::From(stmt.GetValueDouble(2), stmt.GetValueDouble(3));
+        AngleInDegrees angle = AngleInDegrees::FromDegrees(stmt.IsColumnNull(4) ? 0.0 : stmt.GetValueDouble(4));
+        ElementAlignedBox2d localBox;
+        localBox.low.x = stmt.GetValueDouble(5);
+        localBox.low.y = stmt.GetValueDouble(6);
+        localBox.high.x = stmt.GetValueDouble(7);
+        localBox.high.y = stmt.GetValueDouble(8);
+        Placement2d placement(origin, angle, localBox);
+        DRange3d r = placement.CalculateRange();
+        r.low.z = 0.0;
+        r.high.z = 0.0;
+        return r;
+        }
+    return DRange3d::NullRange();
+    }
+
+bool GeometryStreamCursorReader::ResolveClassFilter(
+    DbValue const& classArg,
+    bool& outHasFilter,
+    std::unordered_set<uint64_t>& outClassIds,
+    Utf8StringR err)
+    {
+    outHasFilter = false;
+    outClassIds.clear();
+    if (classArg.IsNull())
+        return true;
+
+    uint64_t baseClassId = 0;
+    bool exactOnly = false;
+
+    DbValueType const vt = classArg.GetValueType();
+    if (vt == DbValueType::IntegerVal)
+        {
+        baseClassId = static_cast<uint64_t>(classArg.GetValueInt64());
+        BeSQLite::Statement checkStmt;
+        DbResult rc = checkStmt.Prepare(m_db, "SELECT Id FROM ec_Class WHERE Id = ?");
+        if (rc != BE_SQLITE_OK)
+            {
+            err = "Failed to prepare ECClassId filter validation query.";
+            return false;
+            }
+        checkStmt.BindUInt64(1, baseClassId);
+        rc = checkStmt.Step();
+        if (rc != BE_SQLITE_ROW)
+            {
+            if (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+                err = "Geometry query interrupted while resolving classFilter.";
+            else
+                err.Sprintf("Unknown ECClassId 0x%" PRIx64 " in classFilter.", baseClassId);
+            return false;
+            }
+        }
+    else if (vt == DbValueType::TextVal)
+        {
+        Utf8CP raw = classArg.GetValueText();
+        Utf8String spec(raw != nullptr ? raw : "");
+        spec.Trim();
+        if (spec.empty())
+            return true;
+
+        if (spec.size() > 5 && spec.StartsWithIAscii("ONLY "))
+            {
+            exactOnly = true;
+            spec.erase(0, 5);
+            spec.Trim();
+            }
+
+        size_t sep = spec.find(':');
+        if (sep == Utf8String::npos)
+            sep = spec.find('.');
+        if (sep == Utf8String::npos || sep == 0 || sep + 1 >= spec.size())
+            {
+            err.Sprintf("Invalid classFilter '%s'; expected 'Schema:Class', 'Schema.Class', 'ONLY Schema:Class', or an integer ECClassId.", spec.c_str());
+            return false;
+            }
+
+        Utf8String schemaPart(spec.substr(0, sep));
+        Utf8String classPart(spec.substr(sep + 1));
+        schemaPart.Trim();
+        classPart.Trim();
+        if (schemaPart.empty() || classPart.empty())
+            {
+            err.Sprintf("Invalid classFilter '%s'; expected 'Schema:Class' or 'Schema.Class'.", spec.c_str());
+            return false;
+            }
+
+        BeSQLite::Statement clsStmt;
+        DbResult rc = clsStmt.Prepare(m_db,
+            "SELECT c.Id FROM ec_Class c JOIN ec_Schema s ON s.Id = c.SchemaId"
+            " WHERE (s.Name = ?1 COLLATE NOCASE OR s.Alias = ?1 COLLATE NOCASE)"
+            "   AND c.Name = ?2 COLLATE NOCASE"
+            " LIMIT 1");
+        if (rc != BE_SQLITE_OK)
+            {
+            err = "Failed to prepare ECClass name lookup for classFilter.";
+            return false;
+            }
+        clsStmt.BindText(1, schemaPart.c_str(), BeSQLite::Statement::MakeCopy::No);
+        clsStmt.BindText(2, classPart.c_str(), BeSQLite::Statement::MakeCopy::No);
+        rc = clsStmt.Step();
+        if (rc != BE_SQLITE_ROW)
+            {
+            if (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+                err = "Geometry query interrupted while resolving classFilter.";
+            else
+                err.Sprintf("Unknown ECClass '%s:%s' in classFilter.", schemaPart.c_str(), classPart.c_str());
+            return false;
+            }
+        baseClassId = clsStmt.GetValueUInt64(0);
+        }
+    else
+        {
+        err = "classFilter must be NULL, an ECClass name ('Schema:Class' or 'ONLY Schema:Class'), or an integer ECClassId.";
+        return false;
+        }
+
+    outHasFilter = true;
+    if (exactOnly)
+        {
+        outClassIds.insert(baseClassId);
+        return true;
+        }
+
+    BeSQLite::Statement hierStmt;
+    DbResult rc = hierStmt.Prepare(m_db, "SELECT ClassId FROM ec_cache_ClassHierarchy WHERE BaseClassId = ?");
+    if (rc != BE_SQLITE_OK)
+        {
+        err = "Failed to prepare class hierarchy lookup for classFilter.";
+        return false;
+        }
+    hierStmt.BindUInt64(1, baseClassId);
+    while ((rc = hierStmt.Step()) == BE_SQLITE_ROW)
+        outClassIds.insert(hierStmt.GetValueUInt64(0));
+    if (rc != BE_SQLITE_DONE)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while expanding classFilter hierarchy."
+            : "Database error expanding classFilter hierarchy.";
+        return false;
+        }
+    outClassIds.insert(baseClassId);
+    return true;
+    }
+
 DRange3d GeometryStreamCursorReader::ReadSpatialIndexRange(BeSQLite::Statement& stmt)
     {
     return DRange3d::From(stmt.GetValueDouble(2), stmt.GetValueDouble(4), stmt.GetValueDouble(6),
@@ -1587,7 +1762,7 @@ DbResult GeometryStreamCursorReader::GetBufferedModelIndex(uint64_t modelId, bve
         if (!m_modelIndexProbe.IsPrepared())
             {
             DbResult const rc = m_modelIndexProbe.Prepare(m_db,
-                "SELECT e.Id, e.ModelId, r.MinX, r.MaxX, r.MinY, r.MaxY, r.MinZ, r.MaxZ"
+                "SELECT e.Id, e.ModelId, r.MinX, r.MaxX, r.MinY, r.MaxY, r.MinZ, r.MaxZ, e.ECClassId"
                 " FROM bis_Element e LEFT JOIN dgn_SpatialIndex r ON r.ElementId = e.Id"
                 " WHERE e.ModelId = ? LIMIT ?");
             if (rc != BE_SQLITE_OK)
@@ -1605,7 +1780,7 @@ DbResult GeometryStreamCursorReader::GetBufferedModelIndex(uint64_t modelId, bve
                 if (++rows > maxRows)
                     sample.reset();
                 else if (!m_modelIndexProbe.IsColumnNull(2))
-                    sample->push_back({m_modelIndexProbe.GetValueUInt64(0), ReadSpatialIndexRange(m_modelIndexProbe)});
+                    sample->push_back({m_modelIndexProbe.GetValueUInt64(0), ReadSpatialIndexRange(m_modelIndexProbe), m_modelIndexProbe.GetValueUInt64(8)});
                 }
             }
         m_modelIndexProbe.Reset();
@@ -1621,10 +1796,102 @@ DbResult GeometryStreamCursorReader::GetBufferedModelIndex(uint64_t modelId, bve
     return BE_SQLITE_OK;
     }
 
+bool GeometryStreamCursorReader::GetBufferedCategoryIndex(
+    uint64_t categoryId,
+    bvector<CategorySpatialElement> const*& outElements,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outElements = nullptr;
+    if (!SyncCursorMutationStamp())
+        m_bufferedCategories.clear();
+    if (!EnsureSpatialModelsLoaded(err))
+        return false;
+
+    auto cached = m_bufferedCategories.find(categoryId);
+    if (cached == m_bufferedCategories.end())
+        {
+        static constexpr size_t kMaxBufferedCategoryRows = 4096;
+        if (!m_categoryIndexProbe.IsPrepared())
+            {
+            DbResult const rc = m_categoryIndexProbe.Prepare(m_db,
+                "SELECT g.ElementId, e.ModelId,"
+                " g.Origin_X, g.Origin_Y, g.Origin_Z, g.Yaw, g.Pitch, g.Roll,"
+                " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z,"
+                " e.ECClassId"
+                " FROM bis_GeometricElement3d g"
+                " JOIN bis_Element e ON e.Id = g.ElementId"
+                " WHERE g.CategoryId = ?1 AND g.GeometryStream IS NOT NULL"
+                " LIMIT ?2");
+            if (rc != BE_SQLITE_OK)
+                {
+                err = "Failed to prepare category index probe statement.";
+                return false;
+                }
+            }
+        m_categoryIndexProbe.Reset();
+        m_categoryIndexProbe.ClearBindings();
+        m_categoryIndexProbe.BindUInt64(1, categoryId);
+        m_categoryIndexProbe.BindInt(2, static_cast<int>(kMaxBufferedCategoryRows + 1));
+
+        std::optional<bvector<CategorySpatialElement>> sample(std::in_place);
+        size_t rows = 0;
+        DbResult rc = BE_SQLITE_DONE;
+        while ((rc = m_categoryIndexProbe.Step()) == BE_SQLITE_ROW)
+            {
+            if ((++rows & 0xffu) == 0 && isInterrupted && isInterrupted())
+                {
+                m_categoryIndexProbe.Reset();
+                m_categoryIndexProbe.ClearBindings();
+                err = "Geometry query interrupted.";
+                return false;
+                }
+            if (rows > kMaxBufferedCategoryRows)
+                {
+                sample.reset();
+                break;
+                }
+            uint64_t const modelId = m_categoryIndexProbe.GetValueUInt64(1);
+            if (m_spatialModelsHolder->m_spatial.count(modelId) == 0)
+                continue;
+            DRange3d const r = ReadPlacementRange3d(m_categoryIndexProbe);
+            sample->push_back(CategorySpatialElement{
+                m_categoryIndexProbe.GetValueUInt64(0),
+                modelId,
+                m_categoryIndexProbe.GetValueUInt64(14),
+                !r.IsNull(),
+                r});
+            }
+        m_categoryIndexProbe.Reset();
+        m_categoryIndexProbe.ClearBindings();
+        if (rc != BE_SQLITE_DONE && rc != BE_SQLITE_ROW)
+            {
+            err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+                ? "Geometry query interrupted while probing category index."
+                : "Database error probing category index.";
+            return false;
+            }
+        if (m_bufferedCategories.size() >= kMaxCachedModels)
+            m_bufferedCategories.clear();
+        cached = m_bufferedCategories.emplace(categoryId, std::move(sample)).first;
+        }
+
+    if (cached->second)
+        outElements = &*cached->second;
+    return true;
+    }
+
 static NonIndexedSpatialElement ReadNonIndexedSpatialElement(BeSQLite::Statement& stmt, DgnModelId modelId)
     {
     DRange3d const range = GeometryStreamCursorReader::ReadPlacementRange3d(stmt);
-    return {stmt.GetValueId<DgnElementId>(0), modelId, !range.IsNull(), range};
+    return {
+        stmt.GetValueId<DgnElementId>(0),
+        modelId,
+        !range.IsNull(),
+        range,
+        stmt.GetValueUInt64(14),
+        stmt.IsColumnNull(15) ? 0ULL : stmt.GetValueUInt64(15)
+    };
     }
 
 bool GeometryStreamCursorReader::GetNonIndexedSpatialElements(
@@ -1664,7 +1931,8 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElements(
     DbResult rc = stmt.Prepare(m_db,
         "SELECT e.Id, e.ModelId,"
         " g.Origin_X, g.Origin_Y, g.Origin_Z, g.Yaw, g.Pitch, g.Roll,"
-        " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z"
+        " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z,"
+        " e.ECClassId, g.CategoryId"
         " FROM bis_GeometricElement3d g"
         " JOIN bis_Element e ON e.Id = g.ElementId"
         " WHERE (g.InSpatialIndex IS NULL OR g.InSpatialIndex = 0 OR g.Origin_X IS NULL)"
@@ -1793,7 +2061,8 @@ bool GeometryStreamCursorReader::GetNonIndexedSpatialElementsForModel(
         DbResult prepRc = m_nonIndexedByModelStmt.Prepare(m_db,
             "SELECT e.Id, e.ModelId,"
             " g.Origin_X, g.Origin_Y, g.Origin_Z, g.Yaw, g.Pitch, g.Roll,"
-            " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z"
+            " g.BBoxLow_X, g.BBoxLow_Y, g.BBoxLow_Z, g.BBoxHigh_X, g.BBoxHigh_Y, g.BBoxHigh_Z,"
+            " e.ECClassId, g.CategoryId"
             " FROM bis_Element e"
             " JOIN bis_GeometricElement3d g ON g.ElementId = e.Id"
             " WHERE e.ModelId = ?"

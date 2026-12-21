@@ -236,6 +236,9 @@ struct GeometryQueryValue
 
     size_t EstimateMemoryBytes() const;
     void RecomputeFlagsAndBBox();
+    bool SetLineString(GeometryFrame const&, DPoint3dCR start, DPoint3dCR end, Utf8StringR err);
+    bool SetPoint(GeometryFrame const&, uint8_t coordDim, DPoint3dCR pt, Utf8StringR err);
+    void SetEmptyPoint(GeometryFrame const&, uint8_t coordDim);
 };
 
 //=======================================================================================
@@ -244,6 +247,7 @@ struct GeometryQueryValue
 struct PreparedGeometry;
 struct OgcAtom;
 struct General3dGeometrySet;
+struct ConvexOperand;
 
 struct PreparedEntry
 {
@@ -279,6 +283,7 @@ struct PreparedGeometry : NonCopyableClass
     bvector<PreparedEntry> m_entries;
     mutable std::shared_ptr<bvector<OgcAtom>> m_ogcAtomCache;
     mutable std::shared_ptr<General3dGeometrySet> m_general3dCache;
+    mutable std::shared_ptr<ConvexOperand const> m_convexCache;
     size_t GetGeneral3dCacheBytes() const;
 
     // Engaged only while the scalar LRU retains this value. Charge new allocations
@@ -306,6 +311,8 @@ bool ParseWkt(Utf8CP wkt, int32_t srid, GeometryQueryValue& outVal, Utf8StringR 
 bool ParseWkb(Byte const* data, size_t size, int32_t srid, GeometryQueryValue& outVal, Utf8StringR err);
 bool WriteWkt(GeometryQueryValue const& val, Utf8StringR outWkt, Utf8StringR err);
 bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR err);
+bool ParseGeoJson(Utf8CP json, int32_t srid, GeometryQueryValue& outVal, Utf8StringR err);
+bool WriteGeoJson(GeometryQueryValue const& val, Utf8StringR outJson, Utf8StringR err);
 
 // Helper for extracting linear polygon/ring coordinates from a CurveVector.
 struct LinearOgcMember

@@ -4,8 +4,12 @@
 *--------------------------------------------------------------------------------------------*/
 #include "DgnPlatformInternal.h"
 #include "GeometryQueryOpsInternal.h"
+#include <DgnPlatform/DgnGeoCoord.h>
+#include <Vu/VuApi.h>
 #include <algorithm>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 
 BEGIN_BENTLEY_DGN_NAMESPACE
 
@@ -1615,6 +1619,2863 @@ bool OgcArea2d(PreparedGeometry const& a, double& outArea, InterruptCheck const&
             outArea += std::fabs(area);
             }
         }
+    return true;
+    }
+
+bool ValidateOgc2dQueryGeometry(PreparedGeometry const& geom, Utf8CP opName, InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    if (geom.m_value.m_isEmpty)
+        return true;
+    bvector<OgcAtom> const* atoms = nullptr;
+    return GetOgcAtoms(geom, opName, atoms, isInterrupted, err);
+    }
+
+bool OgcCentroid2d(PreparedGeometry const& a, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    bvector<OgcAtom> const* pAtoms = nullptr;
+    if (!GetOgcAtoms(a, "ST_Centroid", pAtoms, isInterrupted, err))
+        return false;
+    bvector<OgcAtom> const& atoms = *pAtoms;
+    if (atoms.empty())
+        {
+        outValue.SetEmptyPoint(a.m_value.m_frame, 2);
+        return true;
+        }
+
+    bool hasPoly = false;
+    bool hasLine = false;
+    for (OgcAtom const& atom : atoms)
+        {
+        if (atom.m_kind == OgcAtomKind::Polygon)
+            hasPoly = true;
+        else if (atom.m_kind == OgcAtomKind::LineString)
+            hasLine = true;
+        }
+
+    double sumX = 0.0;
+    double sumY = 0.0;
+    double totalWeight = 0.0;
+
+    if (hasPoly)
+        {
+        for (OgcAtom const& atom : atoms)
+            {
+            if (!CheckInterrupt(isInterrupted, err))
+                return false;
+            if (atom.m_kind == OgcAtomKind::Polygon && atom.m_curveVectorXY.IsValid())
+                {
+                DPoint3d c;
+                double area = 0.0;
+                if (atom.m_curveVectorXY->CentroidAreaXY(c, area) && std::isfinite(area) && std::isfinite(c.x) && std::isfinite(c.y))
+                    {
+                    double const w = std::fabs(area);
+                    if (w > 0.0)
+                        {
+                        sumX += c.x * w;
+                        sumY += c.y * w;
+                        totalWeight += w;
+                        }
+                    }
+                }
+            }
+        if (totalWeight <= Tolerance::ProjectedArea)
+            {
+            // Degenerate zero-XY-area polygon(s): fall back to boundary length, then vertices.
+            auto collectRings = [](CurveVectorCR cv, bvector<bvector<DPoint3d>>& rings, auto& self) -> void
+                {
+                for (ICurvePrimitivePtr const& prim : cv)
+                    {
+                    if (!prim.IsValid())
+                        continue;
+                    if (auto const* childCv = prim->GetChildCurveVectorCP())
+                        self(*childCv, rings, self);
+                    else if (auto const* ls = prim->GetLineStringCP())
+                        rings.push_back(*ls);
+                    else
+                        {
+                        DSegment3d seg;
+                        if (prim->TryGetLine(seg))
+                            rings.push_back({seg.point[0], seg.point[1]});
+                        }
+                    }
+                };
+            bvector<bvector<DPoint3d>> rings;
+            for (OgcAtom const& atom : atoms)
+                {
+                if (atom.m_kind == OgcAtomKind::Polygon && atom.m_curveVectorXY.IsValid())
+                    collectRings(*atom.m_curveVectorXY, rings, collectRings);
+                }
+
+            sumX = sumY = totalWeight = 0.0;
+            for (bvector<DPoint3d> const& ring : rings)
+                {
+                for (size_t i = 0; i + 1 < ring.size(); ++i)
+                    {
+                    double const len = DistXY(ring[i], ring[i + 1]);
+                    if (len > 0.0)
+                        {
+                        sumX += 0.5 * (ring[i].x + ring[i + 1].x) * len;
+                        sumY += 0.5 * (ring[i].y + ring[i + 1].y) * len;
+                        totalWeight += len;
+                        }
+                    }
+                }
+            if (totalWeight <= Tolerance::Distance)
+                {
+                sumX = sumY = totalWeight = 0.0;
+                for (bvector<DPoint3d> const& ring : rings)
+                    {
+                    size_t const n = (ring.size() > 1) ? (ring.size() - 1) : ring.size();
+                    for (size_t i = 0; i < n; ++i)
+                        {
+                        sumX += ring[i].x;
+                        sumY += ring[i].y;
+                        totalWeight += 1.0;
+                        }
+                    }
+                }
+            }
+        }
+    else if (hasLine)
+        {
+        for (OgcAtom const& atom : atoms)
+            {
+            if (!CheckInterrupt(isInterrupted, err))
+                return false;
+            if (atom.m_kind != OgcAtomKind::LineString)
+                continue;
+            for (size_t i = 0; i + 1 < atom.m_linePoints.size(); ++i)
+                {
+                double const len = DistXY(atom.m_linePoints[i], atom.m_linePoints[i + 1]);
+                if (len > 0.0)
+                    {
+                    sumX += 0.5 * (atom.m_linePoints[i].x + atom.m_linePoints[i + 1].x) * len;
+                    sumY += 0.5 * (atom.m_linePoints[i].y + atom.m_linePoints[i + 1].y) * len;
+                    totalWeight += len;
+                    }
+                }
+            }
+        if (totalWeight <= Tolerance::Distance)
+            {
+            sumX = sumY = totalWeight = 0.0;
+            for (OgcAtom const& atom : atoms)
+                {
+                if (atom.m_kind != OgcAtomKind::LineString)
+                    continue;
+                for (DPoint3dCR pt : atom.m_linePoints)
+                    {
+                    sumX += pt.x;
+                    sumY += pt.y;
+                    totalWeight += 1.0;
+                    }
+                }
+            }
+        }
+    else
+        {
+        for (OgcAtom const& atom : atoms)
+            {
+            if (!CheckInterrupt(isInterrupted, err))
+                return false;
+            if (atom.m_kind == OgcAtomKind::Point)
+                {
+                sumX += atom.m_point.x;
+                sumY += atom.m_point.y;
+                totalWeight += 1.0;
+                }
+            }
+        }
+
+    if (totalWeight <= 0.0)
+        {
+        outValue.SetEmptyPoint(a.m_value.m_frame, 2);
+        return true;
+        }
+    double const cx = sumX / totalWeight;
+    double const cy = sumY / totalWeight;
+    if (!std::isfinite(cx) || !std::isfinite(cy))
+        {
+        err = "ST_Centroid produced a non-finite coordinate.";
+        return false;
+        }
+    return outValue.SetPoint(a.m_value.m_frame, 2, DPoint3d::From(cx, cy, 0.0), err);
+    }
+
+//=======================================================================================
+// P2 2D OGC Construction, Set Operations, Linear Referencing, Buffer & CRS Transform
+//=======================================================================================
+namespace {
+
+static bool AppendOgcPointEntry(DPoint3dCR pt, bvector<GeometryEntry>& outEntries, Utf8StringR err)
+    {
+    if (outEntries.size() >= kMaxEntriesPerValue)
+        {
+        err = "Geometry output exceeds maximum entry count.";
+        return false;
+        }
+    IGeometryPtr ig = IGeometry::Create(ICurvePrimitive::CreatePointString(&pt, 1));
+    if (!ig.IsValid())
+        {
+        err = "Failed to build OGC Point entry.";
+        return false;
+        }
+    GeometryEntry entry;
+    entry.m_kind = EntryKind::Point;
+    entry.m_ogcType = OgcType::Point;
+    entry.m_liveGeom = ig;
+    BentleyGeometryFlatBuffer::GeometryToBytes(*ig, entry.m_payload);
+    entry.m_subRange = DRange3d::From(pt);
+    entry.m_hasSubRange = true;
+    outEntries.push_back(std::move(entry));
+    return true;
+    }
+
+static bool AppendOgcLineStringEntry(bvector<DPoint3d> const& pts, bvector<GeometryEntry>& outEntries, Utf8StringR err)
+    {
+    if (pts.size() < 2)
+        return true;
+    if (outEntries.size() >= kMaxEntriesPerValue)
+        {
+        err = "Geometry output exceeds maximum entry count.";
+        return false;
+        }
+    IGeometryPtr ig = IGeometry::Create(ICurvePrimitive::CreateLineString(pts));
+    if (!ig.IsValid())
+        {
+        err = "Failed to build OGC LineString entry.";
+        return false;
+        }
+    GeometryEntry entry;
+    entry.m_kind = EntryKind::LineString;
+    entry.m_ogcType = OgcType::LineString;
+    entry.m_liveGeom = ig;
+    BentleyGeometryFlatBuffer::GeometryToBytes(*ig, entry.m_payload);
+    DRange3d r;
+    if (ig->TryGetRange(r) && !r.IsNull())
+        {
+        entry.m_subRange = r;
+        entry.m_hasSubRange = true;
+        }
+    outEntries.push_back(std::move(entry));
+    return true;
+    }
+
+static void CollectCurveVectorRings(CurveVectorCR cv, bvector<bvector<DPoint3d>>& outRings)
+    {
+    for (ICurvePrimitivePtr const& prim : cv)
+        {
+        if (!prim.IsValid())
+            continue;
+        if (auto const* childCv = prim->GetChildCurveVectorCP())
+            CollectCurveVectorRings(*childCv, outRings);
+        else if (auto const* ls = prim->GetLineStringCP())
+            {
+            if (ls->size() >= 2)
+                outRings.push_back(*ls);
+            }
+        else
+            {
+            DSegment3d seg;
+            if (prim->TryGetLine(seg))
+                outRings.push_back({seg.point[0], seg.point[1]});
+            }
+        }
+    }
+
+static void CollectAtomVerticesXY(bvector<OgcAtom> const& atoms, bvector<DPoint3d>& outPts)
+    {
+    for (OgcAtom const& atom : atoms)
+        {
+        if (atom.m_kind == OgcAtomKind::Point)
+            outPts.push_back(ToXY(atom.m_point));
+        else if (atom.m_kind == OgcAtomKind::LineString)
+            {
+            for (DPoint3dCR p : atom.m_linePoints)
+                outPts.push_back(ToXY(p));
+            }
+        else if (atom.m_kind == OgcAtomKind::Polygon && atom.m_curveVectorXY.IsValid())
+            {
+            bvector<bvector<DPoint3d>> rings;
+            CollectCurveVectorRings(*atom.m_curveVectorXY, rings);
+            for (auto const& ring : rings)
+                {
+                for (DPoint3dCR p : ring)
+                    outPts.push_back(ToXY(p));
+                }
+            }
+        }
+    }
+
+static double ComputeSignedRingAreaXY(bvector<DPoint3d> const& pts)
+    {
+    if (pts.size() < 3)
+        return 0.0;
+    double area2 = 0.0;
+    size_t const n = pts.size();
+    for (size_t i = 0; i < n; ++i)
+        {
+        DPoint3dCR a = pts[i];
+        DPoint3dCR b = pts[(i + 1) % n];
+        area2 += (a.x * b.y - b.x * a.y);
+        }
+    return 0.5 * area2;
+    }
+
+static bool AppendCleanRegionEntries(
+    CurveVectorPtr const& region,
+    TransformCR unshift,
+    Utf8CP opName,
+    bvector<GeometryEntry>& outEntries,
+    Utf8StringR err)
+    {
+    if (!region.IsValid() || region->empty())
+        return true;
+
+    DPoint3d c;
+    double area = 0.0;
+    if (!region->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
+        return true;
+
+    CurveVectorPtr worldCv = unshift.IsIdentity() ? region : region->Clone(unshift);
+    if (!worldCv.IsValid())
+        {
+        err.Sprintf("%s failed to transform output polygon back to world coordinates.", opName);
+        return false;
+        }
+    return AppendDecomposedLinearCurveVectorEntries(*worldCv, opName, outEntries, err);
+    }
+
+struct Seg2d
+{
+    DPoint3d m_a;
+    DPoint3d m_b;
+};
+
+static void CollectLineSegments2d(bvector<bvector<DPoint3d>> const& lines, bvector<Seg2d>& outSegs)
+    {
+    for (auto const& line : lines)
+        {
+        for (size_t i = 0; i + 1 < line.size(); ++i)
+            {
+            if (DistXY(line[i], line[i + 1]) > Tolerance::Distance)
+                outSegs.push_back(Seg2d{ToXY(line[i]), ToXY(line[i + 1])});
+            }
+        }
+    }
+
+static void CollectRegionBoundarySegments2d(CurveVectorPtr const& region, bvector<Seg2d>& outSegs)
+    {
+    if (!region.IsValid())
+        return;
+    bvector<bvector<DPoint3d>> rings;
+    CollectCurveVectorRings(*region, rings);
+    CollectLineSegments2d(rings, outSegs);
+    }
+
+// Split a polyline against an XY region, collecting contiguous sub-polylines classified as Inside, On, or Outside.
+static bool SplitPolylineByRegion2d(
+    bvector<DPoint3d> const& pts,
+    CurveVectorR region,
+    bvector<bvector<DPoint3d>>* outInside,
+    bvector<bvector<DPoint3d>>* outOn,
+    bvector<bvector<DPoint3d>>* outOutside,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    enum class Loc : uint8_t { None, Inside, On, Outside };
+    Loc curLoc = Loc::None;
+    bvector<DPoint3d> curChain;
+
+    auto flushChain = [&]()
+        {
+        if (curChain.size() >= 2)
+            {
+            if (curLoc == Loc::Inside && outInside != nullptr)
+                outInside->push_back(curChain);
+            else if (curLoc == Loc::On && outOn != nullptr)
+                outOn->push_back(curChain);
+            else if (curLoc == Loc::Outside && outOutside != nullptr)
+                outOutside->push_back(curChain);
+            }
+        curChain.clear();
+        curLoc = Loc::None;
+        };
+
+    auto pushSubSeg = [&](Loc loc, DPoint3dCR p0, DPoint3dCR p1)
+        {
+        if (DistXY(p0, p1) <= Tolerance::Distance)
+            return;
+        if (loc == curLoc && !curChain.empty() && DistXY(curChain.back(), p0) <= Tolerance::Distance)
+            {
+            curChain.push_back(p1);
+            }
+        else
+            {
+            flushChain();
+            curLoc = loc;
+            curChain.push_back(p0);
+            curChain.push_back(p1);
+            }
+        };
+
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+        {
+        if ((i & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
+            return false;
+        DPoint3d const p0 = ToXY(pts[i]);
+        DPoint3d const p1 = ToXY(pts[i + 1]);
+        double const segLen = DistXY(p0, p1);
+        if (segLen <= Tolerance::Distance)
+            continue;
+
+        bvector<double> fracs = {0.0, 1.0};
+        double const invLenSq = 1.0 / (segLen * segLen);
+        auto proj = [&](DPoint3dCR q) -> double
+            {
+            return std::clamp(((q.x - p0.x) * (p1.x - p0.x) + (q.y - p0.y) * (p1.y - p0.y)) * invLenSq, 0.0, 1.0);
+            };
+
+        CurveVectorPtr segCv = CurveVector::CreateLinear(bvector<DPoint3d>{p0, p1}, CurveVector::BOUNDARY_TYPE_Open);
+        CurveVectorPtr interSeg = CurveVector::Create(CurveVector::BOUNDARY_TYPE_None);
+        CurveVectorPtr interReg = CurveVector::Create(CurveVector::BOUNDARY_TYPE_None);
+        CurveCurve::IntersectionsXY(*interSeg, *interReg, *segCv, region, nullptr);
+        for (ICurvePrimitivePtr const& hit : *interSeg)
+            {
+            DPoint3d hs, he;
+            if (hit.IsValid() && hit->GetStartEnd(hs, he))
+                {
+                fracs.push_back(proj(hs));
+                fracs.push_back(proj(he));
+                }
+            }
+        std::sort(fracs.begin(), fracs.end());
+
+        double const fracTol = Tolerance::Fraction(segLen);
+        for (size_t k = 0; k + 1 < fracs.size(); ++k)
+            {
+            if (fracs[k + 1] - fracs[k] <= fracTol)
+                continue;
+            DPoint3d const sa = DPoint3d::FromInterpolate(p0, fracs[k], p1);
+            DPoint3d const sb = DPoint3d::FromInterpolate(p0, fracs[k + 1], p1);
+            DPoint3d const mid = DPoint3d::FromInterpolate(sa, 0.5, sb);
+            auto const inOut = region.PointInOnOutXY(mid);
+            Loc loc = Loc::Outside;
+            if (inOut == CurveVector::INOUT_In)
+                loc = Loc::Inside;
+            else if (inOut == CurveVector::INOUT_On)
+                loc = Loc::On;
+            pushSubSeg(loc, sa, sb);
+            }
+        }
+    flushChain();
+    return true;
+    }
+
+// Intersect two 2D segments: outputs either a single crossing point or a collinear overlapping sub-segment.
+static void IntersectSegments2d(
+    Seg2d const& s0,
+    Seg2d const& s1,
+    bvector<DPoint3d>& outCrossPoints,
+    bvector<Seg2d>& outOverlapSegs)
+    {
+    double const dx0 = s0.m_b.x - s0.m_a.x, dy0 = s0.m_b.y - s0.m_a.y;
+    double const dx1 = s1.m_b.x - s1.m_a.x, dy1 = s1.m_b.y - s1.m_a.y;
+    double const len0 = std::hypot(dx0, dy0);
+    double const len1 = std::hypot(dx1, dy1);
+    if (len0 <= Tolerance::Distance || len1 <= Tolerance::Distance)
+        return;
+
+    // Quick AABB reject
+    if (std::max(s0.m_a.x, s0.m_b.x) < std::min(s1.m_a.x, s1.m_b.x) - Tolerance::Distance
+        || std::max(s1.m_a.x, s1.m_b.x) < std::min(s0.m_a.x, s0.m_b.x) - Tolerance::Distance
+        || std::max(s0.m_a.y, s0.m_b.y) < std::min(s1.m_a.y, s1.m_b.y) - Tolerance::Distance
+        || std::max(s1.m_a.y, s1.m_b.y) < std::min(s0.m_a.y, s0.m_b.y) - Tolerance::Distance)
+        return;
+
+    double const cross = dx0 * dy1 - dy0 * dx1;
+    double const sinAngle = std::fabs(cross) / (len0 * len1);
+    if (sinAngle <= Tolerance::ParallelSine)
+        {
+        // Parallel: check collinearity (perpendicular distance from s1.m_a to line s0).
+        double const perp = std::fabs((s1.m_a.x - s0.m_a.x) * dy0 - (s1.m_a.y - s0.m_a.y) * dx0) / len0;
+        if (perp > Tolerance::Distance)
+            return;
+        double const invLenSq = 1.0 / (len0 * len0);
+        double tA = ((s1.m_a.x - s0.m_a.x) * dx0 + (s1.m_a.y - s0.m_a.y) * dy0) * invLenSq;
+        double tB = ((s1.m_b.x - s0.m_a.x) * dx0 + (s1.m_b.y - s0.m_a.y) * dy0) * invLenSq;
+        if (tA > tB)
+            std::swap(tA, tB);
+        double const fracTol = Tolerance::Fraction(len0);
+        double const lo = std::max(0.0, tA);
+        double const hi = std::min(1.0, tB);
+        if (hi < lo - fracTol)
+            return;
+        if (hi - lo <= fracTol)
+            {
+            double const tm = std::clamp(0.5 * (lo + hi), 0.0, 1.0);
+            outCrossPoints.push_back(DPoint3d::FromInterpolate(s0.m_a, tm, s0.m_b));
+            }
+        else
+            {
+            outOverlapSegs.push_back(Seg2d{
+                DPoint3d::FromInterpolate(s0.m_a, lo, s0.m_b),
+                DPoint3d::FromInterpolate(s0.m_a, hi, s0.m_b)});
+            }
+        return;
+        }
+
+    double const rx = s1.m_a.x - s0.m_a.x;
+    double const ry = s1.m_a.y - s0.m_a.y;
+    double const t = (rx * dy1 - ry * dx1) / cross;
+    double const u = (rx * dy0 - ry * dx0) / cross;
+    double const tolT = Tolerance::Fraction(len0);
+    double const tolU = Tolerance::Fraction(len1);
+    if (t >= -tolT && t <= 1.0 + tolT && u >= -tolU && u <= 1.0 + tolU)
+        {
+        double const tc = std::clamp(t, 0.0, 1.0);
+        outCrossPoints.push_back(DPoint3d::FromInterpolate(s0.m_a, tc, s0.m_b));
+        }
+    }
+
+// Subtract all collinearly overlapping portions of `subtractSegs` from a polyline, emitting surviving sub-polylines.
+static void SubtractCollinearSegmentsFromPolyline2d(
+    bvector<DPoint3d> const& pts,
+    bvector<Seg2d> const& subtractSegs,
+    bvector<bvector<DPoint3d>>& outLines)
+    {
+    bvector<DPoint3d> curChain;
+    auto flush = [&]()
+        {
+        if (curChain.size() >= 2)
+            outLines.push_back(curChain);
+        curChain.clear();
+        };
+    auto pushSeg = [&](DPoint3dCR a, DPoint3dCR b)
+        {
+        if (DistXY(a, b) <= Tolerance::Distance)
+            return;
+        if (!curChain.empty() && DistXY(curChain.back(), a) <= Tolerance::Distance)
+            curChain.push_back(b);
+        else
+            {
+            flush();
+            curChain.push_back(a);
+            curChain.push_back(b);
+            }
+        };
+
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+        {
+        DPoint3d const p0 = ToXY(pts[i]);
+        DPoint3d const p1 = ToXY(pts[i + 1]);
+        double const dx0 = p1.x - p0.x, dy0 = p1.y - p0.y;
+        double const len0 = std::hypot(dx0, dy0);
+        if (len0 <= Tolerance::Distance)
+            continue;
+        double const invLenSq = 1.0 / (len0 * len0);
+        double const fracTol = Tolerance::Fraction(len0);
+
+        bvector<std::pair<double, double>> removed;
+        for (Seg2d const& sub : subtractSegs)
+            {
+            double const dx1 = sub.m_b.x - sub.m_a.x, dy1 = sub.m_b.y - sub.m_a.y;
+            double const len1 = std::hypot(dx1, dy1);
+            if (len1 <= Tolerance::Distance)
+                continue;
+            double const sinAngle = std::fabs(dx0 * dy1 - dy0 * dx1) / (len0 * len1);
+            if (sinAngle > Tolerance::ParallelSine)
+                continue;
+            double const perp = std::fabs((sub.m_a.x - p0.x) * dy0 - (sub.m_a.y - p0.y) * dx0) / len0;
+            if (perp > Tolerance::Distance)
+                continue;
+            double tA = ((sub.m_a.x - p0.x) * dx0 + (sub.m_a.y - p0.y) * dy0) * invLenSq;
+            double tB = ((sub.m_b.x - p0.x) * dx0 + (sub.m_b.y - p0.y) * dy0) * invLenSq;
+            if (tA > tB)
+                std::swap(tA, tB);
+            double const lo = std::max(0.0, tA);
+            double const hi = std::min(1.0, tB);
+            if (hi - lo > fracTol)
+                removed.emplace_back(lo, hi);
+            }
+
+        if (removed.empty())
+            {
+            pushSeg(p0, p1);
+            continue;
+            }
+        std::sort(removed.begin(), removed.end());
+        double cur = 0.0;
+        for (auto const& iv : removed)
+            {
+            if (iv.first > cur + fracTol)
+                pushSeg(DPoint3d::FromInterpolate(p0, cur, p1), DPoint3d::FromInterpolate(p0, iv.first, p1));
+            cur = std::max(cur, iv.second);
+            }
+        if (1.0 > cur + fracTol)
+            pushSeg(DPoint3d::FromInterpolate(p0, cur, p1), p1);
+        }
+    flush();
+    }
+
+static bool IsPointCoveredByRegionOrLines2d(
+    DPoint3dCR p,
+    CurveVectorPtr const& region,
+    bvector<bvector<DPoint3d>> const& lines)
+    {
+    if (region.IsValid())
+        {
+        auto const io = region->PointInOnOutXY(p);
+        if (io == CurveVector::INOUT_In || io == CurveVector::INOUT_On)
+            return true;
+        }
+    for (auto const& line : lines)
+        {
+        for (size_t i = 0; i + 1 < line.size(); ++i)
+            {
+            if (PointToSegmentDistance2d(p, line[i], line[i + 1]) <= Tolerance::Distance)
+                return true;
+            }
+        }
+    return false;
+    }
+
+static void DeduplicatePoints2d(bvector<DPoint3d> const& inPts, bvector<DPoint3d>& outPts)
+    {
+    outPts.clear();
+    for (DPoint3dCR p : inPts)
+        {
+        bool dup = false;
+        for (DPoint3dCR q : outPts)
+            {
+            if (DistXY(p, q) <= Tolerance::Distance)
+                {
+                dup = true;
+                break;
+                }
+            }
+        if (!dup)
+            outPts.push_back(ToXY(p));
+        }
+    }
+
+// Chain contiguous segments (sharing endpoints within Tolerance::Distance) into clean polylines.
+static void ChainSegmentsIntoPolylines2d(bvector<Seg2d> const& segs, bvector<bvector<DPoint3d>>& outLines)
+    {
+    bvector<Seg2d> filtered;
+    for (Seg2d const& s : segs)
+        {
+        if (DistXY(s.m_a, s.m_b) <= Tolerance::Distance)
+            continue;
+        bool dup = false;
+        for (Seg2d const& f : filtered)
+            {
+            if ((DistXY(s.m_a, f.m_a) <= Tolerance::Distance && DistXY(s.m_b, f.m_b) <= Tolerance::Distance)
+                || (DistXY(s.m_a, f.m_b) <= Tolerance::Distance && DistXY(s.m_b, f.m_a) <= Tolerance::Distance))
+                {
+                dup = true;
+                break;
+                }
+            }
+        if (!dup)
+            filtered.push_back(s);
+        }
+
+    bvector<bool> used(filtered.size(), false);
+    for (size_t i = 0; i < filtered.size(); ++i)
+        {
+        if (used[i])
+            continue;
+        used[i] = true;
+        bvector<DPoint3d> chain = {filtered[i].m_a, filtered[i].m_b};
+        bool extended = true;
+        while (extended)
+            {
+            extended = false;
+            for (size_t j = 0; j < filtered.size(); ++j)
+                {
+                if (used[j])
+                    continue;
+                if (DistXY(chain.back(), filtered[j].m_a) <= Tolerance::Distance)
+                    {
+                    chain.push_back(filtered[j].m_b);
+                    used[j] = true;
+                    extended = true;
+                    }
+                else if (DistXY(chain.back(), filtered[j].m_b) <= Tolerance::Distance)
+                    {
+                    chain.push_back(filtered[j].m_a);
+                    used[j] = true;
+                    extended = true;
+                    }
+                else if (DistXY(chain.front(), filtered[j].m_b) <= Tolerance::Distance)
+                    {
+                    chain.insert(chain.begin(), filtered[j].m_a);
+                    used[j] = true;
+                    extended = true;
+                    }
+                else if (DistXY(chain.front(), filtered[j].m_a) <= Tolerance::Distance)
+                    {
+                    chain.insert(chain.begin(), filtered[j].m_b);
+                    used[j] = true;
+                    extended = true;
+                    }
+                }
+            }
+        outLines.push_back(std::move(chain));
+        }
+    }
+
+static bool FinalizeOgc2dResult(
+    GeometryFrame const& frame,
+    CurveVectorPtr const& outRegion,
+    bvector<bvector<DPoint3d>> const& outLines,
+    bvector<DPoint3d> const& outPoints,
+    TransformCR unshift,
+    double approxTolerance,
+    Utf8CP opName,
+    GeometryQueryValue& outValue,
+    Utf8StringR err)
+    {
+    outValue = GeometryQueryValue();
+    outValue.m_frame = frame;
+    outValue.m_coordDim = 2;
+    outValue.m_sourceKind = SourceKind::Ogc;
+    outValue.m_approximationTolerance = approxTolerance;
+
+    if (!AppendCleanRegionEntries(outRegion, unshift, opName, outValue.m_entries, err))
+        return false;
+
+    for (auto const& line : outLines)
+        {
+        if (line.size() < 2)
+            continue;
+        bvector<DPoint3d> worldLine;
+        worldLine.reserve(line.size());
+        for (DPoint3dCR p : line)
+            {
+            DPoint3d wp;
+            unshift.Multiply(wp, p);
+            wp.z = 0.0;
+            worldLine.push_back(wp);
+            }
+        if (!AppendOgcLineStringEntry(worldLine, outValue.m_entries, err))
+            return false;
+        }
+
+    for (DPoint3dCR p : outPoints)
+        {
+        DPoint3d wp;
+        unshift.Multiply(wp, p);
+        wp.z = 0.0;
+        if (!AppendOgcPointEntry(wp, outValue.m_entries, err))
+            return false;
+        }
+
+    outValue.m_ogcRootType = outValue.m_entries.empty() ? OgcType::GeometryCollection : InferOgcRootType(outValue.m_entries);
+    outValue.RecomputeFlagsAndBBox();
+    return true;
+    }
+
+static void ComputeLocalOriginXY(bvector<OgcAtom> const& atomsA, bvector<OgcAtom> const* atomsB, double& outCenterX, double& outCenterY)
+    {
+    outCenterX = 0.0;
+    outCenterY = 0.0;
+    DRange3d box = DRange3d::NullRange();
+    for (OgcAtom const& a : atomsA)
+        box.Extend(a.m_box);
+    if (atomsB != nullptr)
+        {
+        for (OgcAtom const& b : *atomsB)
+            box.Extend(b.m_box);
+        }
+    if (!box.IsNull())
+        {
+        double const mx = 0.5 * (box.low.x + box.high.x);
+        double const my = 0.5 * (box.low.y + box.high.y);
+        if (std::isfinite(mx) && std::isfinite(my))
+            {
+            outCenterX = mx;
+            outCenterY = my;
+            }
+        }
+    }
+
+static void ShiftAtomsXY(bvector<OgcAtom>& atoms, TransformCR shiftXY)
+    {
+    if (shiftXY.IsIdentity())
+        return;
+    for (OgcAtom& a : atoms)
+        {
+        shiftXY.Multiply(a.m_point, a.m_point);
+        for (DPoint3d& lp : a.m_linePoints)
+            shiftXY.Multiply(lp, lp);
+        if (a.m_curveVectorXY.IsValid())
+            a.m_curveVectorXY = a.m_curveVectorXY->Clone(shiftXY);
+        }
+    }
+
+static void ExtractAtomLayersXY(
+    bvector<OgcAtom> const& atoms,
+    bvector<bvector<DPoint3d>>& outLines,
+    bvector<DPoint3d>& outPoints)
+    {
+    for (OgcAtom const& a : atoms)
+        {
+        if (a.m_kind == OgcAtomKind::Point)
+            outPoints.push_back(ToXY(a.m_point));
+        else if (a.m_kind == OgcAtomKind::LineString && a.m_linePoints.size() >= 2)
+            {
+            bvector<DPoint3d> xy;
+            xy.reserve(a.m_linePoints.size());
+            for (DPoint3dCR p : a.m_linePoints)
+                xy.push_back(ToXY(p));
+            outLines.push_back(std::move(xy));
+            }
+        }
+    }
+
+static CurveVectorPtr BuildCirclePolygonXY(DPoint3dCR center, double radius, size_t numSegments)
+    {
+    bvector<DPoint3d> pts;
+    pts.reserve(numSegments + 1);
+    double const dTheta = msGeomConst_2pi / static_cast<double>(numSegments);
+    for (size_t i = 0; i < numSegments; ++i)
+        {
+        double const theta = static_cast<double>(i) * dTheta;
+        pts.push_back(DPoint3d::FromXYZ(center.x + radius * std::cos(theta), center.y + radius * std::sin(theta), 0.0));
+        }
+    pts.push_back(pts.front());
+    return CurveVector::CreateLinear(pts, CurveVector::BOUNDARY_TYPE_Outer);
+    }
+
+static CurveVectorPtr BuildSegmentStadiumXY(DPoint3dCR a, DPoint3dCR b, double radius, size_t circleSegments)
+    {
+    double const dx = b.x - a.x;
+    double const dy = b.y - a.y;
+    double const len = std::hypot(dx, dy);
+    if (len <= Tolerance::Distance)
+        return BuildCirclePolygonXY(a, radius, circleSegments);
+
+    size_t const halfSegs = std::max<size_t>(4, circleSegments / 2);
+    double const baseAngle = std::atan2(dy, dx);
+    double const step = msGeomConst_pi / static_cast<double>(halfSegs);
+
+    bvector<DPoint3d> pts;
+    pts.reserve(2 * halfSegs + 3);
+    // Semicircle around b from right normal (baseAngle - pi/2) CCW to left normal (baseAngle + pi/2).
+    double const startB = baseAngle - msGeomConst_piOver2;
+    for (size_t i = 0; i <= halfSegs; ++i)
+        {
+        double const theta = startB + static_cast<double>(i) * step;
+        pts.push_back(DPoint3d::FromXYZ(b.x + radius * std::cos(theta), b.y + radius * std::sin(theta), 0.0));
+        }
+    // Semicircle around a from left normal (baseAngle + pi/2) CCW to right normal (baseAngle + 3*pi/2).
+    double const startA = baseAngle + msGeomConst_piOver2;
+    for (size_t i = 0; i <= halfSegs; ++i)
+        {
+        double const theta = startA + static_cast<double>(i) * step;
+        pts.push_back(DPoint3d::FromXYZ(a.x + radius * std::cos(theta), a.y + radius * std::sin(theta), 0.0));
+        }
+    pts.push_back(pts.front());
+    return CurveVector::CreateLinear(pts, CurveVector::BOUNDARY_TYPE_Outer);
+    }
+
+// Thread-safe EPSG -> BaseGCS cache (CS-Map uses global error state so all GCS lookups & reprojections share s_geoCoordMutex).
+static std::mutex s_geoCoordMutex;
+static std::unordered_map<int32_t, GeoCoordinates::BaseGCSPtr> s_epsgGcsCache;
+
+static GeoCoordinates::BaseGCSPtr ResolveEpsgGcsLocked(int32_t epsgCode, Utf8StringR err)
+    {
+    if (epsgCode <= 0)
+        {
+        err.Sprintf("ST_Transform requires a positive EPSG SRID (got %d).", epsgCode);
+        return nullptr;
+        }
+    auto it = s_epsgGcsCache.find(epsgCode);
+    if (it != s_epsgGcsCache.end())
+        return it->second;
+
+    T_HOST.GetGeoCoordinationAdmin()._GetServices();
+    if (!GeoCoordinates::BaseGCS::IsLibraryInitialized())
+        {
+        err = "ST_Transform: GeoCoord coordinate system library is not initialized.";
+        return nullptr;
+        }
+
+    GeoCoordinates::BaseGCSPtr gcs = GeoCoordinates::BaseGCS::CreateGCS();
+    StatusInt warning = SUCCESS;
+    Utf8String msg;
+    if (gcs.IsValid() && SUCCESS == gcs->InitFromEPSGCode(&warning, &msg, epsgCode) && gcs->IsValid())
+        {
+        gcs->SetReprojectElevation(true);
+        s_epsgGcsCache.emplace(epsgCode, gcs);
+        return gcs;
+        }
+
+    // Explicit fallback for WGS84 geographic (EPSG:4326 -> CS-Map "LL84").
+    if (epsgCode == 4326)
+        {
+        GeoCoordinates::BaseGCSPtr ll84 = GeoCoordinates::BaseGCS::CreateGCS("LL84");
+        if (ll84.IsValid() && ll84->IsValid())
+            {
+            ll84->SetReprojectElevation(true);
+            s_epsgGcsCache.emplace(epsgCode, ll84);
+            return ll84;
+            }
+        }
+
+    err.Sprintf("ST_Transform: unknown or unsupported EPSG SRID %d%s%s.",
+        epsgCode, msg.empty() ? "" : ": ", msg.c_str());
+    return nullptr;
+    }
+
+static bool IsHardReprojectError(ReprojectStatus st)
+    {
+    return st != REPROJECT_Success
+        && st != REPROJECT_CSMAPERR_OutOfUsefulRange
+        && st != REPROJECT_CSMAPERR_VerticalDatumConversionError;
+    }
+
+} // anonymous namespace
+
+bool OgcConvexHull2d(PreparedGeometry const& a, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    bvector<OgcAtom> const* pAtoms = nullptr;
+    if (!GetOgcAtoms(a, "ST_ConvexHull", pAtoms, isInterrupted, err))
+        return false;
+    bvector<OgcAtom> const& atoms = *pAtoms;
+
+    outValue = GeometryQueryValue();
+    outValue.m_frame = a.m_value.m_frame;
+    outValue.m_coordDim = 2;
+    outValue.m_sourceKind = SourceKind::Ogc;
+
+    if (atoms.empty())
+        {
+        outValue.m_ogcRootType = OgcType::GeometryCollection;
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        }
+
+    bvector<DPoint3d> rawPts;
+    CollectAtomVerticesXY(atoms, rawPts);
+    if (rawPts.empty())
+        {
+        outValue.m_ogcRootType = OgcType::GeometryCollection;
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        }
+
+    double centerX = 0.0, centerY = 0.0;
+    ComputeLocalOriginXY(atoms, nullptr, centerX, centerY);
+
+    bvector<DPoint3d> shifted;
+    shifted.reserve(rawPts.size());
+    for (DPoint3dCR p : rawPts)
+        shifted.push_back(DPoint3d::FromXYZ(p.x - centerX, p.y - centerY, 0.0));
+
+    bvector<DPoint3d> hull;
+    DPoint3dOps::ConvexHullXY(shifted, hull);
+
+    // Strip any duplicate closing vertex or near-coincident consecutive points.
+    bvector<DPoint3d> clean;
+    clean.reserve(hull.size());
+    for (DPoint3dCR p : hull)
+        {
+        if (clean.empty() || DistXY(clean.back(), p) > Tolerance::Distance)
+            clean.push_back(p);
+        }
+    if (clean.size() > 1 && DistXY(clean.front(), clean.back()) <= Tolerance::Distance)
+        clean.pop_back();
+
+    // Shift back to world coordinates.
+    for (DPoint3d& p : clean)
+        {
+        p.x += centerX;
+        p.y += centerY;
+        p.z = 0.0;
+        }
+
+    if (clean.empty())
+        {
+        outValue.m_ogcRootType = OgcType::GeometryCollection;
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        }
+    if (clean.size() == 1)
+        return outValue.SetPoint(a.m_value.m_frame, 2, clean[0], err);
+
+    if (clean.size() == 2)
+        {
+        if (!AppendOgcLineStringEntry(clean, outValue.m_entries, err))
+            return false;
+        outValue.m_ogcRootType = OgcType::LineString;
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        }
+
+    // Check if collinear (zero area): pick extreme endpoints along the hull direction.
+    bvector<DPoint3d> shiftedClean;
+    shiftedClean.reserve(clean.size());
+    for (DPoint3dCR p : clean)
+        shiftedClean.push_back(DPoint3d::FromXYZ(p.x - centerX, p.y - centerY, 0.0));
+    double const signedArea = ComputeSignedRingAreaXY(shiftedClean);
+    if (std::fabs(signedArea) <= Tolerance::ProjectedArea)
+        {
+        // Find the two furthest points.
+        size_t bestI = 0, bestJ = 1;
+        double bestDistSq = -1.0;
+        for (size_t i = 0; i < clean.size(); ++i)
+            {
+            for (size_t j = i + 1; j < clean.size(); ++j)
+                {
+                double const dx = clean[j].x - clean[i].x;
+                double const dy = clean[j].y - clean[i].y;
+                double const d2 = dx * dx + dy * dy;
+                if (d2 > bestDistSq)
+                    {
+                    bestDistSq = d2;
+                    bestI = i;
+                    bestJ = j;
+                    }
+                }
+            }
+        if (bestDistSq <= Tolerance::Distance * Tolerance::Distance)
+            return outValue.SetPoint(a.m_value.m_frame, 2, clean[bestI], err);
+        bvector<DPoint3d> seg = {clean[bestI], clean[bestJ]};
+        if (!AppendOgcLineStringEntry(seg, outValue.m_entries, err))
+            return false;
+        outValue.m_ogcRootType = OgcType::LineString;
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        }
+
+    if (signedArea < 0.0)
+        std::reverse(clean.begin(), clean.end());
+    clean.push_back(clean.front());
+
+    CurveVectorPtr polyCv = CurveVector::CreateLinear(clean, CurveVector::BOUNDARY_TYPE_Outer);
+    if (!polyCv.IsValid())
+        {
+        err = "ST_ConvexHull failed to construct polygon.";
+        return false;
+        }
+    IGeometryPtr ig = IGeometry::Create(polyCv);
+    GeometryEntry entry;
+    entry.m_kind = EntryKind::Polygon;
+    entry.m_ogcType = OgcType::Polygon;
+    entry.m_liveGeom = ig;
+    BentleyGeometryFlatBuffer::GeometryToBytes(*ig, entry.m_payload);
+    DRange3d r;
+    if (ig->TryGetRange(r) && !r.IsNull())
+        {
+        entry.m_subRange = r;
+        entry.m_hasSubRange = true;
+        }
+    outValue.m_entries.push_back(std::move(entry));
+    outValue.m_ogcRootType = OgcType::Polygon;
+    outValue.RecomputeFlagsAndBBox();
+    return true;
+    }
+
+bool OgcLineLocatePoint2d(
+    PreparedGeometry const& line,
+    PreparedGeometry const& point,
+    std::optional<double>& outFraction,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outFraction.reset();
+    if (!ValidateSameFrame(line.m_value.m_frame, point.m_value.m_frame, err))
+        return false;
+
+    bvector<OgcAtom> const* pLineAtoms = nullptr;
+    bvector<OgcAtom> const* pPointAtoms = nullptr;
+    if (!GetOgcAtoms(line, "ST_LineLocatePoint", pLineAtoms, isInterrupted, err)
+        || !GetOgcAtoms(point, "ST_LineLocatePoint", pPointAtoms, isInterrupted, err))
+        return false;
+
+    if (line.m_value.m_isEmpty || pLineAtoms->empty())
+        {
+        if (line.m_value.m_ogcRootType != OgcType::LineString && line.m_value.m_ogcRootType != OgcType::None)
+            {
+            err = "ST_LineLocatePoint requires a LineString as its first argument.";
+            return false;
+            }
+        return true;
+        }
+    if (point.m_value.m_isEmpty || pPointAtoms->empty())
+        {
+        if (point.m_value.m_ogcRootType != OgcType::Point && point.m_value.m_ogcRootType != OgcType::None)
+            {
+            err = "ST_LineLocatePoint requires a Point as its second argument.";
+            return false;
+            }
+        return true;
+        }
+
+    if (pLineAtoms->size() != 1 || (*pLineAtoms)[0].m_kind != OgcAtomKind::LineString
+        || line.m_value.m_ogcRootType == OgcType::MultiLineString
+        || line.m_value.m_ogcRootType == OgcType::GeometryCollection)
+        {
+        err = "ST_LineLocatePoint requires a single LineString as its first argument.";
+        return false;
+        }
+    if (pPointAtoms->size() != 1 || (*pPointAtoms)[0].m_kind != OgcAtomKind::Point
+        || point.m_value.m_ogcRootType == OgcType::MultiPoint
+        || point.m_value.m_ogcRootType == OgcType::GeometryCollection)
+        {
+        err = "ST_LineLocatePoint requires a single Point as its second argument.";
+        return false;
+        }
+
+    bvector<DPoint3d> const& pts = (*pLineAtoms)[0].m_linePoints;
+    DPoint3d const q = ToXY((*pPointAtoms)[0].m_point);
+
+    double totalLen = 0.0;
+    double bestDistSq = DBL_MAX;
+    double bestStation = 0.0;
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+        {
+        if ((i & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+            return false;
+        double const ax = pts[i].x, ay = pts[i].y;
+        double const bx = pts[i + 1].x, by = pts[i + 1].y;
+        double const dx = bx - ax, dy = by - ay;
+        double const lenSq = dx * dx + dy * dy;
+        double const segLen = std::sqrt(lenSq);
+        double t = 0.0;
+        if (lenSq > 0.0)
+            t = std::clamp(((q.x - ax) * dx + (q.y - ay) * dy) / lenSq, 0.0, 1.0);
+        double const cx = ax + t * dx;
+        double const cy = ay + t * dy;
+        double const d2 = (q.x - cx) * (q.x - cx) + (q.y - cy) * (q.y - cy);
+        if (d2 < bestDistSq)
+            {
+            bestDistSq = d2;
+            bestStation = totalLen + t * segLen;
+            }
+        totalLen += segLen;
+        }
+
+    outFraction = (totalLen <= Tolerance::Distance) ? 0.0 : std::clamp(bestStation / totalLen, 0.0, 1.0);
+    return true;
+    }
+
+bool OgcLineInterpolatePoint(
+    PreparedGeometry const& line,
+    double fraction,
+    GeometryQueryValue& outValue,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    if (!std::isfinite(fraction) || fraction < 0.0 || fraction > 1.0)
+        {
+        err = "ST_LineInterpolatePoint requires a finite fraction in [0, 1].";
+        return false;
+        }
+
+    bvector<OgcAtom> const* pLineAtoms = nullptr;
+    if (!GetOgcAtoms(line, "ST_LineInterpolatePoint", pLineAtoms, isInterrupted, err))
+        return false;
+
+    uint8_t const dim = (line.m_value.m_coordDim == 3) ? 3 : 2;
+    if (line.m_value.m_isEmpty || pLineAtoms->empty())
+        {
+        if (line.m_value.m_ogcRootType != OgcType::LineString && line.m_value.m_ogcRootType != OgcType::None)
+            {
+            err = "ST_LineInterpolatePoint requires a LineString as its first argument.";
+            return false;
+            }
+        outValue.SetEmptyPoint(line.m_value.m_frame, dim);
+        return true;
+        }
+
+    if (pLineAtoms->size() != 1 || (*pLineAtoms)[0].m_kind != OgcAtomKind::LineString
+        || line.m_value.m_ogcRootType == OgcType::MultiLineString
+        || line.m_value.m_ogcRootType == OgcType::GeometryCollection)
+        {
+        err = "ST_LineInterpolatePoint requires a single LineString as its first argument.";
+        return false;
+        }
+
+    bvector<DPoint3d> const& pts = (*pLineAtoms)[0].m_linePoints;
+    if (pts.empty())
+        {
+        outValue.SetEmptyPoint(line.m_value.m_frame, dim);
+        return true;
+        }
+    if (fraction == 0.0 || pts.size() == 1)
+        {
+        DPoint3d p = pts.front();
+        if (dim == 2)
+            p.z = 0.0;
+        return outValue.SetPoint(line.m_value.m_frame, dim, p, err);
+        }
+    if (fraction == 1.0)
+        {
+        DPoint3d p = pts.back();
+        if (dim == 2)
+            p.z = 0.0;
+        return outValue.SetPoint(line.m_value.m_frame, dim, p, err);
+        }
+
+    double totalLen = 0.0;
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+        totalLen += DistXY(pts[i], pts[i + 1]);
+
+    if (totalLen <= Tolerance::Distance)
+        {
+        DPoint3d p = pts.front();
+        if (dim == 2)
+            p.z = 0.0;
+        return outValue.SetPoint(line.m_value.m_frame, dim, p, err);
+        }
+
+    double const target = fraction * totalLen;
+    double accum = 0.0;
+    DPoint3d interp = pts.back();
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+        {
+        if ((i & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+            return false;
+        double const segLen = DistXY(pts[i], pts[i + 1]);
+        if (segLen > 0.0 && accum + segLen >= target)
+            {
+            double const localT = std::clamp((target - accum) / segLen, 0.0, 1.0);
+            interp = DPoint3d::FromInterpolate(pts[i], localT, pts[i + 1]);
+            break;
+            }
+        accum += segLen;
+        }
+    if (dim == 2)
+        interp.z = 0.0;
+    return outValue.SetPoint(line.m_value.m_frame, dim, interp, err);
+    }
+
+bool OgcUnion2d(PreparedGeometry const& a, PreparedGeometry const& b, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
+        return false;
+
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_Union", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_Union", pAtomsB, isInterrupted, err))
+        return false;
+
+    bvector<OgcAtom> atomsA = *pAtomsA;
+    bvector<OgcAtom> atomsB = *pAtomsB;
+    double centerX = 0.0, centerY = 0.0;
+    ComputeLocalOriginXY(atomsA, &atomsB, centerX, centerY);
+    Transform const shift = Transform::From(-centerX, -centerY, 0.0);
+    Transform const unshift = Transform::From(centerX, centerY, 0.0);
+    ShiftAtomsXY(atomsA, shift);
+    ShiftAtomsXY(atomsB, shift);
+
+    CurveVectorPtr polyA, polyB;
+    if (!UnionPolygonsXY(atomsA, polyA, isInterrupted, err)
+        || !UnionPolygonsXY(atomsB, polyB, isInterrupted, err))
+        return false;
+
+    CurveVectorPtr outRegion;
+    if (polyA.IsValid() && polyB.IsValid())
+        outRegion = CurveVector::AreaUnion(*polyA, *polyB);
+    else
+        outRegion = polyA.IsValid() ? polyA : polyB;
+
+    bvector<bvector<DPoint3d>> linesA, linesB;
+    bvector<DPoint3d> ptsA, ptsB;
+    ExtractAtomLayersXY(atomsA, linesA, ptsA);
+    ExtractAtomLayersXY(atomsB, linesB, ptsB);
+
+    // Keep linear portions strictly outside the unioned areal region; deduplicate collinear overlap between B and A.
+    bvector<bvector<DPoint3d>> outLines;
+    auto collectOutsideLines = [&](bvector<bvector<DPoint3d>> const& src, bvector<bvector<DPoint3d>>& dst) -> bool
+        {
+        for (auto const& l : src)
+            {
+            if (outRegion.IsValid())
+                {
+                if (!SplitPolylineByRegion2d(l, *outRegion, nullptr, nullptr, &dst, isInterrupted, err))
+                    return false;
+                }
+            else
+                dst.push_back(l);
+            }
+        return true;
+        };
+
+    bvector<bvector<DPoint3d>> keptA, keptB;
+    if (!collectOutsideLines(linesA, keptA) || !collectOutsideLines(linesB, keptB))
+        return false;
+
+    bvector<Seg2d> segsA;
+    CollectLineSegments2d(keptA, segsA);
+    for (auto& l : keptA)
+        outLines.push_back(std::move(l));
+    for (auto const& l : keptB)
+        SubtractCollinearSegmentsFromPolyline2d(l, segsA, outLines);
+
+    // Keep points not covered by the unioned areal or linear parts.
+    bvector<DPoint3d> candidatePts;
+    for (DPoint3dCR p : ptsA)
+        {
+        if (!IsPointCoveredByRegionOrLines2d(p, outRegion, outLines))
+            candidatePts.push_back(p);
+        }
+    for (DPoint3dCR p : ptsB)
+        {
+        if (!IsPointCoveredByRegionOrLines2d(p, outRegion, outLines))
+            candidatePts.push_back(p);
+        }
+    bvector<DPoint3d> outPts;
+    DeduplicatePoints2d(candidatePts, outPts);
+
+    return FinalizeOgc2dResult(a.m_value.m_frame, outRegion, outLines, outPts, unshift, 0.0, "ST_Union", outValue, err);
+    }
+
+bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
+        return false;
+
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_Intersection", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_Intersection", pAtomsB, isInterrupted, err))
+        return false;
+
+    if (pAtomsA->empty() || pAtomsB->empty())
+        return FinalizeOgc2dResult(a.m_value.m_frame, nullptr, {}, {}, Transform::FromIdentity(), 0.0, "ST_Intersection", outValue, err);
+
+    bvector<OgcAtom> atomsA = *pAtomsA;
+    bvector<OgcAtom> atomsB = *pAtomsB;
+    double centerX = 0.0, centerY = 0.0;
+    ComputeLocalOriginXY(atomsA, &atomsB, centerX, centerY);
+    Transform const shift = Transform::From(-centerX, -centerY, 0.0);
+    Transform const unshift = Transform::From(centerX, centerY, 0.0);
+    ShiftAtomsXY(atomsA, shift);
+    ShiftAtomsXY(atomsB, shift);
+
+    CurveVectorPtr polyA, polyB;
+    if (!UnionPolygonsXY(atomsA, polyA, isInterrupted, err)
+        || !UnionPolygonsXY(atomsB, polyB, isInterrupted, err))
+        return false;
+
+    CurveVectorPtr outRegion;
+    if (polyA.IsValid() && polyB.IsValid())
+        {
+        outRegion = CurveVector::AreaIntersection(*polyA, *polyB);
+        if (outRegion.IsValid())
+            {
+            DPoint3d c;
+            double area = 0.0;
+            if (!outRegion->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
+                outRegion = nullptr;
+            }
+        }
+
+    bvector<bvector<DPoint3d>> linesA, linesB;
+    bvector<DPoint3d> ptsA, ptsB;
+    ExtractAtomLayersXY(atomsA, linesA, ptsA);
+    ExtractAtomLayersXY(atomsB, linesB, ptsB);
+
+    bvector<bvector<DPoint3d>> rawLines;
+    bvector<DPoint3d> rawPoints;
+
+    // 1. Lines of A inside/on polyB, and lines of B inside/on polyA.
+    if (polyB.IsValid())
+        {
+        for (auto const& l : linesA)
+            {
+            if (!SplitPolylineByRegion2d(l, *polyB, &rawLines, &rawLines, nullptr, isInterrupted, err))
+                return false;
+            }
+        // Boundary-only point contacts of linesA with polyB (e.g. a line touching a polygon vertex).
+        bvector<Seg2d> segsLA, segsPB;
+        CollectLineSegments2d(linesA, segsLA);
+        CollectRegionBoundarySegments2d(polyB, segsPB);
+        bvector<Seg2d> dummyOverlap;
+        for (Seg2d const& sa : segsLA)
+            {
+            for (Seg2d const& sb : segsPB)
+                IntersectSegments2d(sa, sb, rawPoints, dummyOverlap);
+            }
+        }
+    if (polyA.IsValid())
+        {
+        for (auto const& l : linesB)
+            {
+            if (!SplitPolylineByRegion2d(l, *polyA, &rawLines, &rawLines, nullptr, isInterrupted, err))
+                return false;
+            }
+        bvector<Seg2d> segsLB, segsPA;
+        CollectLineSegments2d(linesB, segsLB);
+        CollectRegionBoundarySegments2d(polyA, segsPA);
+        bvector<Seg2d> dummyOverlap;
+        for (Seg2d const& sb : segsLB)
+            {
+            for (Seg2d const& sa : segsPA)
+                IntersectSegments2d(sa, sb, rawPoints, dummyOverlap);
+            }
+        }
+
+    // 2. Line-line intersections (overlapping segments + point crossings).
+    bvector<Seg2d> overlapSegs;
+    if (!linesA.empty() && !linesB.empty())
+        {
+        bvector<Seg2d> segsA, segsB;
+        CollectLineSegments2d(linesA, segsA);
+        CollectLineSegments2d(linesB, segsB);
+        ExactWorkBudget budget;
+        if (!budget.Charge(segsA.size() * segsB.size(), "ST_Intersection", err))
+            return false;
+        size_t ops = 0;
+        for (Seg2d const& sa : segsA)
+            {
+            for (Seg2d const& sb : segsB)
+                {
+                if ((++ops & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+                    return false;
+                IntersectSegments2d(sa, sb, rawPoints, overlapSegs);
+                }
+            }
+        }
+
+    // 3. Polygon-polygon boundary touch (0-area edge or vertex contact not covered by outRegion).
+    if (polyA.IsValid() && polyB.IsValid())
+        {
+        bvector<Seg2d> segsPA, segsPB;
+        CollectRegionBoundarySegments2d(polyA, segsPA);
+        CollectRegionBoundarySegments2d(polyB, segsPB);
+        if (segsPA.size() * segsPB.size() <= kMaxExactWorkUnits)
+            {
+            size_t ops = 0;
+            for (Seg2d const& sa : segsPA)
+                {
+                for (Seg2d const& sb : segsPB)
+                    {
+                    if ((++ops & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+                        return false;
+                    IntersectSegments2d(sa, sb, rawPoints, overlapSegs);
+                    }
+                }
+            }
+        }
+
+    if (!overlapSegs.empty())
+        ChainSegmentsIntoPolylines2d(overlapSegs, rawLines);
+
+    // Filter out any line pieces already covered by outRegion.
+    bvector<bvector<DPoint3d>> outLines;
+    if (outRegion.IsValid())
+        {
+        for (auto const& l : rawLines)
+            {
+            if (!SplitPolylineByRegion2d(l, *outRegion, nullptr, nullptr, &outLines, isInterrupted, err))
+                return false;
+            }
+        }
+    else
+        {
+        outLines = std::move(rawLines);
+        }
+
+    // 4. Points of A covered by B, and points of B covered by A.
+    for (DPoint3dCR p : ptsA)
+        {
+        bool hit = IsPointCoveredByRegionOrLines2d(p, polyB, linesB);
+        if (!hit)
+            {
+            for (DPoint3dCR q : ptsB)
+                {
+                if (DistXY(p, q) <= Tolerance::Distance)
+                    {
+                    hit = true;
+                    break;
+                    }
+                }
+            }
+        if (hit)
+            rawPoints.push_back(p);
+        }
+    for (DPoint3dCR p : ptsB)
+        {
+        if (IsPointCoveredByRegionOrLines2d(p, polyA, linesA))
+            rawPoints.push_back(p);
+        }
+
+    // Filter out points already covered by outRegion or outLines, and deduplicate.
+    bvector<DPoint3d> filteredPts;
+    for (DPoint3dCR p : rawPoints)
+        {
+        if (!IsPointCoveredByRegionOrLines2d(p, outRegion, outLines))
+            filteredPts.push_back(p);
+        }
+    bvector<DPoint3d> outPts;
+    DeduplicatePoints2d(filteredPts, outPts);
+
+    return FinalizeOgc2dResult(a.m_value.m_frame, outRegion, outLines, outPts, unshift, 0.0, "ST_Intersection", outValue, err);
+    }
+
+bool OgcDifference2d(PreparedGeometry const& a, PreparedGeometry const& b, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err)
+    {
+    if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
+        return false;
+
+    bvector<OgcAtom> const* pAtomsA = nullptr;
+    bvector<OgcAtom> const* pAtomsB = nullptr;
+    if (!GetOgcAtoms(a, "ST_Difference", pAtomsA, isInterrupted, err)
+        || !GetOgcAtoms(b, "ST_Difference", pAtomsB, isInterrupted, err))
+        return false;
+
+    if (pAtomsA->empty())
+        return FinalizeOgc2dResult(a.m_value.m_frame, nullptr, {}, {}, Transform::FromIdentity(), 0.0, "ST_Difference", outValue, err);
+
+    bvector<OgcAtom> atomsA = *pAtomsA;
+    bvector<OgcAtom> atomsB = *pAtomsB;
+    double centerX = 0.0, centerY = 0.0;
+    ComputeLocalOriginXY(atomsA, &atomsB, centerX, centerY);
+    Transform const shift = Transform::From(-centerX, -centerY, 0.0);
+    Transform const unshift = Transform::From(centerX, centerY, 0.0);
+    ShiftAtomsXY(atomsA, shift);
+    ShiftAtomsXY(atomsB, shift);
+
+    CurveVectorPtr polyA, polyB;
+    if (!UnionPolygonsXY(atomsA, polyA, isInterrupted, err)
+        || !UnionPolygonsXY(atomsB, polyB, isInterrupted, err))
+        return false;
+
+    CurveVectorPtr outRegion;
+    if (polyA.IsValid())
+        {
+        if (polyB.IsValid())
+            {
+            outRegion = CurveVector::AreaDifference(*polyA, *polyB);
+            if (outRegion.IsValid())
+                {
+                DPoint3d c;
+                double area = 0.0;
+                if (!outRegion->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
+                    outRegion = nullptr;
+                }
+            }
+        else
+            {
+            outRegion = polyA;
+            }
+        }
+
+    bvector<bvector<DPoint3d>> linesA, linesB;
+    bvector<DPoint3d> ptsA, ptsB;
+    ExtractAtomLayersXY(atomsA, linesA, ptsA);
+    ExtractAtomLayersXY(atomsB, linesB, ptsB);
+
+    // Subtract polyB and collinear segments of linesB from linesA; also exclude pieces covered by outRegion.
+    bvector<bvector<DPoint3d>> afterPolyB;
+    if (polyB.IsValid())
+        {
+        for (auto const& l : linesA)
+            {
+            if (!SplitPolylineByRegion2d(l, *polyB, nullptr, nullptr, &afterPolyB, isInterrupted, err))
+                return false;
+            }
+        }
+    else
+        {
+        afterPolyB = std::move(linesA);
+        }
+
+    bvector<Seg2d> segsB;
+    CollectLineSegments2d(linesB, segsB);
+    bvector<bvector<DPoint3d>> afterLinesB;
+    if (!segsB.empty())
+        {
+        for (auto const& l : afterPolyB)
+            SubtractCollinearSegmentsFromPolyline2d(l, segsB, afterLinesB);
+        }
+    else
+        {
+        afterLinesB = std::move(afterPolyB);
+        }
+
+    bvector<bvector<DPoint3d>> outLines;
+    if (outRegion.IsValid())
+        {
+        for (auto const& l : afterLinesB)
+            {
+            if (!SplitPolylineByRegion2d(l, *outRegion, nullptr, nullptr, &outLines, isInterrupted, err))
+                return false;
+            }
+        }
+    else
+        {
+        outLines = std::move(afterLinesB);
+        }
+
+    // Keep points of A that are not covered by B and not already covered by outRegion / outLines.
+    bvector<DPoint3d> candidatePts;
+    for (DPoint3dCR p : ptsA)
+        {
+        if (IsPointCoveredByRegionOrLines2d(p, polyB, linesB))
+            continue;
+        bool inPtsB = false;
+        for (DPoint3dCR q : ptsB)
+            {
+            if (DistXY(p, q) <= Tolerance::Distance)
+                {
+                inPtsB = true;
+                break;
+                }
+            }
+        if (inPtsB)
+            continue;
+        if (!IsPointCoveredByRegionOrLines2d(p, outRegion, outLines))
+            candidatePts.push_back(p);
+        }
+    bvector<DPoint3d> outPts;
+    DeduplicatePoints2d(candidatePts, outPts);
+
+    return FinalizeOgc2dResult(a.m_value.m_frame, outRegion, outLines, outPts, unshift, 0.0, "ST_Difference", outValue, err);
+    }
+
+//=======================================================================================
+// Fast VuSet-backed 2D buffer helpers (eliminates RG collinear-arc hangs & O(N^2) unions)
+//=======================================================================================
+struct BufferVuSetGuard
+    {
+    VuSetP m_graph = nullptr;
+    explicit BufferVuSetGuard(VuSetP g) : m_graph(g) {}
+    ~BufferVuSetGuard() {if (m_graph != nullptr) vu_freeVuSet(m_graph);}
+    BufferVuSetGuard(BufferVuSetGuard const&) = delete;
+    BufferVuSetGuard& operator=(BufferVuSetGuard const&) = delete;
+    };
+
+struct OrientedRing2d
+    {
+    bvector<DPoint3d> m_pts; // Open ring (no duplicate closing vertex), z=0.
+    DRange2d m_range = DRange2d::NullRange();
+    double m_signedArea = 0.0; // >0 for CCW outer, <0 for CW hole.
+    bool m_isHole = false;
+    };
+
+static void SimplifyCollinearPolyline2d(bvector<DPoint3d> const& inPts, bvector<DPoint3d>& outPts)
+    {
+    outPts.clear();
+    if (inPts.empty())
+        return;
+
+    bvector<DPoint3d> dedup;
+    dedup.reserve(inPts.size());
+    for (DPoint3dCR raw : inPts)
+        {
+        DPoint3d const p = ToXY(raw);
+        if (dedup.empty() || DistXY(dedup.back(), p) > Tolerance::Distance)
+            dedup.push_back(p);
+        }
+    if (dedup.size() <= 2)
+        {
+        outPts = std::move(dedup);
+        return;
+        }
+
+    outPts.reserve(dedup.size());
+    outPts.push_back(dedup[0]);
+    for (size_t i = 1; i + 1 < dedup.size(); ++i)
+        {
+        DPoint3dCR a = outPts.back();
+        DPoint3dCR b = dedup[i];
+        DPoint3dCR c = dedup[i + 1];
+        double const ux = b.x - a.x, uy = b.y - a.y;
+        double const vx = c.x - b.x, vy = c.y - b.y;
+        double const lenU = std::hypot(ux, uy);
+        double const lenV = std::hypot(vx, vy);
+        if (lenU <= Tolerance::Distance || lenV <= Tolerance::Distance)
+            continue;
+        double const dot = ux * vx + uy * vy;
+        double const cross = ux * vy - uy * vx;
+        double const span = std::hypot(c.x - a.x, c.y - a.y);
+        double const perpDist = (span > Tolerance::Distance) ? std::fabs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / span : 0.0;
+        if (dot > 0.0 && std::fabs(cross) <= 1.0e-10 * lenU * lenV && perpDist <= 1.0e-10)
+            continue;
+        outPts.push_back(b);
+        }
+    outPts.push_back(dedup.back());
+    }
+
+static void SimplifyCollinearRing2d(bvector<DPoint3d> const& inPts, bvector<DPoint3d>& outOpen)
+    {
+    outOpen.clear();
+    if (inPts.size() < 3)
+        return;
+
+    bvector<DPoint3d> ring;
+    ring.reserve(inPts.size());
+    for (DPoint3dCR raw : inPts)
+        {
+        DPoint3d const p = ToXY(raw);
+        if (ring.empty() || DistXY(ring.back(), p) > Tolerance::Distance)
+            ring.push_back(p);
+        }
+    while (ring.size() > 1 && DistXY(ring.front(), ring.back()) <= Tolerance::Distance)
+        ring.pop_back();
+    if (ring.size() < 3)
+        return;
+
+    // Remove strictly collinear intermediate vertices around the closed ring.
+    bool changed = true;
+    while (changed && ring.size() >= 3)
+        {
+        changed = false;
+        bvector<DPoint3d> next;
+        next.reserve(ring.size());
+        size_t const n = ring.size();
+        for (size_t i = 0; i < n; ++i)
+            {
+            DPoint3dCR a = next.empty() ? ring[(i + n - 1) % n] : next.back();
+            DPoint3dCR b = ring[i];
+            DPoint3dCR c = ring[(i + 1) % n];
+            double const ux = b.x - a.x, uy = b.y - a.y;
+            double const vx = c.x - b.x, vy = c.y - b.y;
+            double const lenU = std::hypot(ux, uy);
+            double const lenV = std::hypot(vx, vy);
+            if (lenU <= Tolerance::Distance || lenV <= Tolerance::Distance)
+                {
+                changed = true;
+                continue;
+                }
+            double const dot = ux * vx + uy * vy;
+            double const cross = ux * vy - uy * vx;
+            double const span = std::hypot(c.x - a.x, c.y - a.y);
+            double const perpDist = (span > Tolerance::Distance) ? std::fabs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / span : 0.0;
+            if (dot > 0.0 && std::fabs(cross) <= 1.0e-10 * lenU * lenV && perpDist <= 1.0e-10)
+                {
+                changed = true;
+                continue;
+                }
+            next.push_back(b);
+            }
+        ring = std::move(next);
+        }
+    if (ring.size() >= 3)
+        outOpen = std::move(ring);
+    }
+
+static void CollectOrientedPolygonRings2d(CurveVectorCR region, bvector<OrientedRing2d>& outRings)
+    {
+    auto const btype = region.GetBoundaryType();
+    if (btype == CurveVector::BOUNDARY_TYPE_Outer || btype == CurveVector::BOUNDARY_TYPE_Inner)
+        {
+        bvector<bvector<DPoint3d>> loops;
+        if (!region.CollectLinearGeometry(loops))
+            return;
+        bool const isHole = (btype == CurveVector::BOUNDARY_TYPE_Inner);
+        for (auto const& raw : loops)
+            {
+            OrientedRing2d r;
+            SimplifyCollinearRing2d(raw, r.m_pts);
+            if (r.m_pts.size() < 3)
+                continue;
+            double area = ComputeSignedRingAreaXY(r.m_pts);
+            if (!std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
+                continue;
+            if ((isHole && area > 0.0) || (!isHole && area < 0.0))
+                {
+                std::reverse(r.m_pts.begin(), r.m_pts.end());
+                area = -area;
+                }
+            r.m_signedArea = area;
+            r.m_isHole = isHole;
+            for (DPoint3dCR p : r.m_pts)
+                r.m_range.Extend(p.x, p.y);
+            outRings.push_back(std::move(r));
+            }
+        return;
+        }
+    for (ICurvePrimitivePtr const& child : region)
+        {
+        auto childCv = child.IsValid() ? child->GetChildCurveVectorCP() : nullptr;
+        if (childCv != nullptr)
+            CollectOrientedPolygonRings2d(*childCv, outRings);
+        }
+    }
+
+static bool IsConvexCcwRing2d(bvector<DPoint3d> const& pts)
+    {
+    size_t const n = pts.size();
+    if (n < 3)
+        return false;
+    for (size_t i = 0; i < n; ++i)
+        {
+        DPoint3dCR a = pts[(i + n - 1) % n];
+        DPoint3dCR b = pts[i];
+        DPoint3dCR c = pts[(i + 1) % n];
+        double const ux = b.x - a.x, uy = b.y - a.y;
+        double const vx = c.x - b.x, vy = c.y - b.y;
+        double const cross = ux * vy - uy * vx;
+        if (cross < -1.0e-12 * std::hypot(ux, uy) * std::hypot(vx, vy))
+            return false;
+        }
+    return true;
+    }
+
+static CurveVectorPtr BuildConvexPositiveBufferXY(bvector<DPoint3d> const& ccwPts, double absDist, size_t circleSegs)
+    {
+    size_t const n = ccwPts.size();
+    if (n < 3)
+        return nullptr;
+
+    double const maxArcStep = msGeomConst_2pi / static_cast<double>(circleSegs);
+    bvector<DPoint3d> out;
+    out.reserve(n + circleSegs + 4);
+
+    // Precompute outward unit normals n_i = (dy/L, -dx/L) for each edge i -> (i+1)%n.
+    bvector<DVec2d> normals(n);
+    for (size_t i = 0; i < n; ++i)
+        {
+        DPoint3dCR a = ccwPts[i];
+        DPoint3dCR b = ccwPts[(i + 1) % n];
+        double const dx = b.x - a.x, dy = b.y - a.y;
+        double const len = std::hypot(dx, dy);
+        if (len <= Tolerance::Distance)
+            return nullptr;
+        normals[i] = DVec2d::From(dy / len, -dx / len);
+        }
+
+    for (size_t i = 0; i < n; ++i)
+        {
+        DVec2d const& nPrev = normals[(i + n - 1) % n];
+        DVec2d const& nCurr = normals[i];
+        double const cross = nPrev.x * nCurr.y - nPrev.y * nCurr.x;
+        double const dot = nPrev.x * nCurr.x + nPrev.y * nCurr.y;
+        double theta = std::atan2(cross, dot);
+        if (theta < 0.0)
+            theta = 0.0;
+
+        double const startAngle = std::atan2(nPrev.y, nPrev.x);
+        size_t const steps = (theta > 1.0e-9)
+            ? std::max<size_t>(1u, static_cast<size_t>(std::ceil(theta / maxArcStep)))
+            : 0u;
+        DPoint3dCR center = ccwPts[i];
+        for (size_t s = 0; s <= steps; ++s)
+            {
+            double const ang = startAngle + (steps > 0 ? theta * (static_cast<double>(s) / static_cast<double>(steps)) : 0.0);
+            DPoint3d const p = DPoint3d::FromXYZ(center.x + absDist * std::cos(ang), center.y + absDist * std::sin(ang), 0.0);
+            if (out.empty() || DistXY(out.back(), p) > Tolerance::Distance)
+                out.push_back(p);
+            }
+        }
+    while (out.size() > 1 && DistXY(out.front(), out.back()) <= Tolerance::Distance)
+        out.pop_back();
+    if (out.size() < 3)
+        return nullptr;
+    out.push_back(out.front());
+    return CurveVector::CreateLinear(out, CurveVector::BOUNDARY_TYPE_Outer);
+    }
+
+static bool RunVuPlanarWindingUnion(
+    std::function<bool(std::function<void(DPoint3dCR, DPoint3dCR)> const&)> const& feedEdges,
+    double absTol,
+    bvector<bvector<DPoint3d>>& outOuterRings,
+    bvector<bvector<DPoint3d>>& outInnerRings,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outOuterRings.clear();
+    outInnerRings.clear();
+
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+
+    BufferVuSetGuard graphGuard(vu_newVuSet(0));
+    VuSetP graph = graphGuard.m_graph;
+    if (graph == nullptr)
+        {
+        err = "ST_Buffer failed to allocate planar union graph.";
+        return false;
+        }
+    vu_setTol(graph, absTol, 1.0e-10);
+
+    static constexpr VuMask kSingleExteriorMask = VU_RULE_EDGE;
+    static constexpr VuMask kLeftMask = VU_BOUNDARY_EDGE;
+    static constexpr VuMask kRightMask = VU_BOUNDARY_EDGE | kSingleExteriorMask;
+
+    DRange3d range = DRange3d::NullRange();
+    size_t addedEdges = 0;
+
+    std::function<void(DPoint3dCR, DPoint3dCR)> addEdge = [&](DPoint3dCR p0, DPoint3dCR p1)
+        {
+        if (vu_addEdgeXYTol(graph, p0, p1, absTol, kLeftMask, kRightMask) != nullptr)
+            {
+            range.Extend(p0);
+            range.Extend(p1);
+            ++addedEdges;
+            }
+        };
+
+    if (!feedEdges(addEdge))
+        return false;
+
+    if (addedEdges == 0 || vu_emptyGraph(graph))
+        return true;
+
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+
+    vu_mergeOrUnionLoops(graph, VUUNION_UNION);
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+    vu_regularizeGraph(graph);
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+    vu_windingFloodFromNegativeAreaFaces(graph, kSingleExteriorMask, VU_EXTERIOR_EDGE, 1);
+    vu_freeEdgesByMaskCount(graph, VU_EXTERIOR_EDGE, true, false, true);
+
+    if (vu_emptyGraph(graph))
+        return true;
+
+    double const areaTol = std::max(Tolerance::ProjectedArea, DPoint3dOps::AreaToleranceXY(range, absTol));
+    VuMask const visitMask = vu_grabMask(graph);
+    vu_clearMaskInSet(graph, visitMask);
+    VU_SET_LOOP(faceSeed, graph)
+        {
+        if (vu_getMask(faceSeed, visitMask))
+            continue;
+        vu_setMaskAroundFace(faceSeed, visitMask);
+        if (vu_faceLoopSize(faceSeed) < 3 || !vu_getMask(faceSeed, VU_EXTERIOR_EDGE))
+            continue;
+        double const faceArea = vu_area(faceSeed);
+        if (!std::isfinite(faceArea) || std::fabs(faceArea) <= areaTol)
+            continue;
+
+        bvector<DPoint3d> ring;
+        VU_REVERSE_FACE_LOOP(node, faceSeed)
+            {
+            DPoint3d xyz;
+            vu_getDPoint3d(&xyz, node);
+            xyz.z = 0.0;
+            ring.push_back(xyz);
+            }
+        END_VU_REVERSE_FACE_LOOP(node, faceSeed)
+        if (ring.size() < 3)
+            continue;
+        ring.push_back(ring.front());
+        if (faceArea < 0.0)
+            outOuterRings.push_back(std::move(ring));
+        else
+            outInnerRings.push_back(std::move(ring));
+        }
+    END_VU_SET_LOOP(faceSeed, graph)
+    vu_returnMask(graph, visitMask);
+    return true;
+    }
+
+static DPoint3d FindInteriorPointOfRingXY(bvector<DPoint3d> const& closedRing, CurveVectorCR ringCv)
+    {
+    size_t const n = (closedRing.size() > 1 && DistXY(closedRing.front(), closedRing.back()) <= Tolerance::Distance)
+        ? closedRing.size() - 1
+        : closedRing.size();
+    if (n < 3)
+        return closedRing.empty() ? DPoint3d::FromZero() : closedRing[0];
+
+    // Minimum-X (tie-broken by minimum-Y) vertex of any simple polygon is strictly convex.
+    size_t minIdx = 0;
+    for (size_t i = 1; i < n; ++i)
+        {
+        if (closedRing[i].x < closedRing[minIdx].x ||
+            (closedRing[i].x == closedRing[minIdx].x && closedRing[i].y < closedRing[minIdx].y))
+            minIdx = i;
+        }
+
+    // Try strictly interior points along the inward bisector of the convex vertex, then ear centroids.
+    auto tryConvexVertex = [&](size_t idx, DPoint3dR outPt) -> bool
+        {
+        DPoint3dCR prev = closedRing[(idx + n - 1) % n];
+        DPoint3dCR curr = closedRing[idx];
+        DPoint3dCR next = closedRing[(idx + 1) % n];
+        DVec2d u0 = DVec2d::From(prev.x - curr.x, prev.y - curr.y);
+        DVec2d u1 = DVec2d::From(next.x - curr.x, next.y - curr.y);
+        double const l0 = u0.Magnitude();
+        double const l1 = u1.Magnitude();
+        if (l0 <= Tolerance::Distance || l1 <= Tolerance::Distance)
+            return false;
+        u0.Scale(1.0 / l0);
+        u1.Scale(1.0 / l1);
+        DVec2d bis = DVec2d::From(u0.x + u1.x, u0.y + u1.y);
+        double const lb = bis.Magnitude();
+        if (lb <= 1.0e-12)
+            return false;
+        bis.Scale(1.0 / lb);
+        double const baseStep = 0.25 * std::min(l0, l1);
+        for (double frac : {0.5, 0.1, 0.01, 1.0e-4, 1.0e-6})
+            {
+            DPoint3d const cand = DPoint3d::FromXYZ(curr.x + bis.x * baseStep * frac, curr.y + bis.y * baseStep * frac, 0.0);
+            if (ringCv.PointInOnOutXY(cand) == CurveVector::INOUT_In)
+                {
+                outPt = cand;
+                return true;
+                }
+            }
+        return false;
+        };
+
+    DPoint3d probe = closedRing[minIdx];
+    if (tryConvexVertex(minIdx, probe))
+        return probe;
+    for (size_t i = 0; i < n; ++i)
+        {
+        if (i != minIdx && tryConvexVertex(i, probe))
+            return probe;
+        }
+    return closedRing[0];
+    }
+
+static CurveVectorPtr AssembleRingsToCurveVector2d(
+    bvector<bvector<DPoint3d>>& outerRings,
+    bvector<bvector<DPoint3d>>& innerRings)
+    {
+    if (outerRings.empty())
+        return nullptr;
+
+    if (outerRings.size() == 1 && innerRings.empty())
+        return CurveVector::CreateLinear(outerRings[0], CurveVector::BOUNDARY_TYPE_Outer);
+
+    struct OuterInfo
+        {
+        CurveVectorPtr m_cv;
+        DRange2d m_range = DRange2d::NullRange();
+        double m_area = 0.0;
+        bvector<CurveVectorPtr> m_holes;
+        };
+
+    bvector<OuterInfo> outers;
+    outers.reserve(outerRings.size());
+    for (auto const& ring : outerRings)
+        {
+        CurveVectorPtr cv = CurveVector::CreateLinear(ring, CurveVector::BOUNDARY_TYPE_Outer);
+        if (!cv.IsValid())
+            continue;
+        OuterInfo info;
+        info.m_cv = cv;
+        info.m_area = std::fabs(ComputeSignedRingAreaXY(ring));
+        for (DPoint3dCR p : ring)
+            info.m_range.Extend(p.x, p.y);
+        outers.push_back(std::move(info));
+        }
+    if (outers.empty())
+        return nullptr;
+
+    for (auto const& holeRing : innerRings)
+        {
+        CurveVectorPtr holeCv = CurveVector::CreateLinear(holeRing, CurveVector::BOUNDARY_TYPE_Inner);
+        if (!holeCv.IsValid())
+            continue;
+        DPoint3d const probe = FindInteriorPointOfRingXY(holeRing, *holeCv);
+        size_t bestOuter = SIZE_MAX;
+        double bestArea = std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < outers.size(); ++j)
+            {
+            if (probe.x < outers[j].m_range.low.x - Tolerance::Distance || probe.x > outers[j].m_range.high.x + Tolerance::Distance ||
+                probe.y < outers[j].m_range.low.y - Tolerance::Distance || probe.y > outers[j].m_range.high.y + Tolerance::Distance)
+                continue;
+            if (outers[j].m_area >= bestArea)
+                continue;
+            auto const io = outers[j].m_cv->PointInOnOutXY(probe);
+            if (io == CurveVector::INOUT_In)
+                {
+                bestOuter = j;
+                bestArea = outers[j].m_area;
+                }
+            }
+        if (bestOuter != SIZE_MAX)
+            outers[bestOuter].m_holes.push_back(std::move(holeCv));
+        }
+
+    bvector<CurveVectorPtr> components;
+    components.reserve(outers.size());
+    for (auto& o : outers)
+        {
+        if (o.m_holes.empty())
+            {
+            components.push_back(std::move(o.m_cv));
+            }
+        else
+            {
+            CurveVectorPtr parity = CurveVector::Create(CurveVector::BOUNDARY_TYPE_ParityRegion);
+            parity->push_back(ICurvePrimitive::CreateChildCurveVector(o.m_cv));
+            for (auto& h : o.m_holes)
+                parity->push_back(ICurvePrimitive::CreateChildCurveVector(h));
+            components.push_back(std::move(parity));
+            }
+        }
+
+    if (components.size() == 1)
+        return components[0];
+
+    CurveVectorPtr result = CurveVector::Create(CurveVector::BOUNDARY_TYPE_UnionRegion);
+    for (auto& c : components)
+        result->push_back(ICurvePrimitive::CreateChildCurveVector(c));
+    return result;
+    }
+
+static void EmitClosedLoopToVu(
+    bvector<DPoint3d> const& openRing,
+    bool reverseOrientation,
+    std::function<void(DPoint3dCR, DPoint3dCR)> const& addEdge)
+    {
+    size_t const n = openRing.size();
+    if (n < 3)
+        return;
+    if (!reverseOrientation)
+        {
+        for (size_t i = 0; i < n; ++i)
+            addEdge(openRing[i], openRing[(i + 1) % n]);
+        }
+    else
+        {
+        for (size_t i = 0; i < n; ++i)
+            addEdge(openRing[(n - i) % n], openRing[n - 1 - i]);
+        }
+    }
+
+static void EmitCircleToVu(
+    DPoint3dCR center,
+    double radius,
+    size_t circleSegs,
+    std::function<void(DPoint3dCR, DPoint3dCR)> const& addEdge)
+    {
+    double const dTheta = msGeomConst_2pi / static_cast<double>(circleSegs);
+    DPoint3d prev = DPoint3d::FromXYZ(center.x + radius, center.y, 0.0);
+    DPoint3d const first = prev;
+    for (size_t i = 1; i < circleSegs; ++i)
+        {
+        double const theta = static_cast<double>(i) * dTheta;
+        DPoint3d const curr = DPoint3d::FromXYZ(center.x + radius * std::cos(theta), center.y + radius * std::sin(theta), 0.0);
+        addEdge(prev, curr);
+        prev = curr;
+        }
+    addEdge(prev, first);
+    }
+
+static void EmitCcwSectorToVu(
+    DPoint3dCR center,
+    double startAngle,
+    double sweepPositive,
+    double radius,
+    size_t circleSegs,
+    std::function<void(DPoint3dCR, DPoint3dCR)> const& addEdge)
+    {
+    if (sweepPositive <= 1.0e-9)
+        return;
+    double const maxArcStep = msGeomConst_2pi / static_cast<double>(circleSegs);
+    size_t const steps = std::max<size_t>(1u, static_cast<size_t>(std::ceil(sweepPositive / maxArcStep)));
+    DPoint3d prev = DPoint3d::FromXYZ(center.x + radius * std::cos(startAngle), center.y + radius * std::sin(startAngle), 0.0);
+    addEdge(center, prev);
+    for (size_t s = 1; s <= steps; ++s)
+        {
+        double const ang = startAngle + sweepPositive * (static_cast<double>(s) / static_cast<double>(steps));
+        DPoint3d const curr = DPoint3d::FromXYZ(center.x + radius * std::cos(ang), center.y + radius * std::sin(ang), 0.0);
+        addEdge(prev, curr);
+        prev = curr;
+        }
+    addEdge(prev, center);
+    }
+
+static void EmitQuadCcwToVu(
+    DPoint3dCR p0, DPoint3dCR p1, DPoint3dCR p2, DPoint3dCR p3,
+    std::function<void(DPoint3dCR, DPoint3dCR)> const& addEdge)
+    {
+    addEdge(p0, p1);
+    addEdge(p1, p2);
+    addEdge(p2, p3);
+    addEdge(p3, p0);
+    }
+
+static void EmitRingOffsetPrimitivesToVu(
+    bvector<DPoint3d> const& ringPts,
+    double absDist,
+    bool outwardFromMaterial,
+    size_t circleSegs,
+    std::function<void(DPoint3dCR, DPoint3dCR)> const& addEdge)
+    {
+    size_t const n = ringPts.size();
+    if (n < 3)
+        return;
+
+    bvector<DVec2d> tangents(n);
+    bvector<DVec2d> normals(n); // Outward from material = right of directed edge = (uy, -ux); inward = (-uy, ux).
+    double const sideSign = outwardFromMaterial ? 1.0 : -1.0;
+    for (size_t i = 0; i < n; ++i)
+        {
+        DPoint3dCR a = ringPts[i];
+        DPoint3dCR b = ringPts[(i + 1) % n];
+        double const dx = b.x - a.x, dy = b.y - a.y;
+        double const len = std::hypot(dx, dy);
+        if (len <= Tolerance::Distance)
+            {
+            tangents[i] = DVec2d::From(0.0, 0.0);
+            normals[i] = DVec2d::From(0.0, 0.0);
+            continue;
+            }
+        double const ux = dx / len, uy = dy / len;
+        tangents[i] = DVec2d::From(ux, uy);
+        normals[i] = DVec2d::From(sideSign * uy, -sideSign * ux);
+
+        DPoint3d const aOff = DPoint3d::FromXYZ(a.x + normals[i].x * absDist, a.y + normals[i].y * absDist, 0.0);
+        DPoint3d const bOff = DPoint3d::FromXYZ(b.x + normals[i].x * absDist, b.y + normals[i].y * absDist, 0.0);
+        if (outwardFromMaterial)
+            EmitQuadCcwToVu(a, aOff, bOff, b, addEdge);
+        else
+            EmitQuadCcwToVu(a, b, bOff, aOff, addEdge);
+        }
+
+    for (size_t i = 0; i < n; ++i)
+        {
+        size_t const iPrev = (i + n - 1) % n;
+        if (tangents[iPrev].MagnitudeSquared() == 0.0 || tangents[i].MagnitudeSquared() == 0.0)
+            continue;
+        double const cross = tangents[iPrev].x * tangents[i].y - tangents[iPrev].y * tangents[i].x;
+        double const dot = tangents[iPrev].x * tangents[i].x + tangents[iPrev].y * tangents[i].y;
+        double const theta = std::atan2(cross, dot);
+        if (outwardFromMaterial)
+            {
+            // Convex outward corner (theta > 0): sweep CCW from nPrev to nCurr.
+            if (theta > 1.0e-9)
+                EmitCcwSectorToVu(ringPts[i], std::atan2(normals[iPrev].y, normals[iPrev].x), theta, absDist, circleSegs, addEdge);
+            }
+        else
+            {
+            // Concave inward corner (theta < 0): sweep CCW from mCurr to mPrev by -theta.
+            if (theta < -1.0e-9)
+                EmitCcwSectorToVu(ringPts[i], std::atan2(normals[i].y, normals[i].x), -theta, absDist, circleSegs, addEdge);
+            }
+        }
+    }
+
+bool OgcBuffer2d(
+    PreparedGeometry const& a,
+    double distance,
+    double chordToleranceOrZero,
+    GeometryQueryValue& outValue,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    if (!std::isfinite(distance))
+        {
+        err = "ST_Buffer requires a finite buffer distance.";
+        return false;
+        }
+    if (chordToleranceOrZero != 0.0 && !IsFinitePositive(chordToleranceOrZero))
+        {
+        err = "ST_Buffer chordTolerance must be finite and positive.";
+        return false;
+        }
+
+    bvector<OgcAtom> const* pAtoms = nullptr;
+    if (!GetOgcAtoms(a, "ST_Buffer", pAtoms, isInterrupted, err))
+        return false;
+
+    auto setEmptyPolygon = [&](double approxTol)
+        {
+        outValue = GeometryQueryValue();
+        outValue.m_frame = a.m_value.m_frame;
+        outValue.m_coordDim = 2;
+        outValue.m_sourceKind = SourceKind::Ogc;
+        outValue.m_ogcRootType = OgcType::Polygon;
+        outValue.m_approximationTolerance = approxTol;
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        };
+
+    if (pAtoms->empty())
+        return setEmptyPolygon(chordToleranceOrZero);
+
+    bvector<OgcAtom> atoms = *pAtoms;
+    double centerX = 0.0, centerY = 0.0;
+    ComputeLocalOriginXY(atoms, nullptr, centerX, centerY);
+    Transform const shift = Transform::From(-centerX, -centerY, 0.0);
+    Transform const unshift = Transform::From(centerX, centerY, 0.0);
+    ShiftAtomsXY(atoms, shift);
+
+    if (std::fabs(distance) <= Tolerance::Distance)
+        {
+        CurveVectorPtr polyUnion;
+        if (!UnionPolygonsXY(atoms, polyUnion, isInterrupted, err))
+            return false;
+        if (!polyUnion.IsValid() || polyUnion->empty())
+            return setEmptyPolygon(0.0);
+        return FinalizeOgc2dResult(a.m_value.m_frame, polyUnion, {}, {}, unshift, 0.0, "ST_Buffer", outValue, err);
+        }
+
+    double const absDist = std::fabs(distance);
+    // Default ~32 segments per full circle (matches PostGIS quad_segs=8) when chordTolerance is omitted.
+    double const effectiveTol = (chordToleranceOrZero > 0.0)
+        ? chordToleranceOrZero
+        : std::max(absDist * 0.005, Tolerance::Distance);
+
+    double const ratio = std::min(1.0, effectiveTol / absDist);
+    double const cosHalf = std::clamp(1.0 - ratio, -1.0, 1.0);
+    double const halfAngle = std::acos(cosHalf);
+    size_t circleSegs = (halfAngle > 1.0e-4)
+        ? static_cast<size_t>(std::ceil(msGeomConst_pi / halfAngle))
+        : 1024u;
+    circleSegs = std::clamp<size_t>(circleSegs, 8u, 1024u);
+    circleSegs = ((circleSegs + 3u) / 4u) * 4u; // Multiple of 4 for exact axis symmetry.
+
+    double const originScale = std::max({std::fabs(centerX), std::fabs(centerY), absDist, 1.0});
+    double const vuAbsTol = std::max(1.0e-10, 1.0e-14 * originScale);
+
+    // Fast O(1) paths for single Point or single 1-segment LineString with positive buffer.
+    if (distance > 0.0 && atoms.size() == 1)
+        {
+        if (atoms[0].m_kind == OgcAtomKind::Point)
+            {
+            CurveVectorPtr disk = BuildCirclePolygonXY(ToXY(atoms[0].m_point), absDist, circleSegs);
+            return FinalizeOgc2dResult(a.m_value.m_frame, disk, {}, {}, unshift, effectiveTol, "ST_Buffer", outValue, err);
+            }
+        if (atoms[0].m_kind == OgcAtomKind::LineString)
+            {
+            bvector<DPoint3d> simplified;
+            SimplifyCollinearPolyline2d(atoms[0].m_linePoints, simplified);
+            if (simplified.size() == 1)
+                {
+                CurveVectorPtr disk = BuildCirclePolygonXY(simplified[0], absDist, circleSegs);
+                return FinalizeOgc2dResult(a.m_value.m_frame, disk, {}, {}, unshift, effectiveTol, "ST_Buffer", outValue, err);
+                }
+            if (simplified.size() == 2)
+                {
+                CurveVectorPtr stad = BuildSegmentStadiumXY(simplified[0], simplified[1], absDist, circleSegs);
+                return FinalizeOgc2dResult(a.m_value.m_frame, stad, {}, {}, unshift, effectiveTol, "ST_Buffer", outValue, err);
+                }
+            }
+        }
+
+    if (distance < 0.0)
+        {
+        // Negative buffer only applies to polygonal geometry: B(P, -d) = P \ B_inward(boundary(P), +d).
+        bvector<OrientedRing2d> rawRings;
+        for (OgcAtom const& atom : atoms)
+            {
+            if (atom.m_kind == OgcAtomKind::Polygon && atom.m_curveVectorXY.IsValid())
+                CollectOrientedPolygonRings2d(*atom.m_curveVectorXY, rawRings);
+            }
+        if (rawRings.empty())
+            return setEmptyPolygon(effectiveTol);
+
+        // Normalize input polygons into clean non-overlapping outer + hole rings via VuSet.
+        bvector<bvector<DPoint3d>> normOuters, normInners;
+        if (!RunVuPlanarWindingUnion(
+                [&](auto const& addEdge) -> bool
+                    {
+                    for (auto const& r : rawRings)
+                        EmitClosedLoopToVu(r.m_pts, false, addEdge);
+                    return true;
+                    },
+                vuAbsTol, normOuters, normInners, isInterrupted, err))
+            return false;
+
+        if (normOuters.empty())
+            return setEmptyPolygon(effectiveTol);
+
+        // Simplify normalized rings and fast-cull any outer ring strictly narrower than 2*|d|.
+        bvector<OrientedRing2d> polyOuters, polyInners;
+        for (auto const& r : normOuters)
+            {
+            OrientedRing2d info;
+            SimplifyCollinearRing2d(r, info.m_pts);
+            if (info.m_pts.size() < 3)
+                continue;
+            double area = ComputeSignedRingAreaXY(info.m_pts);
+            if (area < 0.0)
+                {
+                std::reverse(info.m_pts.begin(), info.m_pts.end());
+                area = -area;
+                }
+            if (area <= Tolerance::ProjectedArea)
+                continue;
+            for (DPoint3dCR p : info.m_pts)
+                info.m_range.Extend(p.x, p.y);
+            if (info.m_range.XLength() <= 2.0 * absDist + Tolerance::Distance ||
+                info.m_range.YLength() <= 2.0 * absDist + Tolerance::Distance)
+                continue;
+            info.m_signedArea = area;
+            polyOuters.push_back(std::move(info));
+            }
+        if (polyOuters.empty())
+            return setEmptyPolygon(effectiveTol);
+
+        for (auto const& r : normInners)
+            {
+            OrientedRing2d info;
+            SimplifyCollinearRing2d(r, info.m_pts);
+            if (info.m_pts.size() < 3)
+                continue;
+            double area = ComputeSignedRingAreaXY(info.m_pts);
+            if (area > 0.0)
+                {
+                std::reverse(info.m_pts.begin(), info.m_pts.end());
+                area = -area;
+                }
+            if (std::fabs(area) <= Tolerance::ProjectedArea)
+                continue;
+            for (DPoint3dCR p : info.m_pts)
+                info.m_range.Extend(p.x, p.y);
+            info.m_signedArea = area;
+            info.m_isHole = true;
+            polyInners.push_back(std::move(info));
+            }
+
+        size_t totalVerts = 0;
+        for (auto const& r : polyOuters)
+            totalVerts += r.m_pts.size();
+        for (auto const& r : polyInners)
+            totalVerts += r.m_pts.size();
+        if (totalVerts > kMaxEntriesPerValue)
+            {
+            err = "ST_Buffer boundary segment count exceeds work budget.";
+            return false;
+            }
+
+        // Pass 1: Union the inward boundary offset band via VuSet.
+        bvector<bvector<DPoint3d>> bandOuters, bandInners;
+        if (!RunVuPlanarWindingUnion(
+                [&](auto const& addEdge) -> bool
+                    {
+                    for (auto const& r : polyOuters)
+                        {
+                        if (!CheckInterrupt(isInterrupted, err))
+                            return false;
+                        EmitRingOffsetPrimitivesToVu(r.m_pts, absDist, false, circleSegs, addEdge);
+                        }
+                    for (auto const& r : polyInners)
+                        {
+                        if (!CheckInterrupt(isInterrupted, err))
+                            return false;
+                        EmitRingOffsetPrimitivesToVu(r.m_pts, absDist, false, circleSegs, addEdge);
+                        }
+                    return true;
+                    },
+                vuAbsTol, bandOuters, bandInners, isInterrupted, err))
+            return false;
+
+        // Pass 2: Compute P \ band via exact VuSet winding difference (P with +1, band reversed with -1).
+        bvector<bvector<DPoint3d>> erodedOuters, erodedInners;
+        if (!RunVuPlanarWindingUnion(
+                [&](auto const& addEdge) -> bool
+                    {
+                    for (auto const& r : polyOuters)
+                        EmitClosedLoopToVu(r.m_pts, false, addEdge);
+                    for (auto const& r : polyInners)
+                        EmitClosedLoopToVu(r.m_pts, false, addEdge);
+                    for (auto const& r : bandOuters)
+                        {
+                        bvector<DPoint3d> openR;
+                        SimplifyCollinearRing2d(r, openR);
+                        EmitClosedLoopToVu(openR, true, addEdge);
+                        }
+                    for (auto const& r : bandInners)
+                        {
+                        bvector<DPoint3d> openR;
+                        SimplifyCollinearRing2d(r, openR);
+                        EmitClosedLoopToVu(openR, true, addEdge);
+                        }
+                    return true;
+                    },
+                vuAbsTol, erodedOuters, erodedInners, isInterrupted, err))
+            return false;
+
+        CurveVectorPtr eroded = AssembleRingsToCurveVector2d(erodedOuters, erodedInners);
+        if (!eroded.IsValid() || eroded->empty())
+            return setEmptyPolygon(effectiveTol);
+
+        DPoint3d c;
+        double area = 0.0;
+        if (!eroded->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
+            return setEmptyPolygon(effectiveTol);
+
+        return FinalizeOgc2dResult(a.m_value.m_frame, eroded, {}, {}, unshift, effectiveTol, "ST_Buffer", outValue, err);
+        }
+
+    // Positive buffer (distance > 0):
+    // Fast direct O(N) path for a single convex polygon whose holes (if any) are completely filled shut.
+    if (atoms.size() == 1 && atoms[0].m_kind == OgcAtomKind::Polygon && atoms[0].m_curveVectorXY.IsValid())
+        {
+        bvector<OrientedRing2d> rings;
+        CollectOrientedPolygonRings2d(*atoms[0].m_curveVectorXY, rings);
+        size_t outerCount = 0;
+        size_t outerIdx = 0;
+        bool hasSurvivingHole = false;
+        for (size_t i = 0; i < rings.size(); ++i)
+            {
+            if (!rings[i].m_isHole)
+                {
+                ++outerCount;
+                outerIdx = i;
+                }
+            else if (rings[i].m_range.XLength() > 2.0 * absDist + Tolerance::Distance &&
+                     rings[i].m_range.YLength() > 2.0 * absDist + Tolerance::Distance)
+                {
+                hasSurvivingHole = true;
+                }
+            }
+        if (outerCount == 1 && !hasSurvivingHole && IsConvexCcwRing2d(rings[outerIdx].m_pts))
+            {
+            CurveVectorPtr direct = BuildConvexPositiveBufferXY(rings[outerIdx].m_pts, absDist, circleSegs);
+            if (direct.IsValid() && !direct->empty())
+                return FinalizeOgc2dResult(a.m_value.m_frame, direct, {}, {}, unshift, effectiveTol, "ST_Buffer", outValue, err);
+            }
+        }
+
+    // General positive buffer: single-pass VuSet winding union of all non-overlapping offset primitives.
+    size_t workUnits = 0;
+    bvector<bvector<DPoint3d>> outOuters, outInners;
+    if (!RunVuPlanarWindingUnion(
+            [&](auto const& addEdge) -> bool
+                {
+                for (OgcAtom const& atom : atoms)
+                    {
+                    if (!CheckInterrupt(isInterrupted, err))
+                        return false;
+                    if (atom.m_kind == OgcAtomKind::Point)
+                        {
+                        if (++workUnits > kMaxEntriesPerValue)
+                            {
+                            err = "ST_Buffer geometry complexity exceeds work budget.";
+                            return false;
+                            }
+                        EmitCircleToVu(ToXY(atom.m_point), absDist, circleSegs, addEdge);
+                        }
+                    else if (atom.m_kind == OgcAtomKind::LineString)
+                        {
+                        bvector<DPoint3d> pts;
+                        SimplifyCollinearPolyline2d(atom.m_linePoints, pts);
+                        if (pts.empty())
+                            continue;
+                        if (pts.size() == 1)
+                            {
+                            if (++workUnits > kMaxEntriesPerValue)
+                                {
+                                err = "ST_Buffer geometry complexity exceeds work budget.";
+                                return false;
+                                }
+                            EmitCircleToVu(pts[0], absDist, circleSegs, addEdge);
+                            continue;
+                            }
+                        size_t const segCount = pts.size() - 1;
+                        workUnits += segCount;
+                        if (workUnits > kMaxEntriesPerValue)
+                            {
+                            err = "ST_Buffer geometry complexity exceeds work budget.";
+                            return false;
+                            }
+                        bvector<DVec2d> u(segCount), n(segCount);
+                        for (size_t i = 0; i < segCount; ++i)
+                            {
+                            double const dx = pts[i + 1].x - pts[i].x;
+                            double const dy = pts[i + 1].y - pts[i].y;
+                            double const len = std::hypot(dx, dy);
+                            u[i] = (len > Tolerance::Distance) ? DVec2d::From(dx / len, dy / len) : DVec2d::From(0.0, 0.0);
+                            n[i] = DVec2d::From(u[i].y, -u[i].x); // right normal
+                            if (len > Tolerance::Distance)
+                                {
+                                DPoint3d const p0R = DPoint3d::FromXYZ(pts[i].x + n[i].x * absDist, pts[i].y + n[i].y * absDist, 0.0);
+                                DPoint3d const p1R = DPoint3d::FromXYZ(pts[i + 1].x + n[i].x * absDist, pts[i + 1].y + n[i].y * absDist, 0.0);
+                                DPoint3d const p1L = DPoint3d::FromXYZ(pts[i + 1].x - n[i].x * absDist, pts[i + 1].y - n[i].y * absDist, 0.0);
+                                DPoint3d const p0L = DPoint3d::FromXYZ(pts[i].x - n[i].x * absDist, pts[i].y - n[i].y * absDist, 0.0);
+                                EmitQuadCcwToVu(p0R, p1R, p1L, p0L, addEdge);
+                                }
+                            }
+                        // Start semicircle cap (from left normal -n[0] CCW by pi to right normal +n[0]).
+                        if (u[0].MagnitudeSquared() > 0.0)
+                            EmitCcwSectorToVu(pts[0], std::atan2(-n[0].y, -n[0].x), msGeomConst_pi, absDist, circleSegs, addEdge);
+                        // End semicircle cap (from right normal +n[last] CCW by pi to left normal -n[last]).
+                        if (u[segCount - 1].MagnitudeSquared() > 0.0)
+                            EmitCcwSectorToVu(pts[segCount], std::atan2(n[segCount - 1].y, n[segCount - 1].x), msGeomConst_pi, absDist, circleSegs, addEdge);
+                        // Exterior rounded joins at interior bend vertices.
+                        for (size_t i = 1; i < segCount; ++i)
+                            {
+                            if (u[i - 1].MagnitudeSquared() == 0.0 || u[i].MagnitudeSquared() == 0.0)
+                                continue;
+                            double const cross = u[i - 1].x * u[i].y - u[i - 1].y * u[i].x;
+                            double const dot = u[i - 1].x * u[i].x + u[i - 1].y * u[i].y;
+                            double const theta = std::atan2(cross, dot);
+                            if (std::fabs(theta) >= msGeomConst_pi - 1.0e-4)
+                                EmitCircleToVu(pts[i], absDist, circleSegs, addEdge);
+                            else if (theta > 1.0e-9)
+                                EmitCcwSectorToVu(pts[i], std::atan2(n[i - 1].y, n[i - 1].x), theta, absDist, circleSegs, addEdge);
+                            else if (theta < -1.0e-9)
+                                EmitCcwSectorToVu(pts[i], std::atan2(-n[i].y, -n[i].x), -theta, absDist, circleSegs, addEdge);
+                            }
+                        }
+                    else if (atom.m_kind == OgcAtomKind::Polygon && atom.m_curveVectorXY.IsValid())
+                        {
+                        bvector<OrientedRing2d> rings;
+                        CollectOrientedPolygonRings2d(*atom.m_curveVectorXY, rings);
+                        for (auto const& r : rings)
+                            {
+                            // Cull inner holes guaranteed completely filled shut by +absDist.
+                            if (r.m_isHole &&
+                                (r.m_range.XLength() <= 2.0 * absDist + Tolerance::Distance ||
+                                 r.m_range.YLength() <= 2.0 * absDist + Tolerance::Distance))
+                                continue;
+                            workUnits += r.m_pts.size();
+                            if (workUnits > kMaxEntriesPerValue)
+                                {
+                                err = "ST_Buffer geometry complexity exceeds work budget.";
+                                return false;
+                                }
+                            EmitClosedLoopToVu(r.m_pts, false, addEdge);
+                            EmitRingOffsetPrimitivesToVu(r.m_pts, absDist, true, circleSegs, addEdge);
+                            }
+                        }
+                    }
+                return true;
+                },
+            vuAbsTol, outOuters, outInners, isInterrupted, err))
+        return false;
+
+    CurveVectorPtr result = AssembleRingsToCurveVector2d(outOuters, outInners);
+    if (!result.IsValid() || result->empty())
+        return setEmptyPolygon(effectiveTol);
+
+    return FinalizeOgc2dResult(a.m_value.m_frame, result, {}, {}, unshift, effectiveTol, "ST_Buffer", outValue, err);
+    }
+
+bool OgcTransform(
+    PreparedGeometry const& a,
+    BeSQLite::DbR db,
+    std::optional<int32_t> targetSrid,
+    bool targetSpatial3d,
+    GeometryQueryValue& outValue,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    if (!targetSpatial3d && (!targetSrid.has_value() || *targetSrid <= 0))
+        {
+        err = "ST_Transform requires a positive target EPSG SRID or 'spatial3d'.";
+        return false;
+        }
+
+    bvector<OgcAtom> const* pAtoms = nullptr;
+    if (!GetOgcAtoms(a, "ST_Transform", pAtoms, isInterrupted, err))
+        return false;
+
+    GeometryFrame const& srcFrame = a.m_value.m_frame;
+    bool const srcIsSpatial3d = (srcFrame.m_kind == FrameKind::Spatial3d && srcFrame.m_srid == 0);
+    bool const srcHasSrid = (srcFrame.m_srid > 0);
+    if (!srcIsSpatial3d && !srcHasSrid)
+        {
+        err = "ST_Transform requires an input geometry with a positive EPSG SRID or in the 'spatial3d' frame.";
+        return false;
+        }
+
+    GeometryFrame dstFrame;
+    if (targetSpatial3d)
+        dstFrame = GeometryFrame{FrameKind::Spatial3d, 0, 0};
+    else
+        dstFrame = GeometryFrame{FrameKind::UnframedOgc, 0, *targetSrid};
+
+    uint8_t const dim = (a.m_value.m_coordDim == 3) ? 3 : 2;
+
+    // Resolve coordinate systems under mutex (CS-Map uses process-global error state).
+    std::lock_guard<std::mutex> lock(s_geoCoordMutex);
+
+    GeoCoordinates::BaseGCSPtr srcEpsg;
+    GeoCoordinates::BaseGCSPtr dstEpsg;
+    DgnGCSPtr projectGcs;
+
+    if (srcIsSpatial3d || targetSpatial3d)
+        {
+        projectGcs = DgnGCS::FromDbReadOnly(db, err);
+        if (!projectGcs.IsValid() || !projectGcs->IsValid())
+            {
+            if (err.empty())
+                err = "ST_Transform: iModel does not define a valid Geographic Coordinate System (GCS).";
+            return false;
+            }
+        }
+    if (srcHasSrid)
+        {
+        srcEpsg = ResolveEpsgGcsLocked(srcFrame.m_srid, err);
+        if (!srcEpsg.IsValid())
+            return false;
+        }
+    if (!targetSpatial3d)
+        {
+        dstEpsg = ResolveEpsgGcsLocked(*targetSrid, err);
+        if (!dstEpsg.IsValid())
+            return false;
+        }
+
+    bool const isIdentity = (srcIsSpatial3d && targetSpatial3d)
+        || (srcHasSrid && !targetSpatial3d && srcFrame.m_srid == *targetSrid);
+
+    auto transformPt = [&](DPoint3dCR inPt, DPoint3dR outPt) -> bool
+        {
+        if (isIdentity)
+            {
+            outPt = inPt;
+            if (dim == 2)
+                outPt.z = 0.0;
+            return true;
+            }
+
+        DPoint3d src = inPt;
+        if (dim == 2)
+            src.z = 0.0;
+        ReprojectStatus st = REPROJECT_Success;
+
+        if (srcIsSpatial3d && !targetSpatial3d)
+            {
+            st = projectGcs->BaseGCSCartesianFromUors(outPt, src, *dstEpsg);
+            }
+        else if (srcHasSrid && targetSpatial3d)
+            {
+            GeoPoint srcLL, dstLL;
+            st = srcEpsg->LatLongFromCartesian(srcLL, src);
+            if (!IsHardReprojectError(st))
+                {
+                ReprojectStatus st2 = srcEpsg->LatLongFromLatLong(dstLL, srcLL, *projectGcs);
+                if (IsHardReprojectError(st2))
+                    st = st2;
+                else
+                    {
+                    ReprojectStatus st3 = projectGcs->UorsFromLatLong(outPt, dstLL);
+                    if (IsHardReprojectError(st3))
+                        st = st3;
+                    }
+                }
+            }
+        else
+            {
+            if (dim == 2)
+                {
+                DPoint2d in2 = DPoint2d::From(src.x, src.y);
+                DPoint2d out2;
+                st = srcEpsg->CartesianFromCartesian2D(out2, in2, *dstEpsg);
+                outPt = DPoint3d::FromXYZ(out2.x, out2.y, 0.0);
+                }
+            else
+                {
+                st = srcEpsg->CartesianFromCartesian(outPt, src, *dstEpsg);
+                }
+            }
+
+        if (IsHardReprojectError(st) || !std::isfinite(outPt.x) || !std::isfinite(outPt.y) || (dim == 3 && !std::isfinite(outPt.z)))
+            {
+            err.Sprintf("ST_Transform coordinate reprojection failed (status=%d).", static_cast<int>(st));
+            return false;
+            }
+        if (dim == 2)
+            outPt.z = 0.0;
+        return true;
+        };
+
+    outValue = GeometryQueryValue();
+    outValue.m_frame = dstFrame;
+    outValue.m_coordDim = dim;
+    outValue.m_sourceKind = SourceKind::Ogc;
+    outValue.m_approximationTolerance = a.m_value.m_approximationTolerance;
+
+    if (a.m_value.m_isEmpty || pAtoms->empty())
+        {
+        outValue.m_ogcRootType = a.m_value.m_ogcRootType;
+        outValue.RecomputeFlagsAndBBox();
+        return true;
+        }
+
+    for (OgcAtom const& atom : *pAtoms)
+        {
+        if (!CheckInterrupt(isInterrupted, err))
+            return false;
+        if (atom.m_kind == OgcAtomKind::Point)
+            {
+            DPoint3d tp;
+            if (!transformPt(atom.m_point, tp))
+                return false;
+            if (!AppendOgcPointEntry(tp, outValue.m_entries, err))
+                return false;
+            }
+        else if (atom.m_kind == OgcAtomKind::LineString)
+            {
+            bvector<DPoint3d> pts;
+            pts.reserve(atom.m_linePoints.size());
+            for (DPoint3dCR p : atom.m_linePoints)
+                {
+                DPoint3d tp;
+                if (!transformPt(p, tp))
+                    return false;
+                pts.push_back(tp);
+                }
+            if (!AppendOgcLineStringEntry(pts, outValue.m_entries, err))
+                return false;
+            }
+        else if (atom.m_kind == OgcAtomKind::Polygon && atom.m_curveVector.IsValid())
+            {
+            // Transform each ring (outer + optional inner holes) preserving OGC polygon structure.
+            auto transformLoop = [&](CurveVectorCR loop, CurveVector::BoundaryType bt) -> CurveVectorPtr
+                {
+                bvector<DPoint3d> srcPts;
+                if (!TryExtractCurveVectorLinePoints(loop, srcPts) || srcPts.size() < 4)
+                    return nullptr;
+                bvector<DPoint3d> dstPts;
+                dstPts.reserve(srcPts.size());
+                for (DPoint3dCR p : srcPts)
+                    {
+                    DPoint3d tp;
+                    if (!transformPt(p, tp))
+                        return nullptr;
+                    dstPts.push_back(tp);
+                    }
+                dstPts.back() = dstPts.front();
+                return CurveVector::CreateLinear(dstPts, bt);
+                };
+
+            CurveVectorPtr newPoly;
+            if (atom.m_curveVector->GetBoundaryType() == CurveVector::BOUNDARY_TYPE_ParityRegion)
+                {
+                newPoly = CurveVector::Create(CurveVector::BOUNDARY_TYPE_ParityRegion);
+                for (size_t i = 0; i < atom.m_curveVector->size(); ++i)
+                    {
+                    ICurvePrimitivePtr const& cp = (*atom.m_curveVector)[i];
+                    CurveVectorCP child = cp.IsValid() ? cp->GetChildCurveVectorCP() : nullptr;
+                    if (child == nullptr)
+                        continue;
+                    auto const bt = (i == 0) ? CurveVector::BOUNDARY_TYPE_Outer : CurveVector::BOUNDARY_TYPE_Inner;
+                    CurveVectorPtr tLoop = transformLoop(*child, bt);
+                    if (!tLoop.IsValid())
+                        return false;
+                    newPoly->Add(tLoop);
+                    }
+                }
+            else
+                {
+                newPoly = transformLoop(*atom.m_curveVector, CurveVector::BOUNDARY_TYPE_Outer);
+                if (!newPoly.IsValid())
+                    return false;
+                }
+
+            IGeometryPtr ig = IGeometry::Create(newPoly);
+            GeometryEntry entry;
+            entry.m_kind = EntryKind::Polygon;
+            entry.m_ogcType = OgcType::Polygon;
+            entry.m_liveGeom = ig;
+            BentleyGeometryFlatBuffer::GeometryToBytes(*ig, entry.m_payload);
+            DRange3d r;
+            if (ig->TryGetRange(r) && !r.IsNull())
+                {
+                entry.m_subRange = r;
+                entry.m_hasSubRange = true;
+                }
+            outValue.m_entries.push_back(std::move(entry));
+            }
+        }
+
+    outValue.m_ogcRootType = (a.m_value.m_ogcRootType != OgcType::None)
+        ? a.m_value.m_ogcRootType
+        : InferOgcRootType(outValue.m_entries);
+    outValue.RecomputeFlagsAndBBox();
     return true;
     }
 

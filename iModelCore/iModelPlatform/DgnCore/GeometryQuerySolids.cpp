@@ -15,8 +15,6 @@ BEGIN_BENTLEY_DGN_NAMESPACE
 
 namespace GeometryQuery {
 
-namespace {
-
 //=======================================================================================
 // Exact Mesh Extraction for Validated Solid Entries (NO silent approximation!)
 //=======================================================================================
@@ -28,6 +26,8 @@ struct ValidatedSolidMesh
     bool                            m_hasBox = false;
     DRange3d                        m_worldBox = DRange3d::NullRange();
 };
+
+namespace {
 
 static bool ValidateAndGetExactSolidMesh(
     ResolvedEntryRef const& ref,
@@ -156,7 +156,8 @@ static bool ComputeSolidPairDistance(
     double maxCutoffOrNeg,
     double& outDist,
     InterruptCheck const& isInterrupted,
-    Utf8StringR err)
+    Utf8StringR err,
+    DSegment3d* witness = nullptr)
     {
     // SubGraphicRange broad-phase lower bound check before touching meshes/range trees.
     if (maxCutoffOrNeg >= 0.0 && solidA.m_hasBox && solidB.m_hasBox)
@@ -257,7 +258,7 @@ static bool ComputeSolidPairDistance(
     if (evalTreeA != nullptr && evalTreeB != nullptr)
         {
         bvector<DSegment3dSizeSize> segs;
-        if (PolyfaceQuery::SearchIntersectionSegments(*evalA, *evalB, *evalTreeA, *evalTreeB, segs) && HasTransverseIntersectionSegment(segs))
+        if (PolyfaceQuery::SearchIntersectionSegments(*evalA, *evalB, *evalTreeA, *evalTreeB, segs) && HasTransverseIntersectionSegment(segs, witness))
             {
             outDist = 0.0;
             return true;
@@ -277,6 +278,8 @@ static bool ComputeSolidPairDistance(
             return false;
         if (inside)
             {
+            if (witness)
+                *witness = DSegment3d::From(pt, pt);
             outDist = 0.0;
             return true;
             }
@@ -290,6 +293,8 @@ static bool ComputeSolidPairDistance(
             return false;
         if (inside)
             {
+            if (witness)
+                *witness = DSegment3d::From(pt, pt);
             outDist = 0.0;
             return true;
             }
@@ -323,6 +328,8 @@ static bool ComputeSolidPairDistance(
         return false;
         }
 
+    if (witness)
+        *witness = closestSeg;
     double worldDist = closestSeg.Length() * distScale;
     outDist = (worldDist <= Tolerance::Distance) ? 0.0 : worldDist;
     return true;
@@ -1061,6 +1068,226 @@ bool NativeSurfaceArea(PreparedGeometry const& input, double& outArea, Interrupt
 
     err.Sprintf("iModel_surface_area requires a solid, mesh, B-spline surface, or closed region, got %s.", EntryKindToString(kind));
     return false;
+    }
+
+struct ConvexOperand
+{
+    ValidatedSolidMesh m_solid;
+    bvector<DPoint3d> m_vertices;
+    bvector<DVec3d> m_edges;
+    ConvexClipPlaneSet m_planes;
+    bool m_ownsTransformedMesh = false;
+
+    bool Load(PreparedGeometry const& input, InterruptCheck const& interrupted, Utf8StringR err)
+        {
+        bvector<ResolvedEntryRef> refs;
+        if (!CollectResolvedEntries(input, refs, interrupted, err))
+            return false;
+        if (refs.size() != 1)
+            {
+            err = "Expected one closed convex polyhedral solid per input.";
+            return false;
+            }
+        if (!ValidateAndGetExactSolidMesh(refs.front(), m_solid, err))
+            return false;
+        if (!m_solid.m_meshToWorld.IsIdentity())
+            {
+            auto copy = m_solid.m_mesh->Clone();
+            if (!copy.IsValid())
+                {
+                err = "Failed to clone the polyhedral solid.";
+                return false;
+                }
+            copy->Transform(m_solid.m_meshToWorld);
+            m_solid.m_mesh = copy;
+            m_ownsTransformedMesh = true;
+            m_solid.m_cachedTree = nullptr;
+            m_solid.m_meshToWorld = Transform::FromIdentity();
+            }
+
+        auto& mesh = *m_solid.m_mesh;
+        auto volume = mesh.ValidatedVolume();
+        auto visitor = PolyfaceVisitor::Attach(mesh, false);
+        if (!volume.IsValid() || !std::isfinite(volume.Value()) || std::fabs(volume.Value()) <= Tolerance::Volume || !visitor.IsValid())
+            {
+            err = "Expected a nondegenerate closed polyhedral solid.";
+            return false;
+            }
+        mesh.BuildConvexClipPlaneSet(m_planes);
+        bvector<bool> seen(mesh.GetPointCount(), false);
+        size_t faces = 0;
+        while (visitor->AdvanceToNextFace())
+            {
+            if (!CheckInterrupt(interrupted, err))
+                return false;
+            auto const& points = visitor->Point();
+            auto const& indices = visitor->ClientPointIndex();
+            if (points.size() != 3 || indices.size() != 3 || ++faces > m_planes.size())
+                {
+                err = "Expected nondegenerate triangular faces on a convex solid.";
+                return false;
+                }
+            for (size_t i = 0; i < 3; ++i)
+                {
+                size_t const index = static_cast<size_t>(indices[i]);
+                size_t const next = (i + 1) % 3;
+                if (index >= seen.size())
+                    {
+                    err = "Invalid vertex index on convex solid.";
+                    return false;
+                    }
+                if (!seen[index])
+                    {
+                    m_vertices.push_back(points[i]);
+                    seen[index] = true;
+                    }
+                // Paired edges have opposite directions. Keep just one occurrence.
+                if (index < static_cast<size_t>(indices[next]))
+                    m_edges.push_back(DVec3d::FromStartEndNormalize(points[i], points[next]));
+                }
+            }
+        if (faces < 4 || faces != m_planes.size() || m_vertices.size() < 4 || m_edges.empty())
+            {
+            err = "Invalid convex polyhedron boundary.";
+            return false;
+            }
+        return true;
+        }
+};
+
+bool EvaluateConvexPair(PreparedGeometry const& a, PreparedGeometry const& b, ConvexOperation op,
+    double& result, GeometryQueryValue& witnesses, InterruptCheck const& interrupted, Utf8StringR err)
+    {
+    if (!ValidateSameFrame(a.m_value.m_frame, b.m_value.m_frame, err))
+        return false;
+    if (a.m_value.m_coordDim != 3 || b.m_value.m_coordDim != 3 || a.m_value.m_frame.m_kind == FrameKind::ModelLocal2d)
+        {
+        err = "Convex solid operations require 3D inputs.";
+        return false;
+        }
+    size_t remaining = kMaxExactWorkUnits;
+    auto charge = [&](size_t count)
+        {
+        if (count > remaining)
+            {
+            err = "Convex solid comparison exceeds the exact geometry work budget.";
+            return false;
+            }
+        remaining -= count;
+        return CheckInterrupt(interrupted, err);
+        };
+    auto contains = [&](ConvexOperand const& solid, ConvexOperand const& other, bool& inside)
+        {
+        inside = false;
+        for (auto const& plane : solid.m_planes)
+            {
+            if (!charge(other.m_vertices.size()))
+                return false;
+            for (auto const& point : other.m_vertices)
+                if (plane.GetNormal().DotProduct(point) < plane.GetDistance() - Tolerance::Distance)
+                    return true;
+            }
+        inside = true;
+        return true;
+        };
+    auto prepare = [&](PreparedGeometry const& input)
+        {
+        if (input.m_convexCache)
+            {
+            // Keep the work limit independent of cache history.
+            auto const& cached = *input.m_convexCache;
+            return charge(cached.m_planes.size() * cached.m_vertices.size());
+            }
+        auto solid = std::make_shared<ConvexOperand>();
+        if (!solid->Load(input, interrupted, err))
+            return false;
+        bool convex;
+        if (!contains(*solid, *solid, convex))
+            return false;
+        if (!convex)
+            {
+            err = "Non-convex solids are not supported.";
+            return false;
+            }
+        if (input.m_pendingCacheBytes)
+            {
+            *input.m_pendingCacheBytes += sizeof(ConvexOperand) + solid->m_vertices.capacity() * sizeof(DPoint3d)
+                + solid->m_edges.capacity() * sizeof(DVec3d) + solid->m_planes.capacity() * sizeof(ClipPlane);
+            if (solid->m_ownsTransformedMesh)
+                input.AccountMesh(*solid->m_solid.m_mesh);
+            }
+        input.m_convexCache = std::move(solid);
+        return true;
+        };
+    if (!prepare(a) || !prepare(b))
+        return false;
+    auto const& left = *a.m_convexCache;
+    auto const& right = *b.m_convexCache;
+    if (op == ConvexOperation::Contains || op == ConvexOperation::Within)
+        {
+        bool inside;
+        if (!(op == ConvexOperation::Contains ? contains(left, right, inside) : contains(right, left, inside)))
+            return false;
+        result = inside ? 1.0 : 0.0;
+        return true;
+        }
+    if (op == ConvexOperation::ClosestPoints)
+        {
+        DSegment3d pair;
+        if (!ComputeSolidPairDistance(left.m_solid, right.m_solid, -1.0, result, interrupted, err, &pair))
+            return false;
+        return witnesses.SetLineString(a.m_value.m_frame, pair.point[0], pair.point[1], err);
+        }
+
+    // Separating axes for convex polyhedra are face normals and edge cross products.
+    // Compare both escape distances, not the interval intersection length (containment).
+    result = DBL_MAX;
+    auto project = [&](ConvexOperand const& solid, DVec3dCR axis)
+        {
+        double low = DBL_MAX, high = -DBL_MAX;
+        for (auto const& point : solid.m_vertices)
+            {
+            double const d = axis.DotProduct(DVec3d::FromStartEnd(left.m_vertices.front(), point));
+            low = std::min(low, d);
+            high = std::max(high, d);
+            }
+        return std::make_pair(low, high);
+        };
+    auto testAxis = [&](DVec3dCR axis)
+        {
+        if (!charge(left.m_vertices.size() + right.m_vertices.size()))
+            return false;
+        auto const x = project(left, axis);
+        auto const y = project(right, axis);
+        result = std::min({result, x.second - y.first, y.second - x.first});
+        if (result <= Tolerance::Distance)
+            result = 0.0;
+        return true;
+        };
+    for (auto solid : {&left, &right})
+        for (auto const& plane : solid->m_planes)
+            {
+            if (!testAxis(plane.GetNormal()))
+                return false;
+            if (result == 0.0)
+                return true;
+            }
+    for (auto const& u : left.m_edges)
+        {
+        if (!charge(right.m_edges.size()))
+            return false;
+        for (auto const& v : right.m_edges)
+            {
+            auto axis = DVec3d::FromCrossProduct(u, v);
+            if (axis.Normalize() <= Tolerance::ParallelSine)
+                continue;
+            if (!testAxis(axis))
+                return false;
+            if (result == 0.0)
+                return true;
+            }
+        }
+    return true;
     }
 
 bool NativeSolidDistance(

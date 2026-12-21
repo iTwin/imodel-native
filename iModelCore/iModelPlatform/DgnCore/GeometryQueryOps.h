@@ -95,6 +95,7 @@ bool TessellateGeometry(
 
 // --- 2D OGC Predicates & Metrics (strict XY semantics) ---
 
+bool ValidateOgc2dQueryGeometry(PreparedGeometry const& geom, Utf8CP opName, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool OgcDistance2d(PreparedGeometry const& a, PreparedGeometry const& b, std::optional<double>& outDist, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool OgcDWithin2d(PreparedGeometry const& a, PreparedGeometry const& b, double maxDistance, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool OgcIntersects2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
@@ -102,6 +103,15 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
 bool OgcWithin2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool OgcLength2d(PreparedGeometry const& a, double& outLength, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool OgcArea2d(PreparedGeometry const& a, double& outArea, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcCentroid2d(PreparedGeometry const& a, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcConvexHull2d(PreparedGeometry const& a, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcLineLocatePoint2d(PreparedGeometry const& line, PreparedGeometry const& point, std::optional<double>& outFraction, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcLineInterpolatePoint(PreparedGeometry const& line, double fraction, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcDifference2d(PreparedGeometry const& a, PreparedGeometry const& b, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcUnion2d(PreparedGeometry const& a, PreparedGeometry const& b, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcBuffer2d(PreparedGeometry const& a, double distance, double chordToleranceOrZero, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
+bool OgcTransform(PreparedGeometry const& a, BeSQLite::DbR db, std::optional<int32_t> targetSrid, bool targetSpatial3d, GeometryQueryValue& outValue, InterruptCheck const& isInterrupted, Utf8StringR err);
 
 // --- 3D OGC Predicates & Metrics (true XYZ semantics; rejects mixed 2D/3D missing Z) ---
 
@@ -124,6 +134,10 @@ bool NativeSolidDistance(PreparedGeometry const& a, PreparedGeometry const& b, d
 bool NativeSolidIntersects(PreparedGeometry const& a, PreparedGeometry const& b, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
 bool NativeSolidDWithin(PreparedGeometry const& a, PreparedGeometry const& b, double maxDistance, bool& outResult, InterruptCheck const& isInterrupted, Utf8StringR err);
 
+enum class ConvexOperation { Contains, Within, PenetrationDepth, ClosestPoints };
+bool EvaluateConvexPair(PreparedGeometry const&, PreparedGeometry const&, ConvexOperation, double& result,
+    GeometryQueryValue& witnesses, InterruptCheck const&, Utf8StringR err);
+
 // --- Explicit-Tolerance Mixed-Geometry 3D Distance (for GeomVLib.Nearest3d with chordTolerance) ---
 
 struct General3dGeometrySet;
@@ -142,6 +156,90 @@ bool ComputeGeneral3dDistance(
     General3dGeometrySet const& b,
     double maxCutoffOrNeg,
     std::optional<double>& outDist,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+bool ComputeGeneral2dDistance(
+    General3dGeometrySet const& a,
+    General3dGeometrySet const& b,
+    double maxCutoffOrNeg,
+    std::optional<double>& outDist,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+// --- Ray & Corridor Discovery Helpers (for GeomVLib.RayHits and GeomVLib.Corridor) ---
+
+struct RayAabbQuery
+{
+    DPoint3d m_origin;
+    DPoint3d m_target;
+};
+
+struct CorridorAabbHeader
+{
+    double   m_radius     = 0.0;
+    uint32_t m_pointCount = 0;
+    uint32_t m_reserved   = 0;
+    DRange3d m_overallBox = DRange3d::NullRange();
+};
+
+//! Exact Kay-Kajiya slab intersection test for segment P(t) = origin + t*(target - origin), t in [0, maxT].
+//! On hit, writes entry parameter tMin clamped to [0, maxT].
+bool SegmentIntersectsAabb(DPoint3dCR origin, DPoint3dCR target, DRange3dCR box, double maxT, double& outTMin);
+
+//! Validate a framed 3D 2-point LineString ray segment and extract its endpoints and positive length.
+bool ExtractRaySegment3d(
+    PreparedGeometry const& input,
+    DPoint3dR outOrigin,
+    DPoint3dR outTarget,
+    double& outLength,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+//! Find earliest intersection distance along ray segment [0, maxHitDist] against a General3dGeometrySet.
+bool ComputeRayHitGeneral3d(
+    DPoint3dCR origin,
+    DPoint3dCR target,
+    double rayLength,
+    General3dGeometrySet const& targetSet,
+    double maxHitDist,
+    std::optional<double>& outHitDist,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+//! Extract a single continuous 3D centerline polyline and cumulative arc lengths from a linear geometry.
+bool ExtractCorridorCenterline(
+    PreparedGeometry const& input,
+    double chordTolerance,
+    bvector<DPoint3d>& outPoints,
+    bvector<double>& outCumLen,
+    DRange3dR outBox,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+//! Serialize centerline segments into a compact blob for iModel_spatial_corridor_aabb.
+void BuildCorridorAabbBlob(
+    bvector<DPoint3d> const& points,
+    DRange3dCR overallBox,
+    double radius,
+    bvector<Byte>& outBlob);
+
+//! Conservative check whether any centerline segment passes within radius (L-inf) of an AABB.
+bool CorridorSegmentsIntersectAabb(
+    bvector<DPoint3d> const& points,
+    DRange3dCR overallBox,
+    double radius,
+    DRange3dCR nodeBox);
+
+//! Compute minimum 3D distance (if <= maxRadius) and closest station along centerline to a target element.
+bool ComputeCorridorClosest(
+    bvector<DPoint3d> const& centerline,
+    bvector<double> const& cumLen,
+    DRange3dCR centerlineBox,
+    General3dGeometrySet const& targetSet,
+    double maxRadius,
+    std::optional<double>& outDist,
+    double& outStation,
     InterruptCheck const& isInterrupted,
     Utf8StringR err);
 

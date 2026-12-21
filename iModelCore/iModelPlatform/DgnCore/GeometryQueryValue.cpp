@@ -2438,6 +2438,48 @@ size_t GeometryQueryValue::EstimateMemoryBytes() const
     return total;
     }
 
+bool GeometryQueryValue::SetLineString(GeometryFrame const& frame, DPoint3dCR start, DPoint3dCR end, Utf8StringR err)
+    {
+    GeometryEntry entry;
+    if (!MakeLineStringEntry({start, end}, entry, err))
+        return false;
+    *this = GeometryQueryValue();
+    m_frame = frame;
+    m_ogcRootType = OgcType::LineString;
+    m_entries.push_back(std::move(entry));
+    RecomputeFlagsAndBBox();
+    return true;
+    }
+
+bool GeometryQueryValue::SetPoint(GeometryFrame const& frame, uint8_t coordDim, DPoint3dCR pt, Utf8StringR err)
+    {
+    DPoint3d p = pt;
+    if (coordDim == 2)
+        p.z = 0.0;
+    GeometryEntry entry;
+    if (!MakePointEntry(p, entry, err))
+        return false;
+    *this = GeometryQueryValue();
+    m_frame = frame;
+    m_coordDim = (coordDim == 2) ? 2 : 3;
+    m_ogcRootType = OgcType::Point;
+    m_entries.push_back(std::move(entry));
+    RecomputeFlagsAndBBox();
+    return true;
+    }
+
+void GeometryQueryValue::SetEmptyPoint(GeometryFrame const& frame, uint8_t coordDim)
+    {
+    *this = GeometryQueryValue();
+    m_frame = frame;
+    m_coordDim = (coordDim == 2) ? 2 : 3;
+    m_ogcRootType = OgcType::Point;
+    m_isEmpty = true;
+    m_isOgcCompatible = true;
+    m_hasBBox = false;
+    m_bbox = DRange3d::NullRange();
+    }
+
 void GeometryQueryValue::RecomputeFlagsAndBBox()
     {
     m_isEmpty = m_entries.empty();
@@ -3329,6 +3371,711 @@ bool WriteWkb(GeometryQueryValue const& val, bvector<Byte>& outWkb, Utf8StringR 
         if (!WriteSingleEntryWkb(w, e, val.m_coordDim, err))
             return false;
         }
+    return true;
+    }
+
+//=======================================================================================
+// Strict RFC 7946 GeoJSON 2D & 3D interchange (ST_GeomFromGeoJSON / ST_AsGeoJSON)
+//=======================================================================================
+namespace {
+
+static bool AppendPositionGeoJson(Utf8StringR out, DPoint3dCR pt, uint8_t dim, Utf8StringR err)
+    {
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || (dim == 3 && !std::isfinite(pt.z)))
+        {
+        err = "Cannot export non-finite coordinate to GeoJSON.";
+        return false;
+        }
+    out.push_back('[');
+    FormatDouble(out, pt.x);
+    out.push_back(',');
+    FormatDouble(out, pt.y);
+    if (dim == 3)
+        {
+        out.push_back(',');
+        FormatDouble(out, pt.z);
+        }
+    out.push_back(']');
+    return true;
+    }
+
+static bool AppendPositionsGeoJson(Utf8StringR out, bvector<DPoint3d> const& pts, uint8_t dim, Utf8StringR err)
+    {
+    out.push_back('[');
+    for (size_t i = 0; i < pts.size(); ++i)
+        {
+        if (i > 0)
+            out.push_back(',');
+        if (!AppendPositionGeoJson(out, pts[i], dim, err))
+            return false;
+        }
+    out.push_back(']');
+    return true;
+    }
+
+static bool AppendRingsGeoJson(Utf8StringR out, bvector<bvector<DPoint3d>> const& rings, uint8_t dim, Utf8StringR err)
+    {
+    out.push_back('[');
+    for (size_t i = 0; i < rings.size(); ++i)
+        {
+        if (i > 0)
+            out.push_back(',');
+        if (!AppendPositionsGeoJson(out, rings[i], dim, err))
+            return false;
+        }
+    out.push_back(']');
+    return true;
+    }
+
+static bool AppendMemberGeoJson(Utf8StringR out, LinearOgcMember const& m, uint8_t dim, bool asFullObject, Utf8StringR err)
+    {
+    switch (m.m_kind)
+        {
+        case LinearOgcMember::Kind::Point:
+            if (asFullObject)
+                out.append("{\"type\":\"Point\",\"coordinates\":");
+            if (!AppendPositionGeoJson(out, m.m_point, dim, err))
+                return false;
+            if (asFullObject)
+                out.push_back('}');
+            return true;
+
+        case LinearOgcMember::Kind::LineString:
+            if (asFullObject)
+                out.append("{\"type\":\"LineString\",\"coordinates\":");
+            if (!AppendPositionsGeoJson(out, m.m_linePoints, dim, err))
+                return false;
+            if (asFullObject)
+                out.push_back('}');
+            return true;
+
+        case LinearOgcMember::Kind::Polygon:
+            if (asFullObject)
+                out.append("{\"type\":\"Polygon\",\"coordinates\":");
+            if (!AppendRingsGeoJson(out, m.m_polygonRings, dim, err))
+                return false;
+            if (asFullObject)
+                out.push_back('}');
+            return true;
+        }
+    err = "Unsupported OGC member kind for GeoJSON export.";
+    return false;
+    }
+
+static bool WriteSingleEntryGeoJson(Utf8StringR out, GeometryEntry const& entry, uint8_t dim, bool asFullObject, Utf8StringR err)
+    {
+    auto geom = DecodeEntryIGeometry(entry);
+    if (!geom.IsValid())
+        {
+        err = "Failed to decode geometry entry for GeoJSON export.";
+        return false;
+        }
+
+    if (entry.m_kind == EntryKind::Point)
+        {
+        DPoint3d pt;
+        auto prim = geom->GetAsICurvePrimitive();
+        if (!prim.IsValid() || !TryExtractSinglePoint(*prim, pt))
+            {
+            err = "Invalid Point entry for GeoJSON export.";
+            return false;
+            }
+        if (asFullObject)
+            out.append("{\"type\":\"Point\",\"coordinates\":");
+        if (!AppendPositionGeoJson(out, pt, dim, err))
+            return false;
+        if (asFullObject)
+            out.push_back('}');
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::MultiPoint)
+        {
+        bvector<DPoint3d> pts;
+        auto prim = geom->GetAsICurvePrimitive();
+        if (!prim.IsValid() || !TryExtractLineStringPoints(*prim, pts) || pts.empty())
+            {
+            err = "Invalid MultiPoint entry for GeoJSON export.";
+            return false;
+            }
+        if (asFullObject)
+            out.append("{\"type\":\"MultiPoint\",\"coordinates\":");
+        if (!AppendPositionsGeoJson(out, pts, dim, err))
+            return false;
+        if (asFullObject)
+            out.push_back('}');
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::LineString)
+        {
+        bvector<DPoint3d> pts;
+        auto prim = geom->GetAsICurvePrimitive();
+        if (!prim.IsValid() || !TryExtractLineStringPoints(*prim, pts) || pts.size() < 2)
+            {
+            err = "Invalid LineString entry for GeoJSON export.";
+            return false;
+            }
+        if (asFullObject)
+            out.append("{\"type\":\"LineString\",\"coordinates\":");
+        if (!AppendPositionsGeoJson(out, pts, dim, err))
+            return false;
+        if (asFullObject)
+            out.push_back('}');
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::Polygon)
+        {
+        auto cv = geom->GetAsCurveVector();
+        if (!cv.IsValid())
+            {
+            err = "Invalid Polygon entry for GeoJSON export.";
+            return false;
+            }
+        bvector<bvector<DPoint3d>> rings;
+        if (!ExtractPolygonRings(*cv, rings, err))
+            return false;
+        if (asFullObject)
+            out.append("{\"type\":\"Polygon\",\"coordinates\":");
+        if (!AppendRingsGeoJson(out, rings, dim, err))
+            return false;
+        if (asFullObject)
+            out.push_back('}');
+        return true;
+        }
+
+    if (entry.m_kind == EntryKind::CurveVector)
+        {
+        auto cv = geom->GetAsCurveVector();
+        if (!cv.IsValid())
+            {
+            err = "Invalid CurveVector entry for GeoJSON export.";
+            return false;
+            }
+        if (!IsLinearCurveVector(*cv))
+            {
+            err = "Cannot export curved CurveVector to GeoJSON without explicit iModel_to_ogc(..., 'linearize', chordTolerance).";
+            return false;
+            }
+        if (cv->IsOpenPath())
+            {
+            bvector<DPoint3d> pts;
+            if (!TryExtractCurveVectorLinePoints(*cv, pts) || pts.size() < 2)
+                {
+                err = "Cannot export degenerate path to GeoJSON.";
+                return false;
+                }
+            if (asFullObject)
+                out.append("{\"type\":\"LineString\",\"coordinates\":");
+            if (!AppendPositionsGeoJson(out, pts, dim, err))
+                return false;
+            if (asFullObject)
+                out.push_back('}');
+            return true;
+            }
+        if (IsSingleOgcPolygonCurveVector(*cv))
+            {
+            bvector<bvector<DPoint3d>> rings;
+            if (!ExtractPolygonRings(*cv, rings, err))
+                return false;
+            if (asFullObject)
+                out.append("{\"type\":\"Polygon\",\"coordinates\":");
+            if (!AppendRingsGeoJson(out, rings, dim, err))
+                return false;
+            if (asFullObject)
+                out.push_back('}');
+            return true;
+            }
+
+        OgcType ogcType = OgcType::None;
+        bvector<LinearOgcMember> members;
+        if (!TryDecomposeLinearCurveVectorToOgc(*cv, ogcType, members, err))
+            return false;
+        if (members.size() == 1 && (ogcType == OgcType::Point || ogcType == OgcType::LineString || ogcType == OgcType::Polygon))
+            return AppendMemberGeoJson(out, members[0], dim, asFullObject, err);
+
+        if (!asFullObject)
+            {
+            err = "Nested CurveVector collection cannot be exported inside a non-collection GeoJSON container.";
+            return false;
+            }
+        if (ogcType == OgcType::MultiPoint || ogcType == OgcType::MultiLineString || ogcType == OgcType::MultiPolygon)
+            {
+            Utf8CP typeName = (ogcType == OgcType::MultiPoint) ? "MultiPoint"
+                : (ogcType == OgcType::MultiLineString) ? "MultiLineString" : "MultiPolygon";
+            out.append("{\"type\":\"");
+            out.append(typeName);
+            out.append("\",\"coordinates\":[");
+            for (size_t i = 0; i < members.size(); ++i)
+                {
+                if (i > 0)
+                    out.push_back(',');
+                if (!AppendMemberGeoJson(out, members[i], dim, false, err))
+                    return false;
+                }
+            out.append("]}");
+            return true;
+            }
+
+        out.append("{\"type\":\"GeometryCollection\",\"geometries\":[");
+        for (size_t i = 0; i < members.size(); ++i)
+            {
+            if (i > 0)
+                out.push_back(',');
+            if (!AppendMemberGeoJson(out, members[i], dim, true, err))
+                return false;
+            }
+        out.append("]}");
+        return true;
+        }
+
+    err.Sprintf("Geometry entry of type '%s' cannot be exported losslessly as GeoJSON; use explicit iModel_to_ogc or iModel_footprint.", EntryKindToString(entry.m_kind));
+    return false;
+    }
+
+struct GeoJsonParser
+{
+    uint8_t m_detectedDim = 0; // 0 = unset, 2 or 3
+
+    bool ParsePosition(BeJsConst pos, DPoint3dR outPt, Utf8StringR err)
+        {
+        if (!pos.isArray())
+            {
+            err = "GeoJSON position must be a JSON array of 2 or 3 numbers.";
+            return false;
+            }
+        uint32_t const n = pos.size();
+        if (n != 2 && n != 3)
+            {
+            err.Sprintf("GeoJSON position must have 2 or 3 coordinates (got %u).", n);
+            return false;
+            }
+        if (m_detectedDim == 0)
+            m_detectedDim = static_cast<uint8_t>(n);
+        else if (m_detectedDim != static_cast<uint8_t>(n))
+            {
+            err = "GeoJSON geometry mixes 2D and 3D coordinate positions.";
+            return false;
+            }
+
+        auto readCoord = [&](uint32_t idx, double& outVal) -> bool
+            {
+            BeJsConst c = pos[idx];
+            if (!c.isNumeric())
+                {
+                err = "GeoJSON coordinate must be a finite number.";
+                return false;
+                }
+            outVal = c.asDouble();
+            if (!std::isfinite(outVal))
+                {
+                err = "GeoJSON coordinate must be finite.";
+                return false;
+                }
+            return true;
+            };
+
+        double x = 0.0, y = 0.0, z = 0.0;
+        if (!readCoord(0, x) || !readCoord(1, y))
+            return false;
+        if (n == 3 && !readCoord(2, z))
+            return false;
+        outPt = DPoint3d::FromXYZ(x, y, z);
+        return true;
+        }
+
+    bool ParseLineCoords(BeJsConst arr, bvector<DPoint3d>& outPts, Utf8StringR err)
+        {
+        if (!arr.isArray())
+            {
+            err = "GeoJSON LineString coordinates must be an array of positions.";
+            return false;
+            }
+        uint32_t const n = arr.size();
+        if (n < 2)
+            {
+            err = "GeoJSON LineString must contain at least 2 positions.";
+            return false;
+            }
+        if (n > kMaxEntriesPerValue)
+            {
+            err = "GeoJSON LineString vertex count exceeds budget.";
+            return false;
+            }
+        outPts.clear();
+        outPts.reserve(n);
+        for (uint32_t i = 0; i < n; ++i)
+            {
+            DPoint3d pt;
+            if (!ParsePosition(arr[i], pt, err))
+                return false;
+            outPts.push_back(pt);
+            }
+        return true;
+        }
+
+    bool ParsePolygonCoords(BeJsConst arr, bvector<bvector<DPoint3d>>& outRings, Utf8StringR err)
+        {
+        if (!arr.isArray())
+            {
+            err = "GeoJSON Polygon coordinates must be an array of linear rings.";
+            return false;
+            }
+        uint32_t const nRings = arr.size();
+        if (nRings == 0)
+            {
+            err = "GeoJSON Polygon must contain at least an exterior ring.";
+            return false;
+            }
+        if (nRings > kMaxEntriesPerValue)
+            {
+            err = "GeoJSON Polygon ring count exceeds budget.";
+            return false;
+            }
+        outRings.clear();
+        outRings.reserve(nRings);
+        for (uint32_t r = 0; r < nRings; ++r)
+            {
+            BeJsConst ringArr = arr[r];
+            if (!ringArr.isArray())
+                {
+                err = "GeoJSON Polygon linear ring must be an array of positions.";
+                return false;
+                }
+            uint32_t const nPts = ringArr.size();
+            if (nPts < 4)
+                {
+                err = "GeoJSON Polygon linear ring must contain at least 4 positions.";
+                return false;
+                }
+            bvector<DPoint3d> ring;
+            ring.reserve(nPts);
+            for (uint32_t i = 0; i < nPts; ++i)
+                {
+                DPoint3d pt;
+                if (!ParsePosition(ringArr[i], pt, err))
+                    return false;
+                ring.push_back(pt);
+                }
+            if (!ring.front().AlmostEqual(ring.back(), 1.0e-12))
+                {
+                err = "GeoJSON Polygon linear ring must be closed (first and last positions must match).";
+                return false;
+                }
+            ring.back() = ring.front();
+            outRings.push_back(std::move(ring));
+            }
+        return true;
+        }
+
+    bool ParseGeometryObject(BeJsConst obj, bool allowNestedCollection, OgcType& outRootType, bvector<GeometryEntry>& outEntries, Utf8StringR err)
+        {
+        if (!obj.isObject())
+            {
+            err = "GeoJSON geometry must be a JSON object.";
+            return false;
+            }
+        BeJsConst typeVal = obj["type"];
+        if (!typeVal.isString())
+            {
+            err = "GeoJSON geometry object requires a string 'type' property.";
+            return false;
+            }
+        Utf8String const typeStr = typeVal.asString();
+
+        if (typeStr.Equals("Feature") || typeStr.Equals("FeatureCollection"))
+            {
+            err.Sprintf("ST_GeomFromGeoJSON expects a GeoJSON Geometry object, not '%s'. Extract the 'geometry' property first.", typeStr.c_str());
+            return false;
+            }
+
+        if (typeStr.Equals("GeometryCollection"))
+            {
+            if (!allowNestedCollection)
+                {
+                err = "Nested GeometryCollection members are not supported in OGC geometry values.";
+                return false;
+                }
+            outRootType = OgcType::GeometryCollection;
+            BeJsConst geoms = obj["geometries"];
+            if (!geoms.isArray())
+                {
+                err = "GeoJSON GeometryCollection requires a 'geometries' array.";
+                return false;
+                }
+            uint32_t const n = geoms.size();
+            if (n > kMaxEntriesPerValue)
+                {
+                err = "GeoJSON GeometryCollection member count exceeds budget.";
+                return false;
+                }
+            for (uint32_t i = 0; i < n; ++i)
+                {
+                OgcType subType = OgcType::None;
+                bvector<GeometryEntry> subEntries;
+                if (!ParseGeometryObject(geoms[i], false, subType, subEntries, err))
+                    return false;
+                if (subEntries.empty())
+                    {
+                    err = "GeoJSON GeometryCollection cannot contain empty member geometries.";
+                    return false;
+                    }
+                for (auto& se : subEntries)
+                    outEntries.push_back(std::move(se));
+                }
+            return true;
+            }
+
+        BeJsConst coords = obj["coordinates"];
+        if (!coords.isArray())
+            {
+            err.Sprintf("GeoJSON '%s' requires a 'coordinates' array.", typeStr.c_str());
+            return false;
+            }
+
+        if (typeStr.Equals("Point"))
+            {
+            outRootType = OgcType::Point;
+            if (coords.size() == 0)
+                return true; // POINT EMPTY
+            DPoint3d pt;
+            if (!ParsePosition(coords, pt, err))
+                return false;
+            GeometryEntry entry;
+            if (!MakePointEntry(pt, entry, err))
+                return false;
+            outEntries.push_back(std::move(entry));
+            return true;
+            }
+
+        if (typeStr.Equals("LineString"))
+            {
+            outRootType = OgcType::LineString;
+            if (coords.size() == 0)
+                return true; // LINESTRING EMPTY
+            bvector<DPoint3d> pts;
+            if (!ParseLineCoords(coords, pts, err))
+                return false;
+            GeometryEntry entry;
+            if (!MakeLineStringEntry(pts, entry, err))
+                return false;
+            outEntries.push_back(std::move(entry));
+            return true;
+            }
+
+        if (typeStr.Equals("Polygon"))
+            {
+            outRootType = OgcType::Polygon;
+            if (coords.size() == 0)
+                return true; // POLYGON EMPTY
+            bvector<bvector<DPoint3d>> rings;
+            if (!ParsePolygonCoords(coords, rings, err))
+                return false;
+            GeometryEntry entry;
+            if (!MakePolygonEntry(rings, entry, err))
+                return false;
+            outEntries.push_back(std::move(entry));
+            return true;
+            }
+
+        if (typeStr.Equals("MultiPoint"))
+            {
+            outRootType = OgcType::MultiPoint;
+            uint32_t const n = coords.size();
+            if (n > kMaxEntriesPerValue)
+                {
+                err = "GeoJSON MultiPoint count exceeds budget.";
+                return false;
+                }
+            for (uint32_t i = 0; i < n; ++i)
+                {
+                DPoint3d pt;
+                if (!ParsePosition(coords[i], pt, err))
+                    return false;
+                GeometryEntry entry;
+                if (!MakePointEntry(pt, entry, err))
+                    return false;
+                outEntries.push_back(std::move(entry));
+                }
+            return true;
+            }
+
+        if (typeStr.Equals("MultiLineString"))
+            {
+            outRootType = OgcType::MultiLineString;
+            uint32_t const n = coords.size();
+            if (n > kMaxEntriesPerValue)
+                {
+                err = "GeoJSON MultiLineString count exceeds budget.";
+                return false;
+                }
+            for (uint32_t i = 0; i < n; ++i)
+                {
+                bvector<DPoint3d> pts;
+                if (!ParseLineCoords(coords[i], pts, err))
+                    return false;
+                GeometryEntry entry;
+                if (!MakeLineStringEntry(pts, entry, err))
+                    return false;
+                outEntries.push_back(std::move(entry));
+                }
+            return true;
+            }
+
+        if (typeStr.Equals("MultiPolygon"))
+            {
+            outRootType = OgcType::MultiPolygon;
+            uint32_t const n = coords.size();
+            if (n > kMaxEntriesPerValue)
+                {
+                err = "GeoJSON MultiPolygon count exceeds budget.";
+                return false;
+                }
+            for (uint32_t i = 0; i < n; ++i)
+                {
+                bvector<bvector<DPoint3d>> rings;
+                if (!ParsePolygonCoords(coords[i], rings, err))
+                    return false;
+                GeometryEntry entry;
+                if (!MakePolygonEntry(rings, entry, err))
+                    return false;
+                outEntries.push_back(std::move(entry));
+                }
+            return true;
+            }
+
+        err.Sprintf("Unsupported GeoJSON geometry type '%s'.", typeStr.c_str());
+        return false;
+        }
+};
+
+} // anonymous namespace
+
+bool ParseGeoJson(Utf8CP json, int32_t srid, GeometryQueryValue& outVal, Utf8StringR err)
+    {
+    if (json == nullptr || json[0] == '\0')
+        {
+        err = "Empty GeoJSON string.";
+        return false;
+        }
+
+    BeJsDocument doc;
+    doc.Parse(json);
+    if (doc.hasParseError())
+        {
+        err = "Invalid JSON syntax in GeoJSON input.";
+        return false;
+        }
+
+    GeoJsonParser parser;
+    OgcType rootType = OgcType::None;
+    bvector<GeometryEntry> entries;
+    if (!parser.ParseGeometryObject(doc, true, rootType, entries, err))
+        return false;
+
+    outVal = GeometryQueryValue();
+    outVal.m_frame = GeometryFrame{FrameKind::UnframedOgc, 0, srid};
+    outVal.m_coordDim = (parser.m_detectedDim == 3) ? 3 : 2;
+    outVal.m_sourceKind = SourceKind::Ogc;
+    outVal.m_ogcRootType = rootType;
+    outVal.m_entries = std::move(entries);
+    outVal.RecomputeFlagsAndBBox();
+    return true;
+    }
+
+bool WriteGeoJson(GeometryQueryValue const& val, Utf8StringR outJson, Utf8StringR err)
+    {
+    outJson.clear();
+    if (!val.m_parts.empty())
+        {
+        err = "Geometry containing part instances must be converted explicitly with iModel_to_ogc before GeoJSON export.";
+        return false;
+        }
+
+    if (val.m_isEmpty || val.m_entries.empty())
+        {
+        switch (val.m_ogcRootType)
+            {
+            case OgcType::Point:              outJson = "{\"type\":\"Point\",\"coordinates\":[]}"; return true;
+            case OgcType::LineString:         outJson = "{\"type\":\"LineString\",\"coordinates\":[]}"; return true;
+            case OgcType::Polygon:            outJson = "{\"type\":\"Polygon\",\"coordinates\":[]}"; return true;
+            case OgcType::MultiPoint:         outJson = "{\"type\":\"MultiPoint\",\"coordinates\":[]}"; return true;
+            case OgcType::MultiLineString:    outJson = "{\"type\":\"MultiLineString\",\"coordinates\":[]}"; return true;
+            case OgcType::MultiPolygon:       outJson = "{\"type\":\"MultiPolygon\",\"coordinates\":[]}"; return true;
+            case OgcType::GeometryCollection:
+            default:                          outJson = "{\"type\":\"GeometryCollection\",\"geometries\":[]}"; return true;
+            }
+        }
+
+    if (val.m_entries.size() == 1
+        && (val.m_ogcRootType == OgcType::None
+            || val.m_ogcRootType == OgcType::Point
+            || val.m_ogcRootType == OgcType::LineString
+            || val.m_ogcRootType == OgcType::Polygon
+            || (val.m_ogcRootType == OgcType::MultiPoint && val.m_entries[0].m_kind == EntryKind::MultiPoint)
+            || val.m_entries[0].m_kind == EntryKind::CurveVector))
+        {
+        return WriteSingleEntryGeoJson(outJson, val.m_entries[0], val.m_coordDim, true, err);
+        }
+
+    bool allPoints = true, allLines = true, allPolys = true;
+    for (auto const& e : val.m_entries)
+        {
+        allPoints = allPoints && (e.m_kind == EntryKind::Point);
+        allLines  = allLines  && (e.m_kind == EntryKind::LineString);
+        allPolys  = allPolys  && (e.m_kind == EntryKind::Polygon);
+        }
+
+    if (val.m_ogcRootType == OgcType::MultiPoint || (val.m_ogcRootType == OgcType::None && allPoints))
+        {
+        outJson.append("{\"type\":\"MultiPoint\",\"coordinates\":[");
+        for (size_t i = 0; i < val.m_entries.size(); ++i)
+            {
+            if (i > 0)
+                outJson.push_back(',');
+            if (!WriteSingleEntryGeoJson(outJson, val.m_entries[i], val.m_coordDim, false, err))
+                return false;
+            }
+        outJson.append("]}");
+        return true;
+        }
+    if (val.m_ogcRootType == OgcType::MultiLineString || (val.m_ogcRootType == OgcType::None && allLines))
+        {
+        outJson.append("{\"type\":\"MultiLineString\",\"coordinates\":[");
+        for (size_t i = 0; i < val.m_entries.size(); ++i)
+            {
+            if (i > 0)
+                outJson.push_back(',');
+            if (!WriteSingleEntryGeoJson(outJson, val.m_entries[i], val.m_coordDim, false, err))
+                return false;
+            }
+        outJson.append("]}");
+        return true;
+        }
+    if (val.m_ogcRootType == OgcType::MultiPolygon || (val.m_ogcRootType == OgcType::None && allPolys))
+        {
+        outJson.append("{\"type\":\"MultiPolygon\",\"coordinates\":[");
+        for (size_t i = 0; i < val.m_entries.size(); ++i)
+            {
+            if (i > 0)
+                outJson.push_back(',');
+            if (!WriteSingleEntryGeoJson(outJson, val.m_entries[i], val.m_coordDim, false, err))
+                return false;
+            }
+        outJson.append("]}");
+        return true;
+        }
+
+    outJson.append("{\"type\":\"GeometryCollection\",\"geometries\":[");
+    for (size_t i = 0; i < val.m_entries.size(); ++i)
+        {
+        if (i > 0)
+            outJson.push_back(',');
+        if (!WriteSingleEntryGeoJson(outJson, val.m_entries[i], val.m_coordDim, true, err))
+            return false;
+        }
+    outJson.append("]}");
     return true;
     }
 

@@ -24,6 +24,7 @@ struct ElementGeometryMeta
     DgnElementId  m_elementId;
     DgnModelId    m_modelId;
     DgnCategoryId m_categoryId;
+    ECClassId     m_classId;
     bool          m_is3d              = true;
     bool          m_inSpatialIndex    = false;
     bool          m_hasPlacement      = false;
@@ -41,14 +42,26 @@ struct NonIndexedSpatialElement
 {
     DgnElementId m_elementId;
     DgnModelId   m_modelId;
-    bool         m_hasRange = false;
-    DRange3d     m_range    = DRange3d::NullRange();
+    bool         m_hasRange   = false;
+    DRange3d     m_range      = DRange3d::NullRange();
+    uint64_t     m_classId    = 0;
+    uint64_t     m_categoryId = 0;
 };
 
 struct IndexedSpatialElement
 {
     uint64_t m_elementId;
     DRange3d m_range;
+    uint64_t m_classId = 0;
+};
+
+struct CategorySpatialElement
+{
+    uint64_t m_elementId = 0;
+    uint64_t m_modelId   = 0;
+    uint64_t m_classId   = 0;
+    bool     m_hasRange  = false;
+    DRange3d m_range     = DRange3d::NullRange();
 };
 
 //=======================================================================================
@@ -182,6 +195,7 @@ private:
     BeSQLite::Statement            m_partStmt;
     BeSQLite::Statement            m_partBBoxStmt;
     BeSQLite::Statement            m_modelIndexProbe;
+    BeSQLite::Statement            m_categoryIndexProbe;
     BeSQLite::Statement            m_nonIndexedByModelStmt;
     ECClassId                      m_geometryPartClassId;
 
@@ -200,9 +214,10 @@ private:
     bool                           m_nonIndexedLoaded = false;
     std::shared_ptr<bvector<NonIndexedSpatialElement> const> m_nonIndexedElementsHolder;
 
-    // A nullopt remembers that this model exceeded the bounded index probe.
+    // A nullopt remembers that this model/category exceeded the bounded index probe.
     static constexpr size_t kMaxCachedModels = 256;
     std::unordered_map<uint64_t, std::optional<bvector<IndexedSpatialElement>>> m_bufferedIndexes;
+    std::unordered_map<uint64_t, std::optional<bvector<CategorySpatialElement>>> m_bufferedCategories;
     std::unordered_map<uint64_t, bvector<NonIndexedSpatialElement>> m_nonIndexedByModel;
     size_t                         m_nonIndexedByModelTotal = 0;
 
@@ -268,10 +283,16 @@ public:
     bool IsModelSpatiallyLocated(DgnModelId modelId, Utf8StringR err);
     bool ValidateModelLocal3d(GeometryFrame const& frame, Utf8StringR err);
     DbResult StartModelLocal3dScan(BeSQLite::Statement& stmt, uint64_t modelId);
+    DbResult StartModelLocal2dScan(BeSQLite::Statement& stmt, uint64_t modelId);
     static DRange3d ReadPlacementRange3d(BeSQLite::Statement& stmt);
+    static DRange3d ReadPlacementRange2d(BeSQLite::Statement& stmt);
     static DRange3d ReadSpatialIndexRange(BeSQLite::Statement& stmt);
+    //! Resolve optional class filter (NULL, integer ECClassId, or 'Schema:Class' / 'ONLY Schema:Class') into matching ECClassIds.
+    bool ResolveClassFilter(DbValue const& classArg, bool& outHasFilter, std::unordered_set<uint64_t>& outClassIds, Utf8StringR err);
     //! Returns a complete list of indexed boxes for tiny models, or nullptr to use R-tree MATCH.
     DbResult GetBufferedModelIndex(uint64_t modelId, bvector<IndexedSpatialElement> const*& boxes);
+    //! Returns all spatial 3D elements (indexed + nonindexed) for selective categories (<= 4096 rows) using the CategoryId index, or nullptr to fall back to R-tree MATCH.
+    bool GetBufferedCategoryIndex(uint64_t categoryId, bvector<CategorySpatialElement> const*& outElements, InterruptCheck const& isInterrupted, Utf8StringR err);
 
     //! Read cheap element metadata and placement AABB WITHOUT reading or decompressing GeometryStream.
     //! Returns true if found as a 2D or 3D geometric element, false if not found (with err empty) or on error (err non-empty).

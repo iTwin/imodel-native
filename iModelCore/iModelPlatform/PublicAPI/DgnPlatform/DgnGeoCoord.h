@@ -71,11 +71,13 @@ private:
     DgnGCS(DgnDbR dgnProject);
     DgnGCS(GeoCoordinates::BaseGCSCP baseGCS, DgnDbR dgnProject);
     DgnGCS(CSParameters& csParameters, double paperScale, int32_t coordSysId, DgnDbR cache, bool datumOrEllipsoidFromUserLibrary, CSGeodeticTransformDef const* transform = nullptr);
+    DgnGCS(CSParameters& csParameters, double paperScale, int32_t coordSysId, DPoint3dCR globalOrigin, bool datumOrEllipsoidFromUserLibrary, CSGeodeticTransformDef const* transform = nullptr);
     DgnGCS(DgnGCSCR sourceGcs);
     ~DgnGCS();
 
     void InitCacheParameters(DgnDbR cache, double paperScale);
     static DgnGCSP DecodeType66(short const* data, DgnDbR project, bool* missingDictionaryEntry = nullptr);
+    static DgnGCSP DecodeType66WithOrigin(short const* data, DPoint3dCR globalOrigin, bool* missingDictionaryEntry = nullptr);
     StatusInt EncodeType66(short* data, uint32_t& size, DgnGeoLocation const& location, bool primary) const;
     StatusInt StoreCrsProperties(DgnGeoLocation const& location);
     static StatusInt StoreProperties(DgnGeoLocation const& location, DgnGCSP gcs, Utf8CP unitsJson, Utf8CP extentsJson);
@@ -122,6 +124,9 @@ public:
     * @bsimethod
     +---------------+---------------+---------------+---------------+---------------+------*/
     DGNPLATFORM_EXPORT static DgnGCSPtr CreateGCS(DgnGCSCR dgnGcs);
+
+    //! Internal helper: load the project's DgnGCS from either a DgnDb or a read-only ECDb worker connection.
+    static DgnGCSPtr FromDbReadOnly(BeSQLite::DbR db, Utf8StringR err);
 
     /*---------------------------------------------------------------------------------**//**
     * Calculates the cartesian coordinates in the units specified by the GCS from design coordinates (UORs).

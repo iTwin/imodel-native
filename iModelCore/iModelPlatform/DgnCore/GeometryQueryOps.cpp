@@ -136,13 +136,17 @@ double SegmentToSegmentDistance3d(DPoint3dCR a0, DPoint3dCR a1, DPoint3dCR b0, D
     return pA.Distance(pB);
     }
 
-bool HasTransverseIntersectionSegment(bvector<DSegment3dSizeSize> const& segs)
+bool HasTransverseIntersectionSegment(bvector<DSegment3dSizeSize> const& segs, DSegment3d* witness)
     {
     uint32_t const transverseBit = static_cast<uint32_t>(DSegment3dOnFacets::HistoryBit::Transverse);
     for (DSegment3dSizeSize const& seg : segs)
         {
         if ((seg.GetCR().m_history & transverseBit) != 0)
+            {
+            if (witness)
+                *witness = DSegment3d::From(seg.GetCR().point[0], seg.GetCR().point[0]);
             return true;
+            }
         }
     return false;
     }

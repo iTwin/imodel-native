@@ -610,6 +610,73 @@ struct Func_ST_AsBinary final : ScalarFunction
         }
 };
 
+struct Func_ST_GeomFromGeoJSON final : ScalarFunction
+{
+    Func_ST_GeomFromGeoJSON(int nArgs) : ScalarFunction("ST_GeomFromGeoJSON", nArgs, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || (nArgs == 2 && args[1].IsNull()))
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        if (args[0].GetValueType() != DbValueType::TextVal)
+            {
+            ctx.SetResultError("ST_GeomFromGeoJSON expects GeoJSON text as its first argument.");
+            return;
+            }
+
+        Utf8String err;
+        int32_t srid = 4326; // RFC 7946 default WGS84 SRID
+        if (nArgs == 2 && !TryGetSridArg(args[1], srid, err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+
+        GeometryQueryValue geomVal;
+        if (!ParseGeoJson(args[0].GetValueText(), srid, geomVal, err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+        SetSerializedGeometryResult(ctx, geomVal);
+        }
+};
+
+struct Func_ST_AsGeoJSON final : ScalarFunction
+{
+    Func_ST_AsGeoJSON() : ScalarFunction("ST_AsGeoJSON", 1, DbValueType::TextVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        Utf8String json;
+        if (!WriteGeoJson(g.Get()->m_value, json, err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        ctx.SetResultText(json.c_str(), static_cast<int>(json.size()), Context::CopyData::Yes);
+        }
+};
+
 //=======================================================================================
 // OGC Inspection (fast header-only O(1) checks)
 //=======================================================================================
@@ -955,6 +1022,355 @@ struct Func_ST_Area final : ScalarFunction
             }
         ctx.SetResultDouble(area);
         }
+};
+
+struct Func_ST_Centroid final : ScalarFunction
+{
+    Func_ST_Centroid() : ScalarFunction("ST_Centroid", 1, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcCentroid2d(*g.Get(), outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct Func_ST_ConvexHull final : ScalarFunction
+{
+    Func_ST_ConvexHull() : ScalarFunction("ST_ConvexHull", 1, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcConvexHull2d(*g.Get(), outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct Func_ST_LineLocatePoint final : ScalarFunction
+{
+    Func_ST_LineLocatePoint() : ScalarFunction("ST_LineLocatePoint", 2, DbValueType::FloatVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard line(ctx, 0), pt(ctx, 1);
+        if (!line.Load(args[0], err) || !pt.Load(args[1], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        std::optional<double> frac;
+        if (!OgcLineLocatePoint2d(*line.Get(), *pt.Get(), frac, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        if (!frac.has_value())
+            ctx.SetResultNull();
+        else
+            ctx.SetResultDouble(*frac);
+        }
+};
+
+struct Func_ST_LineInterpolatePoint final : ScalarFunction
+{
+    Func_ST_LineInterpolatePoint() : ScalarFunction("ST_LineInterpolatePoint", 2, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        double fraction = 0.0;
+        if (!TryGetFiniteDouble(args[1], fraction, "fraction", err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+        PreparedArgGuard line(ctx, 0);
+        if (!line.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcLineInterpolatePoint(*line.Get(), fraction, outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct Func_ST_Intersection final : ScalarFunction
+{
+    Func_ST_Intersection() : ScalarFunction("ST_Intersection", 2, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard a(ctx, 0), b(ctx, 1);
+        if (!a.Load(args[0], err) || !b.Load(args[1], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcIntersection2d(*a.Get(), *b.Get(), outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct Func_ST_Difference final : ScalarFunction
+{
+    Func_ST_Difference() : ScalarFunction("ST_Difference", 2, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard a(ctx, 0), b(ctx, 1);
+        if (!a.Load(args[0], err) || !b.Load(args[1], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcDifference2d(*a.Get(), *b.Get(), outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct Func_ST_Union final : ScalarFunction
+{
+    Func_ST_Union() : ScalarFunction("ST_Union", 2, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        PreparedArgGuard a(ctx, 0), b(ctx, 1);
+        if (!a.Load(args[0], err) || !b.Load(args[1], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcUnion2d(*a.Get(), *b.Get(), outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct Func_ST_Buffer final : ScalarFunction
+{
+    Func_ST_Buffer(int nArgs) : ScalarFunction("ST_Buffer", nArgs, DbValueType::BlobVal) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull() || (nArgs == 3 && args[2].IsNull()))
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        Utf8String err;
+        double distance = 0.0;
+        if (!TryGetFiniteDouble(args[1], distance, "distance", err))
+            {
+            ctx.SetResultError(err.c_str());
+            return;
+            }
+        double chordTol = 0.0;
+        if (nArgs == 3)
+            {
+            if (!TryGetFiniteDouble(args[2], chordTol, "chordTolerance", err))
+                {
+                ctx.SetResultError(err.c_str());
+                return;
+                }
+            if (chordTol <= 0.0)
+                {
+                ctx.SetResultError("ST_Buffer chordTolerance must be finite and positive.");
+                return;
+                }
+            }
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcBuffer2d(*g.Get(), distance, chordTol, outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct Func_ST_Transform final : ScalarFunction
+{
+    BeSQLite::DbR m_db;
+
+    explicit Func_ST_Transform(BeSQLite::DbR db)
+        : ScalarFunction("ST_Transform", 2, DbValueType::BlobVal), m_db(db) {}
+
+    void _ComputeScalar(Context& ctx, int nArgs, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+
+        Utf8String err;
+        std::optional<int32_t> targetSrid;
+        bool targetSpatial3d = false;
+        DbValueType const targetType = args[1].GetValueType();
+        if (targetType == DbValueType::IntegerVal)
+            {
+            int64_t const v = args[1].GetValueInt64();
+            if (v <= 0 || v > INT32_MAX)
+                {
+                ctx.SetResultError("ST_Transform target SRID must be a positive 32-bit integer EPSG code.");
+                return;
+                }
+            targetSrid = static_cast<int32_t>(v);
+            }
+        else if (targetType == DbValueType::TextVal)
+            {
+            Utf8String s(args[1].GetValueText());
+            s.Trim();
+            s.ToLower();
+            if (s == "spatial3d")
+                targetSpatial3d = true;
+            else
+                {
+                ctx.SetResultError("ST_Transform text target must be 'spatial3d' (or pass a positive integer EPSG SRID).");
+                return;
+                }
+            }
+        else
+            {
+            ctx.SetResultError("ST_Transform target must be a positive integer EPSG SRID or 'spatial3d'.");
+            return;
+            }
+
+        PreparedArgGuard g(ctx, 0);
+        if (!g.Load(args[0], err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        GeometryQueryValue outVal;
+        if (!OgcTransform(*g.Get(), m_db, targetSrid, targetSpatial3d, outVal, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        SetSerializedGeometryResult(ctx, outVal);
+        }
+};
+
+struct GeometryQueryDbFunctionsAppData final : BeSQLite::Db::AppData
+{
+    std::unique_ptr<Func_ST_Transform> m_transformFunc;
+
+    static Key const& GetKey()
+        {
+        static Key s_key;
+        return s_key;
+        }
+
+    explicit GeometryQueryDbFunctionsAppData(BeSQLite::DbR db)
+        : m_transformFunc(std::make_unique<Func_ST_Transform>(db)) {}
 };
 
 //=======================================================================================
@@ -1533,6 +1949,43 @@ struct Func_iModel_solid_dwithin final : ScalarFunction
         }
 };
 
+struct ConvexPairFunction final : ScalarFunction
+{
+    ConvexOperation const m_operation;
+
+    ConvexPairFunction(Utf8CP name, ConvexOperation operation)
+        : ScalarFunction(name, 2, operation == ConvexOperation::ClosestPoints ? DbValueType::BlobVal :
+            operation == ConvexOperation::PenetrationDepth ? DbValueType::FloatVal : DbValueType::IntegerVal),
+          m_operation(operation) {}
+
+    void _ComputeScalar(Context& ctx, int, DbValue* args) override
+        {
+        if (CheckInterrupted(ctx))
+            return;
+        if (args[0].IsNull() || args[1].IsNull())
+            {
+            ctx.SetResultNull();
+            return;
+            }
+        PreparedArgGuard a(ctx, 0), b(ctx, 1);
+        Utf8String err;
+        double result = 0.0;
+        GeometryQueryValue witnesses;
+        if (!a.Load(args[0], err) || !b.Load(args[1], err) ||
+            !EvaluateConvexPair(*a.Get(), *b.Get(), m_operation, result, witnesses, MakeInterruptCheck(ctx), err))
+            {
+            SetOperationError(ctx, err);
+            return;
+            }
+        if (m_operation == ConvexOperation::ClosestPoints)
+            SetSerializedGeometryResult(ctx, witnesses);
+        else if (m_operation == ConvexOperation::PenetrationDepth)
+            ctx.SetResultDouble(result);
+        else
+            ctx.SetResultInt(result != 0.0 ? 1 : 0);
+        }
+};
+
 struct Func_iModel_3d_intersects final : ScalarFunction
 {
     Func_iModel_3d_intersects() : ScalarFunction("iModel_3d_intersects", 3, DbValueType::IntegerVal) {}
@@ -1852,6 +2305,150 @@ struct RTree_spatial_distance_aabb final : RTreeMatchFunction
         }
 };
 
+struct RTree_spatial_distance_aabb_xy final : RTreeMatchFunction
+{
+    RTree_spatial_distance_aabb_xy() : RTreeMatchFunction("iModel_spatial_distance_aabb_xy", 1) {}
+
+    int _TestRange(QueryInfo const& info) override
+        {
+        DRange3d queryBox;
+        bool isNullRange = false;
+        if (info.m_nCoord < 4 || !ReadRTreeQueryBox(info, queryBox, isNullRange))
+            return BE_SQLITE_ERROR;
+
+        if (isNullRange)
+            {
+            info.m_within = Within::Outside;
+            return BE_SQLITE_OK;
+            }
+
+        if (!std::isfinite(queryBox.low.x) || !std::isfinite(queryBox.high.x)
+            || !std::isfinite(queryBox.low.y) || !std::isfinite(queryBox.high.y)
+            || queryBox.low.x > queryBox.high.x || queryBox.low.y > queryBox.high.y)
+            return BE_SQLITE_ERROR;
+
+        DRange3d const nodeRange = DRange3d::From(
+            info.m_coords[0], info.m_coords[2], 0.0,
+            info.m_coords[1], info.m_coords[3], 0.0);
+
+        info.m_within = Within::Partly;
+        info.m_score = BoxDistance2d(queryBox, nodeRange);
+        return BE_SQLITE_OK;
+        }
+};
+
+struct RTree_spatial_ray_aabb final : RTreeMatchFunction
+{
+    RTree_spatial_ray_aabb() : RTreeMatchFunction("iModel_spatial_ray_aabb", 1) {}
+
+    int _TestRange(QueryInfo const& info) override
+        {
+        if (info.m_nCoord < 6 || info.m_nParam != 1 || info.m_args == nullptr || info.m_coords == nullptr)
+            return BE_SQLITE_ERROR;
+        if (info.m_args[0].GetValueType() != DbValueType::BlobVal
+            || info.m_args[0].GetValueBytes() != static_cast<int>(sizeof(RayAabbQuery)))
+            return BE_SQLITE_ERROR;
+        void const* blob = info.m_args[0].GetValueBlob();
+        if (blob == nullptr)
+            return BE_SQLITE_ERROR;
+
+        RayAabbQuery q;
+        std::memcpy(&q, blob, sizeof(q));
+        if (!std::isfinite(q.m_origin.x) || !std::isfinite(q.m_origin.y) || !std::isfinite(q.m_origin.z)
+            || !std::isfinite(q.m_target.x) || !std::isfinite(q.m_target.y) || !std::isfinite(q.m_target.z))
+            return BE_SQLITE_ERROR;
+
+        DRange3d const nodeRange = DRange3d::From(
+            info.m_coords[0], info.m_coords[2], info.m_coords[4],
+            info.m_coords[1], info.m_coords[3], info.m_coords[5]);
+
+        double tMin = 0.0;
+        if (!SegmentIntersectsAabb(q.m_origin, q.m_target, nodeRange, 1.0, tMin))
+            {
+            info.m_within = Within::Outside;
+            return BE_SQLITE_OK;
+            }
+
+        // Child AABBs are contained in parent AABBs, so entry parameter tMin is monotone nondecreasing.
+        info.m_within = Within::Partly;
+        info.m_score = tMin;
+        return BE_SQLITE_OK;
+        }
+};
+
+struct RTree_spatial_corridor_aabb final : RTreeMatchFunction
+{
+    RTree_spatial_corridor_aabb() : RTreeMatchFunction("iModel_spatial_corridor_aabb", 1) {}
+
+    int _TestRange(QueryInfo const& info) override
+        {
+        if (info.m_nCoord < 6 || info.m_nParam != 1 || info.m_args == nullptr || info.m_coords == nullptr)
+            return BE_SQLITE_ERROR;
+        if (info.m_args[0].GetValueType() != DbValueType::BlobVal)
+            return BE_SQLITE_ERROR;
+        int const blobLen = info.m_args[0].GetValueBytes();
+        if (blobLen < static_cast<int>(sizeof(CorridorAabbHeader)))
+            return BE_SQLITE_ERROR;
+        Byte const* blob = static_cast<Byte const*>(info.m_args[0].GetValueBlob());
+        if (blob == nullptr)
+            return BE_SQLITE_ERROR;
+
+        CorridorAabbHeader hdr;
+        std::memcpy(&hdr, blob, sizeof(hdr));
+        if (!std::isfinite(hdr.m_radius) || hdr.m_radius < 0.0)
+            return BE_SQLITE_ERROR;
+        size_t const expectedLen = sizeof(CorridorAabbHeader) + static_cast<size_t>(hdr.m_pointCount) * sizeof(DPoint3d);
+        if (static_cast<size_t>(blobLen) != expectedLen)
+            return BE_SQLITE_ERROR;
+
+        DRange3d const nodeRange = DRange3d::From(
+            info.m_coords[0], info.m_coords[2], info.m_coords[4],
+            info.m_coords[1], info.m_coords[3], info.m_coords[5]);
+
+        if (hdr.m_overallBox.IsNull() || BoxDistance3d(hdr.m_overallBox, nodeRange) > hdr.m_radius + Tolerance::Distance)
+            {
+            info.m_within = Within::Outside;
+            return BE_SQLITE_OK;
+            }
+
+        if (hdr.m_pointCount >= 2)
+            {
+            DRange3d expanded = nodeRange;
+            expanded.low.x -= hdr.m_radius;
+            expanded.low.y -= hdr.m_radius;
+            expanded.low.z -= hdr.m_radius;
+            expanded.high.x += hdr.m_radius;
+            expanded.high.y += hdr.m_radius;
+            expanded.high.z += hdr.m_radius;
+
+            Byte const* ptBase = blob + sizeof(CorridorAabbHeader);
+            DPoint3d p0, p1;
+            std::memcpy(&p0, ptBase, sizeof(DPoint3d));
+            bool hit = false;
+            double dummyT = 0.0;
+            for (uint32_t i = 1; i < hdr.m_pointCount; ++i)
+                {
+                std::memcpy(&p1, ptBase + static_cast<size_t>(i) * sizeof(DPoint3d), sizeof(DPoint3d));
+                if (SegmentIntersectsAabb(p0, p1, expanded, 1.0, dummyT))
+                    {
+                    hit = true;
+                    break;
+                    }
+                p0 = p1;
+                }
+            if (!hit)
+                {
+                info.m_within = Within::Outside;
+                return BE_SQLITE_OK;
+                }
+            }
+
+        info.m_within = Within::Partly;
+        info.m_score = (info.m_level > 0) ? static_cast<double>(info.m_level) : 0.0;
+        return BE_SQLITE_OK;
+        }
+};
+
 } // anonymous namespace
 
 //---------------------------------------------------------------------------------------
@@ -1866,27 +2463,41 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"GeomVLib.GeometryEntries", "tvf", "(elementId)", "Read-only stream entry iterator expanding PartInstance occurrences with EntryPath, NativeType, PartId, SubCategoryId, GeometryClass, Geometry, and IGeometry.", "exact", "experimental"},
         {"GeomVLib.Candidates3d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XYZ overlap using spatial index boxes plus nonindexed elements, or placements in a non-spatial 3D model.", "conservative_broad_phase", "experimental"},
         {"GeomVLib.Candidates2d",    "tvf", "(queryRangeOrGeometry, distance)", "Conservative XY overlap ignoring Z, using spatial index boxes plus nonindexed elements, or model-local placements.", "conservative_broad_phase", "experimental"},
-        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId [, chordTolerance]]])", "Nearest-k in a 3D frame. Spatial searches combine ordered index boxes and nonindexed elements; model-local searches scan placements. Omitted or NULL chordTolerance uses exact OGC 3D distance. A positive chordTolerance enables mixed geometry, approximating curves and surfaces and skipping text/image-only candidates.", "exact_or_explicit_tolerance", "experimental"},
+        {"GeomVLib.Nearest3d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId [, chordTolerance [, categoryId [, classFilter]]]]])", "Nearest-k in a 3D frame with optional pre-limit exclude/model/category/class filtering. Omitted or NULL chordTolerance uses exact OGC 3D distance; positive chordTolerance enables mixed geometry.", "exact_or_explicit_tolerance", "experimental"},
+        {"GeomVLib.Nearest2d",       "tvf", "(queryGeometry, k [, excludeElementId [, modelId [, chordTolerance [, categoryId [, classFilter]]]]])", "Nearest-k in XY across spatial3d, model3d:<id>, or model2d:<id> frames with optional pre-limit exclude/model/category/class filtering. Omitted or NULL chordTolerance uses exact OGC 2D distance; positive chordTolerance enables mixed geometry.", "exact_or_explicit_tolerance", "experimental"},
+        {"GeomVLib.RayHits",         "tvf", "(raySegment, chordTolerance [, maxHits [, excludeElementId [, modelId [, categoryId [, classFilter]]]]])", "3D ray intersection along a 2-point framed LINESTRING Z segment using ray-ordered R-tree pruning, returning earliest hit distance, fraction, and HitPoint per element.", "explicit_tolerance", "experimental"},
+        {"GeomVLib.Corridor",        "tvf", "(centerlineGeometry, radius, chordTolerance [, excludeElementId [, modelId [, categoryId [, classFilter]]]])", "Discover 3D elements within radius of a continuous linear centerline using segment-chain R-tree pruning, returning 3D Distance, Station, and Fraction ordered along the alignment.", "explicit_tolerance", "experimental"},
         {"GeomVLib.Capabilities",    "tvf", "(kindFilter)", "Queryable capability matrix for registered geometry query functions, TVFs, and R-tree match functions (pass NULL or 'all', or filter by 'tvf'/'function'/'rtree_match').", "metadata", "experimental"},
 
         // OGC Construction & Interchange
-        {"ST_GeomFromText",  "function", "(wkt [, srid])", "Parse XY/XYZ WKT including top-level EMPTY. Collections cannot contain empty or nested collection members.", "exact", "experimental"},
-        {"ST_GeomFromWKB",   "function", "(wkb [, srid])", "Parse XY/XYZ ISO WKB or EWKB including top-level EMPTY. Collections cannot contain empty or nested collection members.", "exact", "experimental"},
-        {"ST_AsText",        "function", "(geom)",         "Export supported OGC geometry value to WKT (errors on non-OGC native geometry).", "exact", "experimental"},
-        {"ST_AsBinary",      "function", "(geom)",         "Export supported OGC geometry value to ISO WKB (errors on non-OGC native geometry).", "exact", "experimental"},
-        {"ST_GeometryType",  "function", "(geom)",         "PostGIS-style OGC geometry type name (e.g. ST_Point, ST_Polygon).", "metadata", "experimental"},
-        {"ST_CoordDim",      "function", "(geom)",         "Coordinate dimension (2 or 3).", "metadata", "experimental"},
-        {"ST_SRID",          "function", "(geom)",         "Associated SRID metadata (independent of iModel frame identity).", "metadata", "experimental"},
-        {"ST_IsEmpty",       "function", "(geom)",         "Returns 1 if geometry is EMPTY, 0 otherwise.", "metadata", "experimental"},
+        {"ST_GeomFromText",    "function", "(wkt [, srid])",     "Parse XY/XYZ WKT including top-level EMPTY. Collections cannot contain empty or nested collection members.", "exact", "experimental"},
+        {"ST_GeomFromWKB",     "function", "(wkb [, srid])",     "Parse XY/XYZ ISO WKB or EWKB including top-level EMPTY. Collections cannot contain empty or nested collection members.", "exact", "experimental"},
+        {"ST_GeomFromGeoJSON", "function", "(geojson [, srid])", "Parse RFC 7946 XY/XYZ GeoJSON Geometry object (default SRID 4326).", "exact", "experimental"},
+        {"ST_AsText",          "function", "(geom)",             "Export supported OGC geometry value to WKT (errors on non-OGC native geometry).", "exact", "experimental"},
+        {"ST_AsBinary",        "function", "(geom)",             "Export supported OGC geometry value to ISO WKB (errors on non-OGC native geometry).", "exact", "experimental"},
+        {"ST_AsGeoJSON",       "function", "(geom)",             "Export supported OGC geometry value to RFC 7946 GeoJSON (errors on non-OGC native geometry).", "exact", "experimental"},
+        {"ST_GeometryType",    "function", "(geom)",             "PostGIS-style OGC geometry type name (e.g. ST_Point, ST_Polygon).", "metadata", "experimental"},
+        {"ST_CoordDim",        "function", "(geom)",             "Coordinate dimension (2 or 3).", "metadata", "experimental"},
+        {"ST_SRID",            "function", "(geom)",             "Associated SRID metadata (independent of iModel frame identity).", "metadata", "experimental"},
+        {"ST_IsEmpty",         "function", "(geom)",             "Returns 1 if geometry is EMPTY, 0 otherwise.", "metadata", "experimental"},
 
-        // 2D OGC Predicates & Metrics
-        {"ST_Intersects",    "function", "(geomA, geomB)",           "Strict 2D XY OGC intersection predicate (ignores Z).", "exact", "experimental"},
-        {"ST_Contains",      "function", "(geomA, geomB)",           "Strict 2D XY OGC containment predicate (distinguishes boundaries and holes).", "exact", "experimental"},
-        {"ST_Within",        "function", "(geomA, geomB)",           "Strict 2D XY OGC within predicate (equivalent to ST_Contains(geomB, geomA)).", "exact", "experimental"},
-        {"ST_DWithin",       "function", "(geomA, geomB, distance)", "Strict 2D XY distance threshold predicate (distance <= threshold).", "exact", "experimental"},
-        {"ST_Distance",      "function", "(geomA, geomB)",           "Strict 2D XY Euclidean distance (NULL if either input is EMPTY).", "exact", "experimental"},
-        {"ST_Length",        "function", "(geom)",                   "Strict 2D XY length of linear OGC geometries (0 for non-linear).", "exact", "experimental"},
-        {"ST_Area",          "function", "(geom)",                   "Strict 2D XY projected area of polygonal OGC geometries (0 for non-areal).", "exact", "experimental"},
+        // 2D OGC Predicates, Metrics, Set Operations, Linear Referencing & CRS Transform
+        {"ST_Intersects",           "function", "(geomA, geomB)",                     "Strict 2D XY OGC intersection predicate (ignores Z).", "exact", "experimental"},
+        {"ST_Contains",             "function", "(geomA, geomB)",                     "Strict 2D XY OGC containment predicate (distinguishes boundaries and holes).", "exact", "experimental"},
+        {"ST_Within",               "function", "(geomA, geomB)",                     "Strict 2D XY OGC within predicate (equivalent to ST_Contains(geomB, geomA)).", "exact", "experimental"},
+        {"ST_DWithin",              "function", "(geomA, geomB, distance)",           "Strict 2D XY distance threshold predicate (distance <= threshold).", "exact", "experimental"},
+        {"ST_Distance",             "function", "(geomA, geomB)",                     "Strict 2D XY Euclidean distance (NULL if either input is EMPTY).", "exact", "experimental"},
+        {"ST_Length",               "function", "(geom)",                             "Strict 2D XY length of linear OGC geometries (0 for non-linear).", "exact", "experimental"},
+        {"ST_Area",                 "function", "(geom)",                             "Strict 2D XY projected area of polygonal OGC geometries (0 for non-areal).", "exact", "experimental"},
+        {"ST_Centroid",             "function", "(geom)",                             "Strict 2D XY OGC centroid (highest dimension wins: area-weighted Polygon > length-weighted LineString > Point average; POINT EMPTY for empty).", "exact", "experimental"},
+        {"ST_ConvexHull",           "function", "(geom)",                             "Strict 2D XY OGC convex hull (Polygon, LineString for collinear points, Point for single point, or GEOMETRYCOLLECTION EMPTY).", "exact", "experimental"},
+        {"ST_Intersection",         "function", "(geomA, geomB)",                     "Strict 2D XY OGC set intersection returning exact shared areas, lines, or points.", "exact", "experimental"},
+        {"ST_Difference",           "function", "(geomA, geomB)",                     "Strict 2D XY OGC set difference (geomA minus geomB).", "exact", "experimental"},
+        {"ST_Union",                "function", "(geomA, geomB)",                     "Strict 2D XY OGC set union of two geometries.", "exact", "experimental"},
+        {"ST_Buffer",               "function", "(geom, distance [, chordTolerance])","2D XY buffer with rounded caps and joins (supports positive expansion and negative polygon erosion; explicit or default chordTolerance).", "explicit_tolerance", "experimental"},
+        {"ST_LineLocatePoint",      "function", "(line, point)",                      "Fraction in [0, 1] along a 2D OGC LineString closest to a Point.", "exact", "experimental"},
+        {"ST_LineInterpolatePoint", "function", "(line, fraction)",                   "Interpolate a Point at fraction in [0, 1] along an OGC LineString (preserves Z for 3D lines).", "exact", "experimental"},
+        {"ST_Transform",            "function", "(geom, targetSridOrFrame)",          "Reproject OGC geometry between EPSG SRIDs or between an EPSG SRID and the iModel 'spatial3d' GCS frame.", "exact", "experimental"},
 
         // 3D OGC Predicates & Metrics
         {"ST_3DIntersects",  "function", "(geomA, geomB)",           "True 3D XYZ intersection predicate (rejects mixed 2D/3D missing Z).", "exact", "experimental"},
@@ -1912,9 +2523,17 @@ bvector<CapabilityEntry> const& GetCapabilities()
         {"iModel_3d_distance",     "function", "(geomA, geomB, chordTolerance)",             "Mixed-geometry 3D distance across closed solids, open surfaces/meshes, and curves with explicit chordTolerance (NULL if empty or non-mathematical).", "explicit_tolerance", "experimental"},
         {"iModel_3d_dwithin",      "function", "(geomA, geomB, clearance, chordTolerance)",  "Mixed-geometry 3D clearance check (3D distance <= clearance) with explicit chordTolerance.", "explicit_tolerance", "experimental"},
 
+        {"iModel_3d_contains", "function", "(outerSolid, innerSolid)", "Boundary-inclusive containment of two convex polyhedral solids.", "exact", "experimental"},
+        {"iModel_3d_within", "function", "(innerSolid, outerSolid)", "Inverse of iModel_3d_contains for convex polyhedral solids.", "exact", "experimental"},
+        {"iModel_3d_penetration_depth", "function", "(solidA, solidB)", "Minimum translation to separate convex polyhedral solids; zero for contact or separation.", "exact", "experimental"},
+        {"iModel_3d_closest_points", "function", "(solidA, solidB)", "Shortest XYZ segment from convex polyhedral solid A to B; coincident endpoints on overlap.", "exact", "experimental"},
+
         // R-tree Match Functions
-        {"iModel_spatial_overlap_aabb_xy", "rtree_match", "(bbox)", "XY-only R-tree broad-phase overlap ignoring Z.", "conservative_broad_phase", "experimental"},
-        {"iModel_spatial_distance_aabb",   "rtree_match", "(bbox)", "Monotone 3D lower-bound distance scorer for best-first R-tree nearest search.", "conservative_broad_phase", "experimental"},
+        {"iModel_spatial_overlap_aabb_xy",  "rtree_match", "(bbox)",         "XY-only R-tree broad-phase overlap ignoring Z.", "conservative_broad_phase", "experimental"},
+        {"iModel_spatial_distance_aabb",    "rtree_match", "(bbox)",         "Monotone 3D lower-bound distance scorer for best-first R-tree nearest search.", "conservative_broad_phase", "experimental"},
+        {"iModel_spatial_distance_aabb_xy", "rtree_match", "(bbox)",         "Monotone 2D XY lower-bound distance scorer for best-first R-tree nearest search.", "conservative_broad_phase", "experimental"},
+        {"iModel_spatial_ray_aabb",         "rtree_match", "(raySegment)",   "Monotone ray-entry-parameter R-tree traversal and pruning for 3D ray casting.", "conservative_broad_phase", "experimental"},
+        {"iModel_spatial_corridor_aabb",    "rtree_match", "(corridorBlob)", "Segment-chain inflated-AABB R-tree broad-phase pruning along a 3D centerline.", "conservative_broad_phase", "experimental"},
         };
     return s_caps;
     }
@@ -1930,8 +2549,11 @@ void RegisterGeometryQueryExtensions(BeSQLite::EC::ECDbR db)
         new Func_ST_GeomFromText(2),
         new Func_ST_GeomFromWKB(1),
         new Func_ST_GeomFromWKB(2),
+        new Func_ST_GeomFromGeoJSON(1),
+        new Func_ST_GeomFromGeoJSON(2),
         new Func_ST_AsText(),
         new Func_ST_AsBinary(),
+        new Func_ST_AsGeoJSON(),
         new Func_ST_GeometryType(),
         new Func_ST_CoordDim(),
         new Func_ST_SRID(),
@@ -1943,6 +2565,15 @@ void RegisterGeometryQueryExtensions(BeSQLite::EC::ECDbR db)
         new Func_ST_Distance(),
         new Func_ST_Length(),
         new Func_ST_Area(),
+        new Func_ST_Centroid(),
+        new Func_ST_ConvexHull(),
+        new Func_ST_LineLocatePoint(),
+        new Func_ST_LineInterpolatePoint(),
+        new Func_ST_Intersection(),
+        new Func_ST_Difference(),
+        new Func_ST_Union(),
+        new Func_ST_Buffer(2),
+        new Func_ST_Buffer(3),
         new Func_ST_3DIntersects(),
         new Func_ST_3DDWithin(),
         new Func_ST_3DDistance(),
@@ -1970,12 +2601,19 @@ void RegisterGeometryQueryExtensions(BeSQLite::EC::ECDbR db)
         new Func_iModel_3d_intersects(),
         new Func_iModel_3d_distance(),
         new Func_iModel_3d_dwithin(),
+        new ConvexPairFunction("iModel_3d_contains", ConvexOperation::Contains),
+        new ConvexPairFunction("iModel_3d_within", ConvexOperation::Within),
+        new ConvexPairFunction("iModel_3d_penetration_depth", ConvexOperation::PenetrationDepth),
+        new ConvexPairFunction("iModel_3d_closest_points", ConvexOperation::ClosestPoints),
         };
 
     static RTreeMatchFunction* s_matchFuncs[] =
         {
         new RTree_spatial_overlap_aabb_xy(),
         new RTree_spatial_distance_aabb(),
+        new RTree_spatial_distance_aabb_xy(),
+        new RTree_spatial_ray_aabb(),
+        new RTree_spatial_corridor_aabb(),
         };
 
     auto& ecsqlConfig = db.GetECSqlConfig();
@@ -1986,6 +2624,15 @@ void RegisterGeometryQueryExtensions(BeSQLite::EC::ECDbR db)
         db.AddFunction(*func);
         expFuncs.Add(func->GetName());
         }
+
+    auto* dbFuncData = static_cast<GeometryQueryDbFunctionsAppData*>(db.FindAppData(GeometryQueryDbFunctionsAppData::GetKey()).get());
+    if (dbFuncData == nullptr)
+        {
+        dbFuncData = new GeometryQueryDbFunctionsAppData(db);
+        db.AddAppData(GeometryQueryDbFunctionsAppData::GetKey(), dbFuncData);
+        }
+    db.AddFunction(*dbFuncData->m_transformFunc);
+    expFuncs.Add(dbFuncData->m_transformFunc->GetName());
 
     for (DbFunction* func : s_imodelGeomFuncs)
         {
