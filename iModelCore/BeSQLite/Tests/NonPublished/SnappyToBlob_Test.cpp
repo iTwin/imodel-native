@@ -55,9 +55,10 @@ struct SnappyReaderTests : public ::testing::Test
     {
         bvector<Byte> out;
         uint32_t v = declaredLen;
+        // Each non-final varint byte stores seven data bits and sets the high bit to signal another byte.
         while (v >= 0x80)
         {
-            out.push_back((Byte) (v | 0x80));
+            out.push_back((Byte) ((v & 0x7f) | 0x80));
             v >>= 7;
         }
         out.push_back((Byte) v);
@@ -141,8 +142,9 @@ struct SnappyReaderTests : public ::testing::Test
 TEST_F(SnappyReaderTests, RoundTrip)
 {
     bvector<Byte> input(100000);
+    // Use the low eight bits of a deterministic pattern that mixes higher index bits into each byte.
     for (size_t i = 0; i < input.size(); ++i)
-        input[i] = (Byte) ((i * 31) ^ (i >> 7));
+        input[i] = (Byte) (((i * 31) ^ (i >> 7)) & 0xff);
 
     SnappyToBlob writer;
     writer.DoSnappy(input.data(), (uint32_t) input.size());
