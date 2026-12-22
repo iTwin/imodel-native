@@ -1,0 +1,95 @@
+name: Sentry Crash Triage
+
+on:
+  schedule:
+    # Weekdays at 13:00 UTC (08:00 EST / 09:00 EDT)
+    - cron: "0 13 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      issue_id:
+        description: "Optional single Sentry issue ID to inspect (e.g. 7723069755)"
+        required: false
+        default: ""
+      limit:
+        description: "Max unresolved Sentry issues to inspect"
+        required: false
+        default: "20"
+      min_events:
+        description: "Minimum event count required before filing an issue"
+        required: false
+        default: "5"
+      dry_run:
+        description: "Analyze and print report without filing GitHub issues"
+        type: boolean
+        default: true
+      enable_ai:
+        description: "Include optional LLM triage gate & root-cause summary"
+        type: boolean
+        default: true
+      ai_model:
+        description: "LLM model ID for triage (override via repo variable SENTRY_TRIAGE_AI_MODEL)"
+        required: false
+        default: "gpt-6-luna"
+
+permissions:
+  contents: read
+  issues: write
+  models: read
+
+concurrency:
+  group: sentry-crash-triage
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Sentry token
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          if [ -z "$SENTRY_AUTH_TOKEN" ]; then
+            echo "::error::Missing SENTRY_AUTH_TOKEN repository secret (needs event:read, project:read, org:read)."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Shallow depth >1 gives recent commit context while keeping checkout fast.
+          fetch-depth: 50
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Sentry crash triage
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_ISSUE_ID: ${{ github.event.inputs.issue_id || '' }}
+          INPUT_LIMIT: ${{ github.event.inputs.limit || '20' }}
+          INPUT_MIN_EVENTS: ${{ github.event.inputs.min_events || '5' }}
+          # Scheduled runs default to dry-run until repository variable SENTRY_TRIAGE_AUTO_FILE=true is set.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run || (vars.SENTRY_TRIAGE_AUTO_FILE != 'true') }}
+          ENABLE_AI: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.enable_ai || 'true' }}
+          AI_MODEL: ${{ github.event.inputs.ai_model || vars.SENTRY_TRIAGE_AI_MODEL || 'gpt-6-luna' }}
+        run: |
+          args=(
+            --repo-root .
+            --github-repo "${GITHUB_REPOSITORY}"
+            --limit "${INPUT_LIMIT}"
+            --min-events "${INPUT_MIN_EVENTS}"
+          )
+          if [ -n "${INPUT_ISSUE_ID}" ]; then
+            args+=(--issue-id "${INPUT_ISSUE_ID}")
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ "${ENABLE_AI}" = "true" ]; then
+            args+=(--enable-ai)
+          fi
+          python3 .github/scripts/sentry_triage.py "${args[@]}"
