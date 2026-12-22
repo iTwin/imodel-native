@@ -1794,7 +1794,7 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
             Utf8String m_budgetError;
             };
 
-        static SpatialRangeFilter MakeSpatialRangeFilter(DRange3dCR queryBox, double currentCutoff)
+        static SpatialRangeFilter MakeSpatialRangeFilter(DRange3dCR queryBox, double currentCutoff, bool is2d)
             {
             double const maxCoord = std::max(
                 std::max(std::fabs(queryBox.low.x), std::fabs(queryBox.high.x)),
@@ -1802,7 +1802,7 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                     std::max(std::fabs(queryBox.low.y), std::fabs(queryBox.high.y)),
                     std::max(std::fabs(queryBox.low.z), std::fabs(queryBox.high.z))));
             double const slack = std::max(1e-6, 1e-9 * (maxCoord + std::max(0.0, currentCutoff)));
-            return SpatialRangeFilter{queryBox, currentCutoff + slack};
+            return SpatialRangeFilter{queryBox, currentCutoff + slack, is2d, nullptr};
             }
 
         bool EvaluateCandidate(
@@ -1814,13 +1814,16 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
             uint64_t candModelId,
             size_t k,
             bool allowDefer,
+            bool allowSoftDefer,
             bool& outDeferred,
+            bool& outSoftDeferred,
             bool& outHadCutoff,
             double& outUsedCutoff,
             InterruptCheck const& isInt,
             Utf8StringR err)
             {
             outDeferred = false;
+            outSoftDeferred = false;
             outHadCutoff = false;
             outUsedCutoff = -1.0;
 
@@ -1836,26 +1839,28 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
             SpatialRangeFilter rangeFilter;
             SpatialRangeFilter const* rangeFilterPtr = nullptr;
             bool* deferFlagPtr = nullptr;
+            bool* softDeferFlagPtr = nullptr;
             if (queryGeneralSet != nullptr)
                 {
                 if (m_results.size() == k)
                     {
                     outHadCutoff = true;
                     outUsedCutoff = Tolerance::NearestCutoff(m_results.front().m_distance);
-                    if (!m_is2d)
-                        {
-                        rangeFilter = MakeSpatialRangeFilter(queryPrepared.m_value.m_bbox, outUsedCutoff);
-                        rangeFilterPtr = &rangeFilter;
-                        }
+                    rangeFilter = MakeSpatialRangeFilter(queryPrepared.m_value.m_bbox, outUsedCutoff, m_is2d);
+                    rangeFilterPtr = &rangeFilter;
                     }
-                if (allowDefer && !m_is2d)
+                else if (allowSoftDefer)
+                    {
+                    softDeferFlagPtr = &outSoftDeferred;
+                    }
+                if (allowDefer)
                     deferFlagPtr = &outDeferred;
                 }
 
             GeometryQueryValue candVal;
-            if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, rangeFilterPtr, deferFlagPtr, true))
+            if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, rangeFilterPtr, deferFlagPtr, true, softDeferFlagPtr))
                 {
-                if (outDeferred)
+                if (outSoftDeferred || outDeferred)
                     return true;
                 return false;
                 }
@@ -2108,21 +2113,76 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                 };
 
             size_t inspected = 0;
+            bvector<DeferredCandidate> softDeferredCandidates;
             bvector<DeferredCandidate> deferredCandidates;
+            static constexpr size_t kMaxSoftDeferredCandidates = 64u;
+
+            auto flushSoftDeferred = [&](bool allowHardDefer) -> bool
+                {
+                if (softDeferredCandidates.empty())
+                    return true;
+                bvector<DeferredCandidate> batch;
+                batch.swap(softDeferredCandidates);
+                std::sort(batch.begin(), batch.end(),
+                    [](DeferredCandidate const& a, DeferredCandidate const& b)
+                        {
+                        if (a.m_lowerBound != b.m_lowerBound)
+                            return a.m_lowerBound < b.m_lowerBound;
+                        return a.m_elementId < b.m_elementId;
+                        });
+                for (DeferredCandidate const& def : batch)
+                    {
+                    if (isInt())
+                        {
+                        err = "Geometry query interrupted.";
+                        return false;
+                        }
+                    if (m_results.size() == k && def.m_lowerBound > Tolerance::NearestCutoff(m_results.front().m_distance))
+                        continue;
+                    bool deferred = false;
+                    bool unusedSoft = false;
+                    bool hadCutoff = false;
+                    double usedCutoff = -1.0;
+                    err.clear();
+                    if (!EvaluateCandidate(*queryPrepared, queryGeneralSet.get(), chordTolerance, preFilter,
+                            DgnElementId(def.m_elementId), def.m_modelId, k,
+                            allowHardDefer, false, deferred, unusedSoft, hadCutoff, usedCutoff, isInt, err))
+                        return false;
+                    if (deferred)
+                        {
+                        deferredCandidates.push_back(DeferredCandidate{def.m_elementId, def.m_modelId, def.m_lowerBound, hadCutoff, usedCutoff, err});
+                        err.clear();
+                        }
+                    }
+                return true;
+                };
 
             auto evalAndMaybeDefer = [&](DgnElementId candId, uint64_t candModelId, double lowerBound) -> bool
                 {
                 bool deferred = false;
+                bool softDeferred = false;
                 bool hadCutoff = false;
                 double usedCutoff = -1.0;
+                bool const canSoftDefer = queryGeneralSet != nullptr
+                    && m_results.size() < k
+                    && softDeferredCandidates.size() < kMaxSoftDeferredCandidates;
                 if (!EvaluateCandidate(*queryPrepared, queryGeneralSet.get(), chordTolerance, preFilter, candId, candModelId, k,
-                        queryGeneralSet != nullptr && !m_is2d, deferred, hadCutoff, usedCutoff, isInt, err))
+                        queryGeneralSet != nullptr, canSoftDefer, deferred, softDeferred, hadCutoff, usedCutoff, isInt, err))
                     return false;
+                if (softDeferred)
+                    {
+                    softDeferredCandidates.push_back(DeferredCandidate{candId.GetValue(), candModelId, lowerBound, false, -1.0, Utf8String()});
+                    err.clear();
+                    return true;
+                    }
                 if (deferred)
                     {
                     deferredCandidates.push_back(DeferredCandidate{candId.GetValue(), candModelId, lowerBound, hadCutoff, usedCutoff, err});
                     err.clear();
+                    return true;
                     }
+                if (m_results.size() == k && !softDeferredCandidates.empty())
+                    return flushSoftDeferred(true);
                 return true;
                 };
 
@@ -2405,6 +2465,17 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                     }
                 }
 
+            // Flush any remaining soft-deferred large streams (e.g. if fewer than k small elements existed).
+            if (!softDeferredCandidates.empty())
+                {
+                if (!flushSoftDeferred(true))
+                    {
+                    bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
+                    GetTable().SetError(err.c_str());
+                    return interrupted ? BE_SQLITE_INTERRUPT : BE_SQLITE_ERROR;
+                    }
+                }
+
             // Evaluate deferred high-entry/high-part candidates using the tightest top-k cutoff.
             if (!deferredCandidates.empty())
                 {
@@ -2434,12 +2505,13 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                         }
 
                     bool unusedDeferred = false;
+                    bool unusedSoft = false;
                     bool unusedHadCutoff = false;
                     double unusedUsedCutoff = -1.0;
                     err.clear();
                     if (!EvaluateCandidate(*queryPrepared, queryGeneralSet.get(), chordTolerance, preFilter,
-                            DgnElementId(def.m_elementId), def.m_modelId, k, false,
-                            unusedDeferred, unusedHadCutoff, unusedUsedCutoff, isInt, err))
+                            DgnElementId(def.m_elementId), def.m_modelId, k, false, false,
+                            unusedDeferred, unusedSoft, unusedHadCutoff, unusedUsedCutoff, isInt, err))
                         {
                         bool const interrupted = db.IsInterrupted() || err.ContainsI("interrupted");
                         GetTable().SetError(err.c_str());
@@ -2739,8 +2811,17 @@ struct RayHitsModule final : GeometryQueryModuleBase
                     ? Tolerance::NearestCutoff(m_results.front().m_distance)
                     : rayLength;
 
+                double const activeFrac = (rayLength > Tolerance::Distance)
+                    ? std::clamp(activeMaxDist / rayLength, 0.0, 1.0)
+                    : 1.0;
+                DPoint3d const activeTarget = DPoint3d::FromInterpolate(origin, activeFrac, target);
+                bvector<DPoint3d> const rayPts = { origin, activeTarget };
+                DRange3d const rayBox = DRange3d::From(origin, activeTarget);
+                double const raySlack = std::max(1e-4, chordTolerance * 2.0);
+                SpatialRangeFilter const rangeFilter{rayBox, raySlack, false, &rayPts};
+
                 GeometryQueryValue candVal;
-                if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, nullptr, nullptr, true))
+                if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, &rangeFilter, nullptr, true))
                     return false;
                 if (candVal.m_isEmpty)
                     return true;
@@ -3395,7 +3476,7 @@ struct CorridorModule final : GeometryQueryModuleBase
                 if (!meta.m_hasGeometryStream)
                     return true;
 
-                SpatialRangeFilter const rangeFilter{centerlineBox, radius + std::max(1e-6, radius * 1e-6)};
+                SpatialRangeFilter const rangeFilter{centerlineBox, radius + std::max(1e-6, radius * 1e-6), false, &centerline};
                 GeometryQueryValue candVal;
                 if (!m_reader.ReadElementGeometryValue(meta, candVal, isInt, err, &rangeFilter, nullptr, true))
                     return false;

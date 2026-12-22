@@ -51,6 +51,32 @@ struct General3dMesh
         return m_closedSolidState == 1;
         }
 
+    // Exact check for whether localPt is strictly inside this mesh as a closed solid.
+    // When closedness is unknown, runs a fast bidirectional 3-axis ray-parity pre-screen
+    // first so open terrain/shell meshes avoid the O(E log E) IsClosedByEdgePairing() sort.
+    bool ContainsPointIfClosed(
+        DPoint3dCR localPt,
+        DRange3dCR localMeshBox,
+        PolyfaceIndexedHeapRangeTree* tree,
+        bool& outInside,
+        InterruptCheck const& isInterrupted,
+        Utf8StringR err) const
+        {
+        outInside = false;
+        if (!m_mesh.IsValid() || m_closedSolidState == 0 || !localMeshBox.IsContained(localPt))
+            return true;
+        if (m_closedSolidState == 1)
+            return IsPointStrictlyInsideClosedMesh(localPt, *m_mesh, tree, outInside, isInterrupted, err, false);
+
+        bool maybeInside = false;
+        if (!IsPointStrictlyInsideClosedMesh(localPt, *m_mesh, tree, maybeInside, isInterrupted, err, true))
+            return false;
+        if (!maybeInside)
+            return true;
+        outInside = IsClosedSolid();
+        return true;
+        }
+
     PolyfaceIndexedHeapRangeTree* PeekTree() const
         {
         if (m_borrowedTree != nullptr)
@@ -581,6 +607,118 @@ bool PrepareGeneral3dGeometry(
     return true;
     }
 
+static bool CanScanDirectIndexedTriangles(PolyfaceQueryCR mesh)
+    {
+    if (mesh.GetMeshStyle() != MESH_ELM_STYLE_INDEXED_FACE_LOOPS)
+        return false;
+    uint32_t const numPerFace = mesh.GetNumPerFace();
+    return (numPerFace == 3 || numPerFace == 0)
+        && mesh.GetPointCP() != nullptr
+        && mesh.GetPointIndexCP() != nullptr;
+    }
+
+static bool TryRayTriangleHitParam(
+    DPoint3dCR orig,
+    DVec3dCR dir,
+    double dirMagSq,
+    DPoint3dCR v0,
+    DPoint3dCR v1,
+    DPoint3dCR v2,
+    double& outT)
+    {
+    DVec3d const e1 = DVec3d::FromStartEnd(v0, v1);
+    DVec3d const e2 = DVec3d::FromStartEnd(v0, v2);
+    DVec3d const h = DVec3d::FromCrossProduct(dir, e2);
+    double const a = e1.DotProduct(h);
+    if (a * a <= 1e-24 * dirMagSq * e1.MagnitudeSquared() * e2.MagnitudeSquared())
+        return false;
+    double const f = 1.0 / a;
+    DVec3d const s = DVec3d::FromStartEnd(v0, orig);
+    double const u = f * s.DotProduct(h);
+    if (u < -1e-9 || u > 1.0 + 1e-9)
+        return false;
+    DVec3d const q = DVec3d::FromCrossProduct(s, e1);
+    double const v = f * dir.DotProduct(q);
+    if (v < -1e-9 || u + v > 1.0 + 1e-9)
+        return false;
+    outT = f * e2.DotProduct(q);
+    return std::isfinite(outT);
+    }
+
+// Direct single-pass triangle scan over raw PolyfaceHeader point/index buffers,
+// avoiding PolyfaceVisitor per-face vector copies on large meshes.
+// Visitor returns: 0 = continue, 1 = stop early (success), -1 = abort with error.
+template <typename Fn>
+static bool ScanDirectIndexedTriangles(
+    PolyfaceQueryCR mesh,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err,
+    Fn&& onTri)
+    {
+    DPoint3dCP const pts = mesh.GetPointCP();
+    size_t const nPts = mesh.GetPointCount();
+    int32_t const* const idx = mesh.GetPointIndexCP();
+    size_t const nIdx = mesh.GetPointIndexCount();
+    uint32_t const numPerFace = mesh.GetNumPerFace();
+    size_t faceOps = 0;
+
+    if (numPerFace == 3)
+        {
+        for (size_t i = 0; i + 2 < nIdx; i += 3)
+            {
+            if ((++faceOps & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+                return false;
+            int32_t const i0 = std::abs(idx[i]) - 1;
+            int32_t const i1 = std::abs(idx[i + 1]) - 1;
+            int32_t const i2 = std::abs(idx[i + 2]) - 1;
+            if (i0 < 0 || i1 < 0 || i2 < 0
+                || static_cast<size_t>(i0) >= nPts
+                || static_cast<size_t>(i1) >= nPts
+                || static_cast<size_t>(i2) >= nPts)
+                continue;
+            int const status = onTri(pts[i0], pts[i1], pts[i2]);
+            if (status < 0)
+                return false;
+            if (status > 0)
+                return true;
+            }
+        return true;
+        }
+
+    size_t i = 0;
+    while (i < nIdx)
+        {
+        while (i < nIdx && idx[i] == 0)
+            ++i;
+        size_t const start = i;
+        while (i < nIdx && idx[i] != 0)
+            ++i;
+        size_t const faceLen = i - start;
+        if (faceLen < 3)
+            continue;
+        if ((++faceOps & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+            return false;
+        int32_t const i0 = std::abs(idx[start]) - 1;
+        if (i0 < 0 || static_cast<size_t>(i0) >= nPts)
+            continue;
+        for (size_t k = 1; k + 1 < faceLen; ++k)
+            {
+            int32_t const ik1 = std::abs(idx[start + k]) - 1;
+            int32_t const ik2 = std::abs(idx[start + k + 1]) - 1;
+            if (ik1 < 0 || ik2 < 0
+                || static_cast<size_t>(ik1) >= nPts
+                || static_cast<size_t>(ik2) >= nPts)
+                continue;
+            int const status = onTri(pts[i0], pts[ik1], pts[ik2]);
+            if (status < 0)
+                return false;
+            if (status > 0)
+                return true;
+            }
+        }
+    return true;
+    }
+
 static bool ComputePointToMeshDistance3d(
     DPoint3dCR worldPt,
     General3dMesh const& mesh,
@@ -598,16 +736,13 @@ static bool ComputePointToMeshDistance3d(
 
     DRange3d const localMeshBox = mesh.m_mesh->PointRange();
     PolyfaceIndexedHeapRangeTree* tree = mesh.PeekTree();
-    if (localMeshBox.IsContained(localPt) && mesh.IsClosedSolid())
+    bool inside = false;
+    if (!mesh.ContainsPointIfClosed(localPt, localMeshBox, tree, inside, isInterrupted, err))
+        return false;
+    if (inside)
         {
-        bool inside = false;
-        if (!IsPointStrictlyInsideClosedMesh(localPt, *mesh.m_mesh, tree, inside, isInterrupted, err))
-            return false;
-        if (inside)
-            {
-            outDist = 0.0;
-            return true;
-            }
+        outDist = 0.0;
+        return true;
         }
 
     PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(*mesh.m_mesh, false);
@@ -674,6 +809,55 @@ static bool ComputePointToMeshDistance3d(
                             localBest = d;
                         }
                     }
+                }
+            }
+        else if (CanScanDirectIndexedTriangles(*mesh.m_mesh))
+            {
+            bool hitZero = false;
+            double activeLimit = (localMaxCutoff >= 0.0) ? localMaxCutoff : DBL_MAX;
+            if (!ScanDirectIndexedTriangles(*mesh.m_mesh, isInterrupted, err, [&](DPoint3dCR p0, DPoint3dCR p1, DPoint3dCR p2) -> int
+                {
+                double const minX = std::min({p0.x, p1.x, p2.x});
+                double const maxX = std::max({p0.x, p1.x, p2.x});
+                double const dx = (localPt.x < minX) ? (minX - localPt.x) : (localPt.x > maxX ? (localPt.x - maxX) : 0.0);
+                if (dx >= activeLimit)
+                    return 0;
+                double const minY = std::min({p0.y, p1.y, p2.y});
+                double const maxY = std::max({p0.y, p1.y, p2.y});
+                double const dy = (localPt.y < minY) ? (minY - localPt.y) : (localPt.y > maxY ? (localPt.y - maxY) : 0.0);
+                if (dy >= activeLimit)
+                    return 0;
+                double const minZ = std::min({p0.z, p1.z, p2.z});
+                double const maxZ = std::max({p0.z, p1.z, p2.z});
+                double const dz = (localPt.z < minZ) ? (minZ - localPt.z) : (localPt.z > maxZ ? (localPt.z - maxZ) : 0.0);
+                if (dz >= activeLimit)
+                    return 0;
+                if (dx * dx + dy * dy + dz * dz >= activeLimit * activeLimit)
+                    return 0;
+                DPoint3d const tri[3] = { p0, p1, p2 };
+                DPoint3d closestPt;
+                if (bsiPolygon_closestPoint(&closestPt, tri, 3, &localPt) >= 0)
+                    {
+                    double const d = localPt.Distance(closestPt);
+                    if (d <= Tolerance::Distance)
+                        {
+                        hitZero = true;
+                        return 1;
+                        }
+                    if (d < localBest && (localMaxCutoff < 0.0 || d <= localMaxCutoff))
+                        {
+                        localBest = d;
+                        if (d < activeLimit)
+                            activeLimit = d;
+                        }
+                    }
+                return 0;
+                }))
+                return false;
+            if (hitZero)
+                {
+                outDist = 0.0;
+                return true;
                 }
             }
         else
@@ -754,16 +938,13 @@ static bool ComputePolylineToMeshDistance3d(
 
     DRange3d const localMeshBox = mesh.m_mesh->PointRange();
     PolyfaceIndexedHeapRangeTree* tree = (evalPts->size() >= 16) ? mesh.GetOrBuildTree() : mesh.PeekTree();
-    if (localMeshBox.IsContained(evalPts->front()) && mesh.IsClosedSolid())
+    bool inside = false;
+    if (!mesh.ContainsPointIfClosed(evalPts->front(), localMeshBox, tree, inside, isInterrupted, err))
+        return false;
+    if (inside)
         {
-        bool inside = false;
-        if (!IsPointStrictlyInsideClosedMesh(evalPts->front(), *mesh.m_mesh, tree, inside, isInterrupted, err))
-            return false;
-        if (inside)
-            {
-            outDist = 0.0;
-            return true;
-            }
+        outDist = 0.0;
+        return true;
         }
 
     PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(*mesh.m_mesh, false);
@@ -976,39 +1157,71 @@ static bool ComputeMeshToMeshDistance3d(
             }
         }
 
-    if (mayOverlap && meshB.IsClosedSolid())
+    if (mayOverlap && meshB.m_closedSolidState != 0)
         {
+        DRange3d const boxB = evalB->PointRange();
         bvector<DPoint3d> repsA;
         if (!CollectConnectedShellRepresentatives(*evalA, repsA, isInterrupted, err))
             return false;
         for (DPoint3dCR pt : repsA)
             {
+            if (!boxB.IsContained(pt))
+                continue;
             bool inside = false;
-            if (!IsPointStrictlyInsideClosedMesh(pt, *evalB, evalTreeB, inside, isInterrupted, err))
-                return false;
+            if (meshB.m_closedSolidState == 1)
+                {
+                if (!IsPointStrictlyInsideClosedMesh(pt, *evalB, evalTreeB, inside, isInterrupted, err, false))
+                    return false;
+                }
+            else
+                {
+                bool maybeInside = false;
+                if (!IsPointStrictlyInsideClosedMesh(pt, *evalB, evalTreeB, maybeInside, isInterrupted, err, true))
+                    return false;
+                if (maybeInside)
+                    inside = meshB.IsClosedSolid();
+                }
             if (inside)
                 {
                 outDist = 0.0;
                 return true;
                 }
+            if (meshB.m_closedSolidState == 0)
+                break;
             }
         }
 
-    if (mayOverlap && meshA.IsClosedSolid())
+    if (mayOverlap && meshA.m_closedSolidState != 0)
         {
+        DRange3d const boxA = evalA->PointRange();
         bvector<DPoint3d> repsB;
         if (!CollectConnectedShellRepresentatives(*evalB, repsB, isInterrupted, err))
             return false;
         for (DPoint3dCR pt : repsB)
             {
+            if (!boxA.IsContained(pt))
+                continue;
             bool inside = false;
-            if (!IsPointStrictlyInsideClosedMesh(pt, *evalA, evalTreeA, inside, isInterrupted, err))
-                return false;
+            if (meshA.m_closedSolidState == 1)
+                {
+                if (!IsPointStrictlyInsideClosedMesh(pt, *evalA, evalTreeA, inside, isInterrupted, err, false))
+                    return false;
+                }
+            else
+                {
+                bool maybeInside = false;
+                if (!IsPointStrictlyInsideClosedMesh(pt, *evalA, evalTreeA, maybeInside, isInterrupted, err, true))
+                    return false;
+                if (maybeInside)
+                    inside = meshA.IsClosedSolid();
+                }
             if (inside)
                 {
                 outDist = 0.0;
                 return true;
                 }
+            if (meshA.m_closedSolidState == 0)
+                break;
             }
         }
 
@@ -1993,16 +2206,13 @@ bool ComputeRayHitGeneral3d(
 
         DRange3d const localMeshBox = mesh.m_mesh->PointRange();
         PolyfaceIndexedHeapRangeTree* tree = mesh.PeekTree();
-        if (localMeshBox.IsContained(localOrigin) && mesh.IsClosedSolid())
+        bool inside = false;
+        if (!mesh.ContainsPointIfClosed(localOrigin, localMeshBox, tree, inside, isInterrupted, err))
+            return false;
+        if (inside)
             {
-            bool inside = false;
-            if (!IsPointStrictlyInsideClosedMesh(localOrigin, *mesh.m_mesh, tree, inside, isInterrupted, err))
-                return false;
-            if (inside)
-                {
-                outHitDist = 0.0;
-                return true;
-                }
+            outHitDist = 0.0;
+            return true;
             }
 
         PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(*mesh.m_mesh, false);
@@ -2047,6 +2257,43 @@ bool ComputeRayHitGeneral3d(
                     outHitDist = 0.0;
                     return true;
                     }
+                }
+            }
+        else if (CanScanDirectIndexedTriangles(*mesh.m_mesh))
+            {
+            DVec3d const rayDir = DVec3d::FromStartEnd(localOrigin, localTarget);
+            double const rayDirMagSq = rayDir.MagnitudeSquared();
+            bool hitZero = false;
+            if (!ScanDirectIndexedTriangles(*mesh.m_mesh, isInterrupted, err, [&](DPoint3dCR p0, DPoint3dCR p1, DPoint3dCR p2) -> int
+                {
+                DRange3d fBox;
+                fBox.low.x = std::min({p0.x, p1.x, p2.x});
+                fBox.high.x = std::max({p0.x, p1.x, p2.x});
+                fBox.low.y = std::min({p0.y, p1.y, p2.y});
+                fBox.high.y = std::max({p0.y, p1.y, p2.y});
+                fBox.low.z = std::min({p0.z, p1.z, p2.z});
+                fBox.high.z = std::max({p0.z, p1.z, p2.z});
+                double fT = 0.0;
+                if (!SegmentIntersectsAabb(localOrigin, localTarget, fBox, bestU, fT))
+                    return 0;
+                double hitU = 0.0;
+                if (TryRayTriangleHitParam(localOrigin, rayDir, rayDirMagSq, p0, p1, p2, hitU)
+                    && hitU >= -fracEps && hitU <= bestU + fracEps)
+                    {
+                    recordHitU(hitU);
+                    if (hasHit && bestU * rayLength <= Tolerance::Distance)
+                        {
+                        hitZero = true;
+                        return 1;
+                        }
+                    }
+                return 0;
+                }))
+                return false;
+            if (hitZero)
+                {
+                outHitDist = 0.0;
+                return true;
                 }
             }
         else
@@ -2425,16 +2672,13 @@ bool ComputeCorridorClosest(
             if (BoxDistance3d(segBox, localMeshBox) > localCut + Tolerance::Distance)
                 continue;
 
-            if (localMeshBox.IsContained(p0) && mesh.IsClosedSolid())
+            bool inside = false;
+            if (!mesh.ContainsPointIfClosed(p0, localMeshBox, tree, inside, isInterrupted, err))
+                return false;
+            if (inside)
                 {
-                bool inside = false;
-                if (!IsPointStrictlyInsideClosedMesh(p0, *mesh.m_mesh, tree, inside, isInterrupted, err))
-                    return false;
-                if (inside)
-                    {
-                    updateBest(0.0, segStart);
-                    continue;
-                    }
+                updateBest(0.0, segStart);
+                continue;
                 }
 
             DSegment3d const localSeg = DSegment3d::From(p0, p1);
@@ -2491,6 +2735,55 @@ bool ComputeCorridorClosest(
                         continue;
                     evalFacet();
                     }
+                }
+            else if (CanScanDirectIndexedTriangles(*mesh.m_mesh))
+                {
+                DVec3d const segDir = DVec3d::FromStartEnd(p0, p1);
+                double const segDirMagSq = segDir.MagnitudeSquared();
+                if (!ScanDirectIndexedTriangles(*mesh.m_mesh, isInterrupted, err, [&](DPoint3dCR v0, DPoint3dCR v1, DPoint3dCR v2) -> int
+                    {
+                    double const curLocalCut = (activeCutoff() / mesh.m_distScale) + Tolerance::Distance;
+                    double const minX = std::min({v0.x, v1.x, v2.x});
+                    double const maxX = std::max({v0.x, v1.x, v2.x});
+                    if (maxX < segBox.low.x - curLocalCut || minX > segBox.high.x + curLocalCut)
+                        return 0;
+                    double const minY = std::min({v0.y, v1.y, v2.y});
+                    double const maxY = std::max({v0.y, v1.y, v2.y});
+                    if (maxY < segBox.low.y - curLocalCut || minY > segBox.high.y + curLocalCut)
+                        return 0;
+                    double const minZ = std::min({v0.z, v1.z, v2.z});
+                    double const maxZ = std::max({v0.z, v1.z, v2.z});
+                    if (maxZ < segBox.low.z - curLocalCut || minZ > segBox.high.z + curLocalCut)
+                        return 0;
+
+                    if (hasRay)
+                        {
+                        double hitU = 0.0;
+                        if (TryRayTriangleHitParam(p0, segDir, segDirMagSq, v0, v1, v2, hitU)
+                            && hitU >= -fracEps && hitU <= 1.0 + fracEps)
+                            {
+                            updateBest(0.0, segStart + std::clamp(hitU, 0.0, 1.0) * segLen);
+                            return 0;
+                            }
+                        }
+
+                    DPoint3d const tri[3] = { v0, v1, v2 };
+                    DPoint3d ptPoly, ptSeg;
+                    if (bsiPolygon_closestApproachBetweenPolygonAndLineString(
+                            ptPoly, ptSeg, tri, 3, segPair, 2))
+                        {
+                        double const worldD = ptPoly.Distance(ptSeg) * mesh.m_distScale;
+                        if (worldD <= activeCutoff() + Tolerance::Distance)
+                            {
+                            DPoint3d proj;
+                            double frac = 0.0;
+                            localSeg.ProjectPointBounded(proj, frac, ptSeg);
+                            updateBest(worldD, segStart + std::clamp(frac, 0.0, 1.0) * segLen);
+                            }
+                        }
+                    return 0;
+                    }))
+                    return false;
                 }
             else
                 {

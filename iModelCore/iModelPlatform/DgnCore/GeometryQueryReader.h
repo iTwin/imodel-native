@@ -104,15 +104,19 @@ struct SharedNonIndexedSpatialCache
 };
 
 //=======================================================================================
-// Optional spatial range filter used by bounded distance queries (e.g. Nearest3d in
-// general-3D mode) to prune GeometryPart instances and sub-ranged primitives whose
-// world bounding boxes lie strictly beyond m_maxDistance from m_queryBox, and to skip
+// Optional spatial range filter used by bounded distance queries (Nearest3d/Nearest2d,
+// Corridor) to prune GeometryPart instances and primitives whose world bounding boxes
+// lie strictly beyond m_maxDistance (or outside the corridor tube), and to skip
 // non-mathematical annotations (TextString/Image).
 //=======================================================================================
 struct SpatialRangeFilter
 {
-    DRange3d m_queryBox    = DRange3d::NullRange();
-    double   m_maxDistance = 0.0;
+    DRange3d                 m_queryBox    = DRange3d::NullRange();
+    double                   m_maxDistance = 0.0;
+    bool                     m_is2d        = false;
+    bvector<DPoint3d> const* m_corridorPts = nullptr;
+
+    bool Prunes(DRange3dCR worldBox) const;
 };
 
 //=======================================================================================
@@ -150,12 +154,12 @@ public:
 
     DbResult Next(GeometryEntry& entry, DgnGeometryPartId& partId, InterruptCheck const& isInterrupted, Utf8StringR err,
         EntryFilter const& filter, TransformCR baseTransform, bool is2d, bool deferPayloadSerialization,
-        SpatialRangeFilter const* rangeFilter = nullptr);
+        SpatialRangeFilter const* rangeFilter = nullptr, bool needEntryPath = true);
 
     DbResult NextLocal(GeometryEntry& entry, DgnGeometryPartId& partId, InterruptCheck const& isInterrupted, Utf8StringR err,
-        EntryFilter const& filter = {})
+        EntryFilter const& filter = {}, bool needEntryPath = true)
         {
-        return Next(entry, partId, isInterrupted, err, filter, Transform::FromIdentity(), false, true);
+        return Next(entry, partId, isInterrupted, err, filter, Transform::FromIdentity(), false, true, nullptr, needEntryPath);
         }
 };
 
@@ -198,6 +202,7 @@ private:
     BeSQLite::Statement            m_categoryIndexProbe;
     BeSQLite::Statement            m_nonIndexedByModelStmt;
     ECClassId                      m_geometryPartClassId;
+    std::unordered_set<uint64_t>   m_geometryPartClassIds;
 
     // Cursor mutation stamp used to invalidate cursor-level caches if the DB mutates mid-cursor.
     bool                           m_hasCursorStamp = false;
@@ -312,7 +317,8 @@ public:
         Utf8StringR err,
         SpatialRangeFilter const* rangeFilter = nullptr,
         bool* outDeferredByBudget = nullptr,
-        bool deferPayloadSerialization = false);
+        bool deferPayloadSerialization = false,
+        bool* outSoftDeferred = nullptr);
 
     bool OpenPart(DgnGeometryPartId partId, GeometryPartCursor& part, Utf8StringR err);
     enum class PartReadMode { Stream, Whole, Serialized };

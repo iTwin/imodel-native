@@ -3839,6 +3839,24 @@ TEST_F(GeometryQueryTests, P2SetOperations2d)
     EXPECT_NEAR(25.0, stmt.GetValueDouble(5), 1e-6);
     }
 
+    // 3b. 2-mask VuSet edge cases: identical polygons and polygon-with-hole covered by coincident-outer polygon.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_Area(ST_Intersection(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'))),"
+        "       ST_IsEmpty(ST_Difference(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'))),"
+        "       ST_Area(ST_Union(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'))),"
+        "       ST_Area(ST_Union(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0),(2 2,8 2,8 8,2 8,2 2))'), ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'))),"
+        "       ST_Contains(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0),(2 2,8 2,8 8,2 8,2 2))'))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(16.0, stmt.GetValueDouble(0), 1e-9);
+    EXPECT_EQ(1, stmt.GetValueInt(1));
+    EXPECT_NEAR(16.0, stmt.GetValueDouble(2), 1e-9);
+    EXPECT_NEAR(100.0, stmt.GetValueDouble(3), 1e-9);
+    EXPECT_EQ(1, stmt.GetValueInt(4));
+    }
+
     // 4. Frame mismatch errors.
     {
     ECSqlStatement stmt;
@@ -4064,5 +4082,114 @@ TEST_F(GeometryQueryTests, P2TransformAndConcurrentQuery)
         EXPECT_EQ(BE_SQLITE_ERROR, stmt.Step()) << sql;
         }
     }
+
+//---------------------------------------------------------------------------------------
+// Open vs closed indexed-triangle mesh containment (bidirectional ray-parity pre-screen
+// + direct indexed-triangle scan for Point/Corridor/RayHits).
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(GeometryQueryTests, OpenAndClosedMeshPointContainment)
+    {
+    SetupSeedProject();
+    PhysicalModelPtr model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+    DgnCategoryId catId = GetDefaultCategoryId();
+
+    auto insertPolyface = [&](PolyfaceHeaderR mesh) -> DgnElementId
+        {
+        GenericPhysicalObjectPtr elem = GenericPhysicalObject::Create(*model, catId);
+        EXPECT_TRUE(elem.IsValid());
+        GeometryBuilderPtr gb = GeometryBuilder::Create(*model, catId, DPoint3d::FromZero());
+        EXPECT_TRUE(gb->Append(mesh));
+        EXPECT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+        auto inserted = m_db->Elements().Insert(*elem);
+        EXPECT_TRUE(inserted.IsValid());
+        return inserted.IsValid() ? inserted->GetElementId() : DgnElementId();
+        };
+
+    // 1. Open sloped terrain mesh spanning [0..10]x[0..10]x[0..4] (z = 0.4 * x).
+    PolyfaceHeaderPtr terrain = PolyfaceHeader::CreateVariableSizeIndexed();
+    terrain->Point().push_back(DPoint3d::From(0, 0, 0));
+    terrain->Point().push_back(DPoint3d::From(10, 0, 4));
+    terrain->Point().push_back(DPoint3d::From(10, 10, 4));
+    terrain->Point().push_back(DPoint3d::From(0, 10, 0));
+    terrain->PointIndex().push_back(1); terrain->PointIndex().push_back(2); terrain->PointIndex().push_back(3); terrain->PointIndex().push_back(0);
+    terrain->PointIndex().push_back(1); terrain->PointIndex().push_back(3); terrain->PointIndex().push_back(4); terrain->PointIndex().push_back(0);
+    DgnElementId terrainId = insertPolyface(*terrain);
+
+    // 2. Two parallel open horizontal slabs at z=0 and z=4 (sandwiches (5,5,2) along +-Z, but open along +-X/+-Y and not closed).
+    PolyfaceHeaderPtr twoSlabs = PolyfaceHeader::CreateVariableSizeIndexed();
+    twoSlabs->Point().push_back(DPoint3d::From(20, 0, 0));
+    twoSlabs->Point().push_back(DPoint3d::From(30, 0, 0));
+    twoSlabs->Point().push_back(DPoint3d::From(30, 10, 0));
+    twoSlabs->Point().push_back(DPoint3d::From(20, 10, 0));
+    twoSlabs->Point().push_back(DPoint3d::From(20, 0, 4));
+    twoSlabs->Point().push_back(DPoint3d::From(30, 0, 4));
+    twoSlabs->Point().push_back(DPoint3d::From(30, 10, 4));
+    twoSlabs->Point().push_back(DPoint3d::From(20, 10, 4));
+    twoSlabs->PointIndex().push_back(1); twoSlabs->PointIndex().push_back(2); twoSlabs->PointIndex().push_back(3); twoSlabs->PointIndex().push_back(0);
+    twoSlabs->PointIndex().push_back(1); twoSlabs->PointIndex().push_back(3); twoSlabs->PointIndex().push_back(4); twoSlabs->PointIndex().push_back(0);
+    twoSlabs->PointIndex().push_back(5); twoSlabs->PointIndex().push_back(6); twoSlabs->PointIndex().push_back(7); twoSlabs->PointIndex().push_back(0);
+    twoSlabs->PointIndex().push_back(5); twoSlabs->PointIndex().push_back(7); twoSlabs->PointIndex().push_back(8); twoSlabs->PointIndex().push_back(0);
+    DgnElementId twoSlabsId = insertPolyface(*twoSlabs);
+
+    // 3. Closed triangulated box mesh at [40..50]x[0..10]x[0..4].
+    DgnBoxDetail boxDetail = DgnBoxDetail::InitFromCenterAndSize(DPoint3d::From(45, 5, 2), DPoint3d::From(10, 10, 4), true);
+    IFacetOptionsPtr opts = IFacetOptions::Create();
+    opts->SetMaxPerFace(3);
+    IPolyfaceConstructionPtr builder = IPolyfaceConstruction::Create(*opts);
+    builder->AddSolidPrimitive(*ISolidPrimitive::CreateDgnBox(boxDetail));
+    PolyfaceHeaderPtr closedBox = builder->GetClientMeshPtr();
+    ASSERT_TRUE(closedBox.IsValid() && closedBox->IsClosedByEdgePairing());
+    DgnElementId closedBoxId = insertPolyface(*closedBox);
+
+    ASSERT_TRUE(terrainId.IsValid() && twoSlabsId.IsValid() && closedBoxId.IsValid());
+    m_db->SaveChanges();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+
+    // Point (5,5,0.5) is inside terrain's AABB [0..10]x[0..10]x[0..4] and below z=2.0 -> distance > 0 (not solid interior!).
+    // Point (25,5,2) is sandwiched between the two parallel open slabs at z=0 and z=4 -> exact distance = 2.0 (not solid interior!).
+    // Point (45,5,2) is strictly inside the closed box mesh -> distance = 0.0!
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(g1.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z(5 5 0.5)'), 'spatial3d'), 0.01),"
+        "       iModel_3d_distance(g2.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z(25 5 2)'), 'spatial3d'), 0.01),"
+        "       iModel_3d_distance(g3.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z(45 5 2)'), 'spatial3d'), 0.01)"
+        " FROM GeomVLib.ElementGeometry(?) g1, GeomVLib.ElementGeometry(?) g2, GeomVLib.ElementGeometry(?) g3"));
+    stmt.BindId(1, terrainId);
+    stmt.BindId(2, twoSlabsId);
+    stmt.BindId(3, closedBoxId);
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    // Distance from (5,5,0.5) to plane z = 0.4*x (normal (-0.4, 0, 1)) is |0.5 - 2.0| / sqrt(1.16) ~= 1.3927.
+    EXPECT_NEAR(1.5 / std::sqrt(1.16), stmt.GetValueDouble(0), 1e-4);
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(1), 1e-5);
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(2), 1e-6);
+    }
+
+    // RayHits starting at (25,5,2) upward along +Z hits the upper slab at d=2.0 (NOT d=0);
+    // RayHits starting at (45,5,2) inside the closed box reports d=0.0.
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance FROM GeomVLib.RayHits("
+        "  iModel_in_frame(ST_GeomFromText('LINESTRING Z(25 5 2, 25 5 10)'), 'spatial3d'), 0.01, 1, NULL, ?)"));
+    stmt.BindId(1, model->GetModelId());
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(twoSlabsId, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(2.0, stmt.GetValueDouble(1), 1e-5);
+    }
+    {
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId, Distance FROM GeomVLib.RayHits("
+        "  iModel_in_frame(ST_GeomFromText('LINESTRING Z(45 5 2, 60 5 2)'), 'spatial3d'), 0.01, 1, NULL, ?)"));
+    stmt.BindId(1, model->GetModelId());
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_EQ(closedBoxId, stmt.GetValueId<DgnElementId>(0));
+    EXPECT_NEAR(0.0, stmt.GetValueDouble(1), 1e-6);
+    }
+    }
+
 
 

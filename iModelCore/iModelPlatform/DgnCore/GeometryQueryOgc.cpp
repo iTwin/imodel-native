@@ -900,6 +900,47 @@ static bool ClassifyPointInGeometry2d(
     return onBoundary;
     }
 
+enum class VuBoolOp { Union, Intersection, Difference };
+
+static bool BoxesOverlapXY(DRange3dCR a, DRange3dCR b, double tol)
+    {
+    if (a.IsNull() || b.IsNull())
+        return false;
+    return a.low.x <= b.high.x + tol && b.low.x <= a.high.x + tol
+        && a.low.y <= b.high.y + tol && b.low.y <= a.high.y + tol;
+    }
+
+static void AppendRegionComponents(CurveVectorCR cv, CurveVectorR dst)
+    {
+    if (cv.GetBoundaryType() == CurveVector::BOUNDARY_TYPE_UnionRegion)
+        {
+        for (ICurvePrimitivePtr const& child : cv)
+            {
+            auto childCv = child.IsValid() ? child->GetChildCurveVectorCP() : nullptr;
+            if (childCv != nullptr)
+                AppendRegionComponents(*childCv, dst);
+            }
+        return;
+        }
+    CurveVectorPtr cloned = cv.Clone();
+    if (cloned.IsValid())
+        dst.push_back(ICurvePrimitive::CreateChildCurveVector(cloned));
+    }
+
+static bool VuBooleanRegions2d(
+    CurveVectorCR regionA,
+    CurveVectorCR regionB,
+    VuBoolOp op,
+    CurveVectorPtr& outRegion,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
+static bool VuUnionPolygonList2d(
+    bvector<CurveVectorPtr> const& polys,
+    CurveVectorPtr& outUnion,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err);
+
 static bool UnionPolygonsXY(
     bvector<OgcAtom> const& atoms,
     CurveVectorPtr& outUnion,
@@ -907,26 +948,55 @@ static bool UnionPolygonsXY(
     Utf8StringR err)
     {
     outUnion = nullptr;
+    bvector<CurveVectorPtr> polys;
+    bvector<DRange3d> ranges;
     for (OgcAtom const& a : atoms)
         {
         if (!CheckInterrupt(isInterrupted, err))
             return false;
         if (a.m_kind != OgcAtomKind::Polygon || !a.m_curveVectorXY.IsValid())
             continue;
-        if (!outUnion.IsValid())
-            outUnion = a.m_curveVectorXY->Clone();
-        else
+        polys.push_back(a.m_curveVectorXY);
+        DRange3d r = DRange3d::NullRange();
+        a.m_curveVectorXY->GetRange(r);
+        ranges.push_back(r);
+        }
+
+    if (polys.empty())
+        return true;
+    if (polys.size() == 1)
+        {
+        outUnion = polys[0]->Clone();
+        return true;
+        }
+
+    // Fast path: if all polygon components have pairwise disjoint XY bounding boxes,
+    // combine them directly into a UnionRegion without running planar merge.
+    if (polys.size() <= 64)
+        {
+        bool anyOverlap = false;
+        for (size_t i = 0; i < ranges.size() && !anyOverlap; ++i)
             {
-            CurveVectorPtr merged = CurveVector::AreaUnion(*outUnion, *a.m_curveVectorXY);
-            if (!merged.IsValid())
+            for (size_t j = i + 1; j < ranges.size(); ++j)
                 {
-                err = "Failed to union polygon regions during 2D containment evaluation.";
-                return false;
+                if (BoxesOverlapXY(ranges[i], ranges[j], Tolerance::Distance))
+                    {
+                    anyOverlap = true;
+                    break;
+                    }
                 }
-            outUnion = merged;
+            }
+        if (!anyOverlap)
+            {
+            CurveVectorPtr combined = CurveVector::Create(CurveVector::BOUNDARY_TYPE_UnionRegion);
+            for (CurveVectorPtr const& p : polys)
+                AppendRegionComponents(*p, *combined);
+            outUnion = combined;
+            return true;
             }
         }
-    return true;
+
+    return VuUnionPolygonList2d(polys, outUnion, isInterrupted, err);
     }
 
 //---------------------------------------------------------------------------------------
@@ -1405,6 +1475,11 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
                     shiftXY.Multiply(lp, lp);
                 if (a.m_curveVectorXY.IsValid())
                     a.m_curveVectorXY = a.m_curveVectorXY->Clone(shiftXY);
+                if (!a.m_box.IsNull())
+                    {
+                    shiftXY.Multiply(a.m_box.low, a.m_box.low);
+                    shiftXY.Multiply(a.m_box.high, a.m_box.high);
+                    }
                 }
             };
         shiftAtoms(atomsA);
@@ -1531,6 +1606,10 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
             {
             if (!unionPolyA.IsValid())
                 return true; // A 0D/1D geometry cannot contain a 2D Polygon.
+            DRange3d rangeA = DRange3d::NullRange();
+            unionPolyA->GetRange(rangeA);
+            if (!BoxesOverlapXY(gb.m_box, rangeA, Tolerance::Distance))
+                return true;
             DPoint3d centroid;
             double bArea = 0.0;
             if (!gb.m_curveVectorXY->CentroidAreaXY(centroid, bArea) || !std::isfinite(bArea))
@@ -1541,21 +1620,21 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
             double const absBArea = std::fabs(bArea);
             // Bound uncertainty in B's area, independently of the extent of its container.
             double const areaTol = DPoint3dOps::AreaToleranceXY(gb.m_box, Tolerance::Distance);
-            // Exact area difference B \ A must have zero area; note GeomLibs returns nullptr when B \ A is empty,
-            // so we also verify Area(B \cap A) == Area(B) to distinguish true containment from RG boolean failure.
-            CurveVectorPtr diff = CurveVector::AreaDifference(*gb.m_curveVectorXY, *unionPolyA);
+            // Exact area difference B \ A must have zero area; also verify Area(B \cap A) == Area(B).
+            CurveVectorPtr diff;
+            if (!VuBooleanRegions2d(*gb.m_curveVectorXY, *unionPolyA, VuBoolOp::Difference, diff, isInterrupted, err))
+                return false;
             double diffArea = 0.0;
             if (diff.IsValid() && !diff->empty() && diff->CentroidAreaXY(centroid, diffArea) && std::fabs(diffArea) > areaTol)
                 return true;
             if (absBArea > 0.0)
                 {
-                CurveVectorPtr inter = CurveVector::AreaIntersection(*gb.m_curveVectorXY, *unionPolyA);
+                CurveVectorPtr inter;
+                if (!VuBooleanRegions2d(*gb.m_curveVectorXY, *unionPolyA, VuBoolOp::Intersection, inter, isInterrupted, err))
+                    return false;
                 double interArea = 0.0;
                 if (!inter.IsValid() || inter->empty() || !inter->CentroidAreaXY(centroid, interArea) || !std::isfinite(interArea))
-                    {
-                    err = "Failed to evaluate exact polygon boolean during ST_Contains.";
-                    return false;
-                    }
+                    return true;
                 double const matchTol = std::max(areaTol * 4.0, Tolerance::RelativeArea * absBArea);
                 if (interArea == 0.0 || std::fabs(std::fabs(interArea) - absBArea) > matchTol)
                     return true;
@@ -2411,6 +2490,11 @@ static void ShiftAtomsXY(bvector<OgcAtom>& atoms, TransformCR shiftXY)
             shiftXY.Multiply(lp, lp);
         if (a.m_curveVectorXY.IsValid())
             a.m_curveVectorXY = a.m_curveVectorXY->Clone(shiftXY);
+        if (!a.m_box.IsNull())
+            {
+            shiftXY.Multiply(a.m_box.low, a.m_box.low);
+            shiftXY.Multiply(a.m_box.high, a.m_box.high);
+            }
         }
     }
 
@@ -2880,7 +2964,19 @@ bool OgcUnion2d(PreparedGeometry const& a, PreparedGeometry const& b, GeometryQu
 
     CurveVectorPtr outRegion;
     if (polyA.IsValid() && polyB.IsValid())
-        outRegion = CurveVector::AreaUnion(*polyA, *polyB);
+        {
+        DRange3d rangeA = DRange3d::NullRange(), rangeB = DRange3d::NullRange();
+        polyA->GetRange(rangeA);
+        polyB->GetRange(rangeB);
+        if (!BoxesOverlapXY(rangeA, rangeB, Tolerance::Distance))
+            {
+            outRegion = CurveVector::Create(CurveVector::BOUNDARY_TYPE_UnionRegion);
+            AppendRegionComponents(*polyA, *outRegion);
+            AppendRegionComponents(*polyB, *outRegion);
+            }
+        else if (!VuBooleanRegions2d(*polyA, *polyB, VuBoolOp::Union, outRegion, isInterrupted, err))
+            return false;
+        }
     else
         outRegion = polyA.IsValid() ? polyA : polyB;
 
@@ -2964,15 +3060,29 @@ bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, Geo
         return false;
 
     CurveVectorPtr outRegion;
+    bool polysOverlapBox = false;
+    DRange3d polyOverlapBox = DRange3d::NullRange();
     if (polyA.IsValid() && polyB.IsValid())
         {
-        outRegion = CurveVector::AreaIntersection(*polyA, *polyB);
-        if (outRegion.IsValid())
+        DRange3d rangeA = DRange3d::NullRange(), rangeB = DRange3d::NullRange();
+        polyA->GetRange(rangeA);
+        polyB->GetRange(rangeB);
+        polysOverlapBox = BoxesOverlapXY(rangeA, rangeB, Tolerance::Distance);
+        if (polysOverlapBox)
             {
-            DPoint3d c;
-            double area = 0.0;
-            if (!outRegion->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
-                outRegion = nullptr;
+            polyOverlapBox.low.x = std::max(rangeA.low.x, rangeB.low.x) - Tolerance::Distance;
+            polyOverlapBox.low.y = std::max(rangeA.low.y, rangeB.low.y) - Tolerance::Distance;
+            polyOverlapBox.high.x = std::min(rangeA.high.x, rangeB.high.x) + Tolerance::Distance;
+            polyOverlapBox.high.y = std::min(rangeA.high.y, rangeB.high.y) + Tolerance::Distance;
+            if (!VuBooleanRegions2d(*polyA, *polyB, VuBoolOp::Intersection, outRegion, isInterrupted, err))
+                return false;
+            if (outRegion.IsValid())
+                {
+                DPoint3d c;
+                double area = 0.0;
+                if (!outRegion->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
+                    outRegion = nullptr;
+                }
             }
         }
 
@@ -2984,8 +3094,68 @@ bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, Geo
     bvector<bvector<DPoint3d>> rawLines;
     bvector<DPoint3d> rawPoints;
 
+    // Sweep-and-prune helper for segment-set intersection (replaces O(N*M) all-pairs loops).
+    auto intersectSegmentSets = [&](
+        bvector<Seg2d> const& setA,
+        bvector<Seg2d> const& setB,
+        DRange3d const* clipBox,
+        bvector<DPoint3d>& outPts,
+        bvector<Seg2d>& outOv) -> bool
+        {
+        if (setA.empty() || setB.empty())
+            return true;
+        struct IndexedSeg
+            {
+            Seg2d const* m_seg;
+            double m_minX, m_maxX, m_minY, m_maxY;
+            };
+        auto buildFiltered = [&](bvector<Seg2d> const& src, bvector<IndexedSeg>& dst)
+            {
+            dst.reserve(src.size());
+            for (Seg2d const& s : src)
+                {
+                double const minX = std::min(s.m_a.x, s.m_b.x);
+                double const maxX = std::max(s.m_a.x, s.m_b.x);
+                double const minY = std::min(s.m_a.y, s.m_b.y);
+                double const maxY = std::max(s.m_a.y, s.m_b.y);
+                if (clipBox != nullptr && (maxX < clipBox->low.x || minX > clipBox->high.x || maxY < clipBox->low.y || minY > clipBox->high.y))
+                    continue;
+                dst.push_back(IndexedSeg{&s, minX, maxX, minY, maxY});
+                }
+            };
+        bvector<IndexedSeg> filtA, filtB;
+        buildFiltered(setA, filtA);
+        buildFiltered(setB, filtB);
+        if (filtA.empty() || filtB.empty())
+            return true;
+
+        std::sort(filtA.begin(), filtA.end(), [](IndexedSeg const& x, IndexedSeg const& y) {return x.m_minX < y.m_minX;});
+        std::sort(filtB.begin(), filtB.end(), [](IndexedSeg const& x, IndexedSeg const& y) {return x.m_minX < y.m_minX;});
+
+        double const tol = Tolerance::Distance;
+        size_t ops = 0;
+        size_t bStart = 0;
+        for (IndexedSeg const& sa : filtA)
+            {
+            while (bStart < filtB.size() && filtB[bStart].m_maxX + tol < sa.m_minX)
+                ++bStart;
+            for (size_t j = bStart; j < filtB.size(); ++j)
+                {
+                IndexedSeg const& sb = filtB[j];
+                if (sb.m_minX > sa.m_maxX + tol)
+                    break;
+                if (sa.m_maxY + tol < sb.m_minY || sb.m_maxY + tol < sa.m_minY)
+                    continue;
+                if ((++ops & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+                    return false;
+                IntersectSegments2d(*sa.m_seg, *sb.m_seg, outPts, outOv);
+                }
+            }
+        return true;
+        };
+
     // 1. Lines of A inside/on polyB, and lines of B inside/on polyA.
-    if (polyB.IsValid())
+    if (polyB.IsValid() && !linesA.empty())
         {
         for (auto const& l : linesA)
             {
@@ -2997,13 +3167,10 @@ bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, Geo
         CollectLineSegments2d(linesA, segsLA);
         CollectRegionBoundarySegments2d(polyB, segsPB);
         bvector<Seg2d> dummyOverlap;
-        for (Seg2d const& sa : segsLA)
-            {
-            for (Seg2d const& sb : segsPB)
-                IntersectSegments2d(sa, sb, rawPoints, dummyOverlap);
-            }
+        if (!intersectSegmentSets(segsLA, segsPB, nullptr, rawPoints, dummyOverlap))
+            return false;
         }
-    if (polyA.IsValid())
+    if (polyA.IsValid() && !linesB.empty())
         {
         for (auto const& l : linesB)
             {
@@ -3014,11 +3181,8 @@ bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, Geo
         CollectLineSegments2d(linesB, segsLB);
         CollectRegionBoundarySegments2d(polyA, segsPA);
         bvector<Seg2d> dummyOverlap;
-        for (Seg2d const& sb : segsLB)
-            {
-            for (Seg2d const& sa : segsPA)
-                IntersectSegments2d(sa, sb, rawPoints, dummyOverlap);
-            }
+        if (!intersectSegmentSets(segsLB, segsPA, nullptr, rawPoints, dummyOverlap))
+            return false;
         }
 
     // 2. Line-line intersections (overlapping segments + point crossings).
@@ -3028,40 +3192,18 @@ bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, Geo
         bvector<Seg2d> segsA, segsB;
         CollectLineSegments2d(linesA, segsA);
         CollectLineSegments2d(linesB, segsB);
-        ExactWorkBudget budget;
-        if (!budget.Charge(segsA.size() * segsB.size(), "ST_Intersection", err))
+        if (!intersectSegmentSets(segsA, segsB, nullptr, rawPoints, overlapSegs))
             return false;
-        size_t ops = 0;
-        for (Seg2d const& sa : segsA)
-            {
-            for (Seg2d const& sb : segsB)
-                {
-                if ((++ops & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
-                    return false;
-                IntersectSegments2d(sa, sb, rawPoints, overlapSegs);
-                }
-            }
         }
 
     // 3. Polygon-polygon boundary touch (0-area edge or vertex contact not covered by outRegion).
-    if (polyA.IsValid() && polyB.IsValid())
+    if (polysOverlapBox)
         {
         bvector<Seg2d> segsPA, segsPB;
         CollectRegionBoundarySegments2d(polyA, segsPA);
         CollectRegionBoundarySegments2d(polyB, segsPB);
-        if (segsPA.size() * segsPB.size() <= kMaxExactWorkUnits)
-            {
-            size_t ops = 0;
-            for (Seg2d const& sa : segsPA)
-                {
-                for (Seg2d const& sb : segsPB)
-                    {
-                    if ((++ops & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
-                        return false;
-                    IntersectSegments2d(sa, sb, rawPoints, overlapSegs);
-                    }
-                }
-            }
+        if (!intersectSegmentSets(segsPA, segsPB, &polyOverlapBox, rawPoints, overlapSegs))
+            return false;
         }
 
     if (!overlapSegs.empty())
@@ -3152,13 +3294,24 @@ bool OgcDifference2d(PreparedGeometry const& a, PreparedGeometry const& b, Geome
         {
         if (polyB.IsValid())
             {
-            outRegion = CurveVector::AreaDifference(*polyA, *polyB);
-            if (outRegion.IsValid())
+            DRange3d rangeA = DRange3d::NullRange(), rangeB = DRange3d::NullRange();
+            polyA->GetRange(rangeA);
+            polyB->GetRange(rangeB);
+            if (!BoxesOverlapXY(rangeA, rangeB, Tolerance::Distance))
                 {
-                DPoint3d c;
-                double area = 0.0;
-                if (!outRegion->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
-                    outRegion = nullptr;
+                outRegion = polyA;
+                }
+            else
+                {
+                if (!VuBooleanRegions2d(*polyA, *polyB, VuBoolOp::Difference, outRegion, isInterrupted, err))
+                    return false;
+                if (outRegion.IsValid())
+                    {
+                    DPoint3d c;
+                    double area = 0.0;
+                    if (!outRegion->CentroidAreaXY(c, area) || !std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
+                        outRegion = nullptr;
+                    }
                 }
             }
         else
@@ -3495,23 +3648,18 @@ static bool RunVuPlanarWindingUnion(
         err = "ST_Buffer failed to allocate planar union graph.";
         return false;
         }
-    vu_setTol(graph, absTol, 1.0e-10);
+    vu_setTol(graph, absTol, 1.0e-12);
 
     static constexpr VuMask kSingleExteriorMask = VU_RULE_EDGE;
     static constexpr VuMask kLeftMask = VU_BOUNDARY_EDGE;
     static constexpr VuMask kRightMask = VU_BOUNDARY_EDGE | kSingleExteriorMask;
 
-    DRange3d range = DRange3d::NullRange();
     size_t addedEdges = 0;
 
     std::function<void(DPoint3dCR, DPoint3dCR)> addEdge = [&](DPoint3dCR p0, DPoint3dCR p1)
         {
         if (vu_addEdgeXYTol(graph, p0, p1, absTol, kLeftMask, kRightMask) != nullptr)
-            {
-            range.Extend(p0);
-            range.Extend(p1);
             ++addedEdges;
-            }
         };
 
     if (!feedEdges(addEdge))
@@ -3535,7 +3683,6 @@ static bool RunVuPlanarWindingUnion(
     if (vu_emptyGraph(graph))
         return true;
 
-    double const areaTol = std::max(Tolerance::ProjectedArea, DPoint3dOps::AreaToleranceXY(range, absTol));
     VuMask const visitMask = vu_grabMask(graph);
     vu_clearMaskInSet(graph, visitMask);
     VU_SET_LOOP(faceSeed, graph)
@@ -3546,19 +3693,24 @@ static bool RunVuPlanarWindingUnion(
         if (vu_faceLoopSize(faceSeed) < 3 || !vu_getMask(faceSeed, VU_EXTERIOR_EDGE))
             continue;
         double const faceArea = vu_area(faceSeed);
-        if (!std::isfinite(faceArea) || std::fabs(faceArea) <= areaTol)
+        if (!std::isfinite(faceArea) || std::fabs(faceArea) <= Tolerance::ProjectedArea)
             continue;
 
         bvector<DPoint3d> ring;
+        DRange3d faceRange = DRange3d::NullRange();
         VU_REVERSE_FACE_LOOP(node, faceSeed)
             {
             DPoint3d xyz;
             vu_getDPoint3d(&xyz, node);
             xyz.z = 0.0;
+            faceRange.Extend(xyz);
             ring.push_back(xyz);
             }
         END_VU_REVERSE_FACE_LOOP(node, faceSeed)
         if (ring.size() < 3)
+            continue;
+        double const faceAreaTol = std::max(Tolerance::ProjectedArea, DPoint3dOps::AreaToleranceXY(faceRange, absTol));
+        if (std::fabs(faceArea) <= faceAreaTol)
             continue;
         ring.push_back(ring.front());
         if (faceArea < 0.0)
@@ -3718,6 +3870,264 @@ static CurveVectorPtr AssembleRingsToCurveVector2d(
         result->push_back(ICurvePrimitive::CreateChildCurveVector(c));
     return result;
     }
+
+namespace {
+
+static bool VuBooleanRegions2d(
+    CurveVectorCR regionA,
+    CurveVectorCR regionB,
+    VuBoolOp op,
+    CurveVectorPtr& outRegion,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outRegion = nullptr;
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+
+    bvector<OrientedRing2d> ringsA, ringsB;
+    CollectOrientedPolygonRings2d(regionA, ringsA);
+    CollectOrientedPolygonRings2d(regionB, ringsB);
+    if (ringsA.empty())
+        {
+        if (op == VuBoolOp::Union && !ringsB.empty())
+            outRegion = regionB.Clone();
+        return true;
+        }
+    if (ringsB.empty())
+        {
+        if (op != VuBoolOp::Intersection)
+            outRegion = regionA.Clone();
+        return true;
+        }
+
+    DRange3d range = DRange3d::NullRange();
+    auto extendRange = [&](bvector<OrientedRing2d> const& rings)
+        {
+        for (OrientedRing2d const& r : rings)
+            {
+            range.Extend(r.m_range.low.x, r.m_range.low.y, 0.0);
+            range.Extend(r.m_range.high.x, r.m_range.high.y, 0.0);
+            }
+        };
+    extendRange(ringsA);
+    extendRange(ringsB);
+
+    double const maxCoord = std::max(
+        std::max(std::fabs(range.low.x), std::fabs(range.high.x)),
+        std::max(std::fabs(range.low.y), std::fabs(range.high.y)));
+    double const absTol = std::max(1.0e-9, 1.0e-13 * maxCoord);
+
+    BufferVuSetGuard graphGuard(vu_newVuSet(0));
+    VuSetP graph = graphGuard.m_graph;
+    if (graph == nullptr)
+        {
+        err = "Failed to allocate planar boolean graph.";
+        return false;
+        }
+    vu_setTol(graph, absTol, 1.0e-12);
+
+    static constexpr VuMask kExteriorA = VU_RULE_EDGE;
+    static constexpr VuMask kExteriorB = VU_GRID_EDGE;
+
+    size_t addedEdges = 0;
+    auto emitRings = [&](bvector<OrientedRing2d> const& rings, VuMask exteriorMask)
+        {
+        VuMask const leftMask = VU_BOUNDARY_EDGE;
+        VuMask const rightMask = VU_BOUNDARY_EDGE | exteriorMask;
+        for (OrientedRing2d const& r : rings)
+            {
+            size_t const n = r.m_pts.size();
+            for (size_t i = 0; i < n; ++i)
+                {
+                if (vu_addEdgeXYTol(graph, r.m_pts[i], r.m_pts[(i + 1) % n], absTol, leftMask, rightMask) != nullptr)
+                    ++addedEdges;
+                }
+            }
+        };
+
+    emitRings(ringsA, kExteriorA);
+    emitRings(ringsB, kExteriorB);
+    if (addedEdges == 0 || vu_emptyGraph(graph))
+        return true;
+
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+    vu_mergeOrUnionLoops(graph, VUUNION_UNION);
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+    vu_regularizeGraph(graph);
+    if (!CheckInterrupt(isInterrupted, err))
+        return false;
+
+    VuMask const outMaskA = vu_grabMask(graph);
+    VuMask const outMaskB = vu_grabMask(graph);
+    vu_windingFloodFromNegativeAreaFaces(graph, kExteriorA, outMaskA, 1);
+    vu_windingFloodFromNegativeAreaFaces(graph, kExteriorB, outMaskB, 1);
+
+    VU_SET_LOOP(node, graph)
+        {
+        bool const outA = (vu_getMask(node, outMaskA) != 0);
+        bool const outB = (vu_getMask(node, outMaskB) != 0);
+        bool isOut = false;
+        switch (op)
+            {
+            case VuBoolOp::Union:        isOut = outA && outB; break;
+            case VuBoolOp::Intersection: isOut = outA || outB; break;
+            case VuBoolOp::Difference:   isOut = outA || !outB; break;
+            }
+        if (isOut)
+            vu_setMask(node, VU_EXTERIOR_EDGE);
+        else
+            vu_clrMask(node, VU_EXTERIOR_EDGE);
+        }
+    END_VU_SET_LOOP(node, graph)
+
+    vu_returnMask(graph, outMaskB);
+    vu_returnMask(graph, outMaskA);
+    vu_freeEdgesByMaskCount(graph, VU_EXTERIOR_EDGE, true, false, true);
+
+    if (vu_emptyGraph(graph))
+        return true;
+
+    bvector<bvector<DPoint3d>> outerRings, innerRings;
+    VuMask const visitMask = vu_grabMask(graph);
+    vu_clearMaskInSet(graph, visitMask);
+    VU_SET_LOOP(faceSeed, graph)
+        {
+        if (vu_getMask(faceSeed, visitMask))
+            continue;
+        vu_setMaskAroundFace(faceSeed, visitMask);
+        if (vu_faceLoopSize(faceSeed) < 3 || !vu_getMask(faceSeed, VU_EXTERIOR_EDGE))
+            continue;
+        double const faceArea = vu_area(faceSeed);
+        if (!std::isfinite(faceArea) || std::fabs(faceArea) <= Tolerance::ProjectedArea)
+            continue;
+
+        bvector<DPoint3d> ring;
+        DRange3d faceRange = DRange3d::NullRange();
+        VU_REVERSE_FACE_LOOP(node, faceSeed)
+            {
+            DPoint3d xyz;
+            vu_getDPoint3d(&xyz, node);
+            xyz.z = 0.0;
+            faceRange.Extend(xyz);
+            ring.push_back(xyz);
+            }
+        END_VU_REVERSE_FACE_LOOP(node, faceSeed)
+        if (ring.size() < 3)
+            continue;
+        double const faceAreaTol = std::max(Tolerance::ProjectedArea, DPoint3dOps::AreaToleranceXY(faceRange, absTol));
+        if (std::fabs(faceArea) <= faceAreaTol)
+            continue;
+        ring.push_back(ring.front());
+        if (faceArea < 0.0)
+            outerRings.push_back(std::move(ring));
+        else
+            innerRings.push_back(std::move(ring));
+        }
+    END_VU_SET_LOOP(faceSeed, graph)
+    vu_returnMask(graph, visitMask);
+
+    outRegion = AssembleRingsToCurveVector2d(outerRings, innerRings);
+    return true;
+    }
+
+static bool VuUnionPolygonList2d(
+    bvector<CurveVectorPtr> const& polys,
+    CurveVectorPtr& outUnion,
+    InterruptCheck const& isInterrupted,
+    Utf8StringR err)
+    {
+    outUnion = nullptr;
+    if (polys.empty())
+        return true;
+    if (polys.size() == 1)
+        {
+        outUnion = polys[0]->Clone();
+        return true;
+        }
+
+    bvector<OrientedRing2d> allRings;
+    bool anyHoles = false;
+    DRange3d range = DRange3d::NullRange();
+    for (CurveVectorPtr const& p : polys)
+        {
+        if (!p.IsValid())
+            continue;
+        size_t const start = allRings.size();
+        CollectOrientedPolygonRings2d(*p, allRings);
+        for (size_t i = start; i < allRings.size(); ++i)
+            {
+            if (allRings[i].m_isHole)
+                anyHoles = true;
+            range.Extend(allRings[i].m_range.low.x, allRings[i].m_range.low.y, 0.0);
+            range.Extend(allRings[i].m_range.high.x, allRings[i].m_range.high.y, 0.0);
+            }
+        }
+    if (allRings.empty())
+        return true;
+
+    // When no polygon has holes, a single-pass VuSet winding union is exact and O(N log N).
+    if (!anyHoles)
+        {
+        double const maxCoord = std::max(
+            std::max(std::fabs(range.low.x), std::fabs(range.high.x)),
+            std::max(std::fabs(range.low.y), std::fabs(range.high.y)));
+        double const absTol = std::max(1.0e-9, 1.0e-13 * maxCoord);
+        bvector<bvector<DPoint3d>> outerRings, innerRings;
+        auto feed = [&](std::function<void(DPoint3dCR, DPoint3dCR)> const& addEdge) -> bool
+            {
+            for (OrientedRing2d const& r : allRings)
+                {
+                if (!CheckInterrupt(isInterrupted, err))
+                    return false;
+                size_t const n = r.m_pts.size();
+                for (size_t i = 0; i < n; ++i)
+                    addEdge(r.m_pts[i], r.m_pts[(i + 1) % n]);
+                }
+            return true;
+            };
+        if (!RunVuPlanarWindingUnion(feed, absTol, outerRings, innerRings, isInterrupted, err))
+            return false;
+        outUnion = AssembleRingsToCurveVector2d(outerRings, innerRings);
+        return true;
+        }
+
+    // With holes, reduce pairwise in a balanced tree using 2-mask VuBooleanRegions2d
+    // so holes covered by another polygon with a coincident outer boundary are filled accurately.
+    bvector<CurveVectorPtr> current;
+    current.reserve(polys.size());
+    for (CurveVectorPtr const& p : polys)
+        {
+        if (p.IsValid())
+            current.push_back(p);
+        }
+    while (current.size() > 1)
+        {
+        bvector<CurveVectorPtr> next;
+        next.reserve((current.size() + 1) / 2);
+        for (size_t i = 0; i < current.size(); i += 2)
+            {
+            if (i + 1 == current.size())
+                {
+                next.push_back(current[i]);
+                continue;
+                }
+            CurveVectorPtr merged;
+            if (!VuBooleanRegions2d(*current[i], *current[i + 1], VuBoolOp::Union, merged, isInterrupted, err))
+                return false;
+            if (merged.IsValid())
+                next.push_back(std::move(merged));
+            }
+        current = std::move(next);
+        }
+    if (!current.empty())
+        outUnion = current[0]->Clone();
+    return true;
+    }
+
+} // anonymous namespace
 
 static void EmitClosedLoopToVu(
     bvector<DPoint3d> const& openRing,

@@ -213,6 +213,7 @@ void GeometryStreamCursorReader::Reset()
     m_partStmt.Finalize();
     m_partBBoxStmt.Finalize();
     m_geometryPartClassId.Invalidate();
+    m_geometryPartClassIds.clear();
     m_modelIndexProbe.Finalize();
     m_categoryIndexProbe.Finalize();
     m_nonIndexedByModelStmt.Finalize();
@@ -604,6 +605,30 @@ bool GeometryStreamCursorReader::EnsurePartStmt(Utf8StringR err)
     m_geometryPartClassId = clsStmt.GetValueId<ECClassId>(0);
     }
 
+    m_geometryPartClassIds.clear();
+    m_geometryPartClassIds.insert(m_geometryPartClassId.GetValue());
+    {
+    BeSQLite::Statement hierStmt;
+    DbResult rc = hierStmt.Prepare(m_db, "SELECT ClassId FROM ec_cache_ClassHierarchy WHERE BaseClassId = ?");
+    if (rc != BE_SQLITE_OK)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while resolving BisCore.GeometryPart subclasses."
+            : "Failed to prepare BisCore.GeometryPart subclass query.";
+        return false;
+        }
+    hierStmt.BindId(1, m_geometryPartClassId);
+    while ((rc = hierStmt.Step()) == BE_SQLITE_ROW)
+        m_geometryPartClassIds.insert(hierStmt.GetValueUInt64(0));
+    if (rc != BE_SQLITE_DONE)
+        {
+        err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
+            ? "Geometry query interrupted while reading BisCore.GeometryPart subclasses."
+            : "Database error reading BisCore.GeometryPart subclasses.";
+        return false;
+        }
+    }
+
     static Utf8CP const kAccessStrings[7] = {
         "GeometryStream",
         "BBoxLow.X", "BBoxLow.Y", "BBoxLow.Z",
@@ -716,13 +741,13 @@ bool GeometryStreamCursorReader::EnsurePartStmt(Utf8StringR err)
         }
 
     Utf8String sql;
-    sql.Sprintf("SELECT %s, %s, %s, %s, %s, %s, %s FROM bis_Element e",
+    sql.Sprintf("SELECT %s, %s, %s, %s, %s, %s, %s, e.ECClassId FROM bis_Element e",
         selectExprs[0].c_str(),
         selectExprs[1].c_str(), selectExprs[2].c_str(), selectExprs[3].c_str(),
         selectExprs[4].c_str(), selectExprs[5].c_str(), selectExprs[6].c_str());
     for (ExtraJoinTable const& jt : extraTables)
         sql.append(Utf8PrintfString(" LEFT JOIN [%s] %s ON %s.[%s] = e.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str()));
-    sql.append(" WHERE e.Id = ? AND e.ECClassId IN (SELECT ClassId FROM ec_cache_ClassHierarchy WHERE BaseClassId = ?)");
+    sql.append(" WHERE e.Id = ?");
 
     DbResult rc = m_partStmt.Prepare(m_db, sql.c_str());
     if (rc != BE_SQLITE_OK)
@@ -734,7 +759,7 @@ bool GeometryStreamCursorReader::EnsurePartStmt(Utf8StringR err)
         }
 
     Utf8String bboxSql;
-    bboxSql.Sprintf("SELECT %s, %s, %s, %s, %s, %s FROM bis_Element e",
+    bboxSql.Sprintf("SELECT %s, %s, %s, %s, %s, %s, e.ECClassId FROM bis_Element e",
         selectExprs[1].c_str(), selectExprs[2].c_str(), selectExprs[3].c_str(),
         selectExprs[4].c_str(), selectExprs[5].c_str(), selectExprs[6].c_str());
     for (ExtraJoinTable const& jt : extraTables)
@@ -742,7 +767,7 @@ bool GeometryStreamCursorReader::EnsurePartStmt(Utf8StringR err)
         if (jt.m_usedForBBox)
             bboxSql.append(Utf8PrintfString(" LEFT JOIN [%s] %s ON %s.[%s] = e.Id", jt.m_tableName.c_str(), jt.m_alias.c_str(), jt.m_alias.c_str(), jt.m_pkColumn.c_str()));
         }
-    bboxSql.append(" WHERE e.Id = ? AND e.ECClassId IN (SELECT ClassId FROM ec_cache_ClassHierarchy WHERE BaseClassId = ?)");
+    bboxSql.append(" WHERE e.Id = ?");
 
     rc = m_partBBoxStmt.Prepare(m_db, bboxSql.c_str());
     if (rc != BE_SQLITE_OK)
@@ -788,7 +813,6 @@ bool GeometryStreamCursorReader::ReadPartLocalBBox(
     m_partBBoxStmt.Reset();
     m_partBBoxStmt.ClearBindings();
     m_partBBoxStmt.BindId(1, partId);
-    m_partBBoxStmt.BindId(2, m_geometryPartClassId);
     DbResult rc = m_partBBoxStmt.Step();
     if (rc == BE_SQLITE_DONE)
         {
@@ -807,6 +831,15 @@ bool GeometryStreamCursorReader::ReadPartLocalBBox(
         return false;
         }
 
+    uint64_t const rowClassId = m_partBBoxStmt.GetValueUInt64(6);
+    if (m_geometryPartClassIds.find(rowClassId) == m_geometryPartClassIds.end())
+        {
+        m_partBBoxStmt.Reset();
+        m_partBBoxStmt.ClearBindings();
+        err.Sprintf("Referenced GeometryPart 0x%" PRIx64 " does not exist.", partKey);
+        return false;
+        }
+
     if (!m_partBBoxStmt.IsColumnNull(0) && !m_partBBoxStmt.IsColumnNull(1) && !m_partBBoxStmt.IsColumnNull(2)
         && !m_partBBoxStmt.IsColumnNull(3) && !m_partBBoxStmt.IsColumnNull(4) && !m_partBBoxStmt.IsColumnNull(5))
         {
@@ -818,7 +851,7 @@ bool GeometryStreamCursorReader::ReadPartLocalBBox(
     m_partBBoxStmt.Reset();
     m_partBBoxStmt.ClearBindings();
 
-    static constexpr size_t kMaxPartBBoxCacheEntries = 65536u;
+    static constexpr size_t kMaxPartBBoxCacheEntries = 262144u;
     if (m_partBBoxCache.size() >= kMaxPartBBoxCacheEntries)
         m_partBBoxCache.clear();
     m_partBBoxCache.emplace(partKey, CachedPartBBox{outHasBox, outLocalBox});
@@ -983,10 +1016,21 @@ GeometryStreamEntryIterator::GeometryStreamEntryIterator(GeometryStreamCR stream
         m_params.SetSubCategoryId(DgnSubCategoryId());
     }
 
+bool SpatialRangeFilter::Prunes(DRange3dCR worldBox) const
+    {
+    if (worldBox.IsNull() || m_queryBox.IsNull())
+        return false;
+    if (m_corridorPts != nullptr)
+        return BoxDistance3d(m_queryBox, worldBox) > m_maxDistance
+            || !CorridorSegmentsIntersectAabb(*m_corridorPts, m_queryBox, m_maxDistance, worldBox);
+    double const dist = m_is2d ? BoxDistance2d(m_queryBox, worldBox) : BoxDistance3d(m_queryBox, worldBox);
+    return dist > m_maxDistance;
+    }
+
 DbResult GeometryStreamEntryIterator::Next(
     GeometryEntry& entry, DgnGeometryPartId& partId, InterruptCheck const& isInterrupted, Utf8StringR err,
     EntryFilter const& filter, TransformCR baseTransform, bool is2d, bool deferPayloadSerialization,
-    SpatialRangeFilter const* rangeFilter)
+    SpatialRangeFilter const* rangeFilter, bool needEntryPath)
     {
     GeometryStreamIO::Reader reader(nullptr);
     DRange3d currentSubRange = DRange3d::NullRange();
@@ -994,8 +1038,7 @@ DbResult GeometryStreamEntryIterator::Next(
 
     auto isPrunedByFilter = [&](DRange3dCR worldBox) -> bool
         {
-        return rangeFilter != nullptr && !worldBox.IsNull() && !rangeFilter->m_queryBox.IsNull()
-            && BoxDistance3d(rangeFilter->m_queryBox, worldBox) > rangeFilter->m_maxDistance;
+        return rangeFilter != nullptr && rangeFilter->Prunes(worldBox);
         };
 
     while (m_next != m_ops.end())
@@ -1056,7 +1099,8 @@ DbResult GeometryStreamEntryIterator::Next(
         entry.m_subCategoryId = subCatId;
         entry.m_geometryClass = geomClass;
         entry.m_hasExplicitGeometryClass = m_hasExplicitGeometryClass;
-        entry.m_entryPath.Sprintf("%zu", index);
+        if (needEntryPath)
+            entry.m_entryPath.Sprintf("%zu", index);
 
         switch (egOp.m_opCode)
             {
@@ -1123,6 +1167,20 @@ DbResult GeometryStreamEntryIterator::Next(
                         break;
                     }
 
+                // Prune before in-place vertex transforms when a rangeFilter is active and no SubGraphicRange existed.
+                if (rangeFilter != nullptr && !entry.m_hasSubRange && igeom.IsValid())
+                    {
+                    DRange3d localPrimRange = DRange3d::NullRange();
+                    DRange3d worldPrimBox = DRange3d::NullRange();
+                    if (igeom->TryGetRange(localPrimRange) && TransformRange3d(baseTransform, localPrimRange, worldPrimBox))
+                        {
+                        if (is2d)
+                            worldPrimBox.low.z = worldPrimBox.high.z = 0.0;
+                        if (isPrunedByFilter(worldPrimBox))
+                            continue;
+                        }
+                    }
+
                 if (!ClassifyAndPackIGeometry(igeom, baseTransform, is2d, deferPayloadSerialization, entry, err))
                     return BE_SQLITE_ERROR;
                 if (entry.m_hasSubRange && isPrunedByFilter(entry.m_subRange))
@@ -1144,7 +1202,7 @@ bool GeometryStreamCursorReader::DecodeElementStream(
     GeometryEntry entry;
     DgnGeometryPartId partId;
     DbResult rc;
-    while (BE_SQLITE_ROW == (rc = entries.Next(entry, partId, isInterrupted, err, {}, baseTransform, is2d, deferPayloadSerialization, rangeFilter)))
+    while (BE_SQLITE_ROW == (rc = entries.Next(entry, partId, isInterrupted, err, {}, baseTransform, is2d, deferPayloadSerialization, rangeFilter, false)))
         {
         if (entry.m_kind == EntryKind::PartInstance)
             {
@@ -1161,9 +1219,13 @@ bool GeometryStreamCursorReader::DecodeElementStream(
                 else if (!ReadPartLocalBBox(partId, localBox, hasBox, err))
                     return false;
                 DRange3d worldBox;
-                if (hasBox && TransformRange3d(entry.m_transform, localBox, worldBox) && !rangeFilter->m_queryBox.IsNull()
-                    && BoxDistance3d(rangeFilter->m_queryBox, worldBox) > rangeFilter->m_maxDistance)
-                    continue;
+                if (hasBox && TransformRange3d(entry.m_transform, localBox, worldBox))
+                    {
+                    if (is2d)
+                        worldBox.low.z = worldBox.high.z = 0.0;
+                    if (rangeFilter->Prunes(worldBox))
+                        continue;
+                    }
                 }
 
             if (it != partIndexById.end())
@@ -1233,7 +1295,6 @@ bool GeometryStreamCursorReader::OpenPart(DgnGeometryPartId partId, GeometryPart
     m_partStmt.Reset();
     m_partStmt.ClearBindings();
     m_partStmt.BindId(1, partId);
-    m_partStmt.BindId(2, m_geometryPartClassId);
     DbResult rc = m_partStmt.Step();
     if (rc == BE_SQLITE_DONE)
         {
@@ -1249,6 +1310,15 @@ bool GeometryStreamCursorReader::OpenPart(DgnGeometryPartId partId, GeometryPart
         err = (rc == BE_SQLITE_INTERRUPT || m_db.IsInterrupted())
             ? "Geometry query interrupted while reading GeometryPart."
             : "Database error reading GeometryPart.";
+        return false;
+        }
+
+    uint64_t const rowClassId = m_partStmt.GetValueUInt64(7);
+    if (m_geometryPartClassIds.find(rowClassId) == m_geometryPartClassIds.end())
+        {
+        m_partStmt.Reset();
+        m_partStmt.ClearBindings();
+        err.Sprintf("Referenced GeometryPart 0x%" PRIx64 " does not exist.", partId.GetValue());
         return false;
         }
 
@@ -1304,7 +1374,7 @@ DbResult GeometryStreamCursorReader::NextPartEntry(GeometryPartCursor& cursor, G
     GeometryEntry child;
     DgnGeometryPartId nestedId;
     DbResult const rc = cursor.m_decoder->Next(child, nestedId, isInterrupted, err, {}, Transform::FromIdentity(),
-        false, mode != PartReadMode::Serialized);
+        false, mode != PartReadMode::Serialized, nullptr, mode == PartReadMode::Stream);
     if (rc == BE_SQLITE_ROW)
         {
         if (child.m_kind == EntryKind::PartInstance)
@@ -1432,10 +1502,13 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
     Utf8StringR err,
     SpatialRangeFilter const* rangeFilter,
     bool* outDeferredByBudget,
-    bool deferPayloadSerialization)
+    bool deferPayloadSerialization,
+    bool* outSoftDeferred)
     {
     if (outDeferredByBudget != nullptr)
         *outDeferredByBudget = false;
+    if (outSoftDeferred != nullptr)
+        *outSoftDeferred = false;
 
     outValue = GeometryQueryValue();
     outValue.m_frame = meta.m_frame;
@@ -1454,6 +1527,15 @@ bool GeometryStreamCursorReader::ReadElementGeometryValue(
         {
         outValue.RecomputeFlagsAndBBox();
         return true;
+        }
+
+    // Soft-defer large streams (>16 KB) when the caller has not yet established a spatial distance
+    // cutoff, so cheaper nearby elements establish a tight top-k bound first and this element can
+    // either be skipped entirely or decoded with spatial part/primitive pruning.
+    if (rangeFilter == nullptr && outSoftDeferred != nullptr && stream.GetSize() > 16384u)
+        {
+        *outSoftDeferred = true;
+        return false;
         }
 
     // Fast opcode pre-check before touching SQLite for huge elements when no spatial cutoff exists yet:

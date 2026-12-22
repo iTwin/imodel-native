@@ -154,13 +154,56 @@ bool HasTransverseIntersectionSegment(bvector<DSegment3dSizeSize> const& segs, D
 //=======================================================================================
 // Closed Mesh Ray-Parity Point-In-Solid Test (multi-ray majority vote avoids edge grazing)
 //=======================================================================================
+static bool TryRayTriangleIntersectUnbounded(
+    DPoint3dCR orig,
+    DVec3dCR dir,
+    DPoint3dCR v0,
+    DPoint3dCR v1,
+    DPoint3dCR v2,
+    double dirMagSq,
+    double& outT)
+    {
+    DVec3d const e1 = DVec3d::FromStartEnd(v0, v1);
+    DVec3d const e2 = DVec3d::FromStartEnd(v0, v2);
+    DVec3d const h = DVec3d::FromCrossProduct(dir, e2);
+    double const a = e1.DotProduct(h);
+    double const e1Sq = e1.MagnitudeSquared();
+    double const e2Sq = e2.MagnitudeSquared();
+    if (a * a <= 1e-24 * dirMagSq * e1Sq * e2Sq)
+        return false;
+    double const f = 1.0 / a;
+    DVec3d const s = DVec3d::FromStartEnd(v0, orig);
+    double const u = f * s.DotProduct(h);
+    if (u < -1e-9 || u > 1.0 + 1e-9)
+        return false;
+    DVec3d const q = DVec3d::FromCrossProduct(s, e1);
+    double const v = f * dir.DotProduct(q);
+    if (v < -1e-9 || u + v > 1.0 + 1e-9)
+        return false;
+    outT = f * e2.DotProduct(q);
+    return std::isfinite(outT);
+    }
+
+static size_t CountUniqueSortedHits(bvector<double>& hits)
+    {
+    std::sort(hits.begin(), hits.end());
+    size_t uniqueHits = 0;
+    for (size_t i = 0; i < hits.size(); ++i)
+        {
+        if (i == 0 || (hits[i] - hits[i - 1]) > Tolerance::RayHit)
+            ++uniqueHits;
+        }
+    return uniqueHits;
+    }
+
 bool IsPointStrictlyInsideClosedMesh(
     DPoint3dCR pt,
     PolyfaceQueryCR mesh,
     PolyfaceIndexedHeapRangeTree* tree,
     bool& outInside,
     InterruptCheck const& isInterrupted,
-    Utf8StringR err)
+    Utf8StringR err,
+    bool requireBidirectional)
     {
     outInside = false;
     DRange3d range = mesh.PointRange();
@@ -169,18 +212,171 @@ bool IsPointStrictlyInsideClosedMesh(
 
     // 3 nearly-axis-aligned irrational-slope ray directions:
     // - Nonzero incommensurate transverse components avoid grazing axis-aligned edges and vertices.
-    // - Tight ray bounding tubes prune O(F) facet scans down to O(log F) via PolyfaceIndexedHeapRangeTree.
+    // - Tight ray bounding tubes prune O(F) facet scans down to O(log F) via PolyfaceIndexedHeapRangeTree
+    //   and reject >99.9% of triangles with 4 float compares on direct indexed-triangle scans.
     static DVec3d const kRays[3] = {
         DVec3d::From(1.0, 1.3719283e-5, 2.9182736e-5),
         DVec3d::From(2.3194817e-5, 1.0, -1.7382914e-5),
         DVec3d::From(-1.9728391e-5, 2.7182818e-5, 1.0)
     };
+    static double const kRayMagSq[3] = {
+        kRays[0].MagnitudeSquared(),
+        kRays[1].MagnitudeSquared(),
+        kRays[2].MagnitudeSquared()
+    };
+
+    double const maxRayDist = range.low.Distance(range.high) + 1.0;
+
+    // Single-pass direct indexed-triangle fast path when no range tree is built.
+    // Avoids 3 full PolyfaceVisitor passes and per-face copies on large terrain/site meshes.
+    if (tree == nullptr
+        && mesh.GetMeshStyle() == MESH_ELM_STYLE_INDEXED_FACE_LOOPS
+        && mesh.GetPointCP() != nullptr
+        && mesh.GetPointIndexCP() != nullptr)
+        {
+        uint32_t const numPerFace = mesh.GetNumPerFace();
+        if (numPerFace == 3 || numPerFace == 0)
+            {
+            DPoint3dCP const pts = mesh.GetPointCP();
+            size_t const nPts = mesh.GetPointCount();
+            int32_t const* const idx = mesh.GetPointIndexCP();
+            size_t const nIdx = mesh.GetPointIndexCount();
+            double const tubeMargin = 4e-5 * maxRayDist + 1e-4;
+            double const xLo = pt.x - tubeMargin, xHi = pt.x + tubeMargin;
+            double const yLo = pt.y - tubeMargin, yHi = pt.y + tubeMargin;
+            double const zLo = pt.z - tubeMargin, zHi = pt.z + tubeMargin;
+
+            bvector<double> fwdHits[3];
+            bvector<double> bwdHits[3];
+            bool allTriangles = true;
+
+            auto testTriangle = [&](DPoint3dCR p0, DPoint3dCR p1, DPoint3dCR p2)
+                {
+                double const minX = std::min({p0.x, p1.x, p2.x});
+                double const maxX = std::max({p0.x, p1.x, p2.x});
+                double const minY = std::min({p0.y, p1.y, p2.y});
+                double const maxY = std::max({p0.y, p1.y, p2.y});
+                double const minZ = std::min({p0.z, p1.z, p2.z});
+                double const maxZ = std::max({p0.z, p1.z, p2.z});
+
+                // Ray 0 (~+X)
+                if (minY <= yHi && maxY >= yLo && minZ <= zHi && maxZ >= zLo
+                    && (requireBidirectional || maxX >= pt.x - Tolerance::Distance))
+                    {
+                    double t = 0.0;
+                    if (TryRayTriangleIntersectUnbounded(pt, kRays[0], p0, p1, p2, kRayMagSq[0], t))
+                        {
+                        if (t > Tolerance::Distance)
+                            fwdHits[0].push_back(t);
+                        else if (requireBidirectional && t < -Tolerance::Distance)
+                            bwdHits[0].push_back(-t);
+                        }
+                    }
+                // Ray 1 (~+Y)
+                if (minX <= xHi && maxX >= xLo && minZ <= zHi && maxZ >= zLo
+                    && (requireBidirectional || maxY >= pt.y - Tolerance::Distance))
+                    {
+                    double t = 0.0;
+                    if (TryRayTriangleIntersectUnbounded(pt, kRays[1], p0, p1, p2, kRayMagSq[1], t))
+                        {
+                        if (t > Tolerance::Distance)
+                            fwdHits[1].push_back(t);
+                        else if (requireBidirectional && t < -Tolerance::Distance)
+                            bwdHits[1].push_back(-t);
+                        }
+                    }
+                // Ray 2 (~+Z)
+                if (minX <= xHi && maxX >= xLo && minY <= yHi && maxY >= yLo
+                    && (requireBidirectional || maxZ >= pt.z - Tolerance::Distance))
+                    {
+                    double t = 0.0;
+                    if (TryRayTriangleIntersectUnbounded(pt, kRays[2], p0, p1, p2, kRayMagSq[2], t))
+                        {
+                        if (t > Tolerance::Distance)
+                            fwdHits[2].push_back(t);
+                        else if (requireBidirectional && t < -Tolerance::Distance)
+                            bwdHits[2].push_back(-t);
+                        }
+                    }
+                };
+
+            size_t faceOps = 0;
+            if (numPerFace == 3)
+                {
+                for (size_t i = 0; i + 2 < nIdx; i += 3)
+                    {
+                    if ((++faceOps & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+                        return false;
+                    int32_t const i0 = std::abs(idx[i]) - 1;
+                    int32_t const i1 = std::abs(idx[i + 1]) - 1;
+                    int32_t const i2 = std::abs(idx[i + 2]) - 1;
+                    if (i0 < 0 || i1 < 0 || i2 < 0
+                        || static_cast<size_t>(i0) >= nPts
+                        || static_cast<size_t>(i1) >= nPts
+                        || static_cast<size_t>(i2) >= nPts)
+                        continue;
+                    testTriangle(pts[i0], pts[i1], pts[i2]);
+                    }
+                }
+            else
+                {
+                size_t i = 0;
+                while (i < nIdx)
+                    {
+                    while (i < nIdx && idx[i] == 0)
+                        ++i;
+                    size_t const start = i;
+                    while (i < nIdx && idx[i] != 0)
+                        ++i;
+                    size_t const faceLen = i - start;
+                    if (faceLen < 3)
+                        continue;
+                    if (faceLen != 3)
+                        {
+                        allTriangles = false;
+                        break;
+                        }
+                    if ((++faceOps & 0x3ffu) == 0 && !CheckInterrupt(isInterrupted, err))
+                        return false;
+                    int32_t const i0 = std::abs(idx[start]) - 1;
+                    int32_t const i1 = std::abs(idx[start + 1]) - 1;
+                    int32_t const i2 = std::abs(idx[start + 2]) - 1;
+                    if (i0 < 0 || i1 < 0 || i2 < 0
+                        || static_cast<size_t>(i0) >= nPts
+                        || static_cast<size_t>(i1) >= nPts
+                        || static_cast<size_t>(i2) >= nPts)
+                        continue;
+                    testTriangle(pts[i0], pts[i1], pts[i2]);
+                    }
+                }
+
+            if (allTriangles)
+                {
+                int insideVotes = 0;
+                for (int r = 0; r < 3; ++r)
+                    {
+                    size_t const fwdUnique = CountUniqueSortedHits(fwdHits[r]);
+                    if (requireBidirectional)
+                        {
+                        size_t const bwdUnique = CountUniqueSortedHits(bwdHits[r]);
+                        if ((fwdUnique & 1u) != 0u && (bwdUnique & 1u) != 0u)
+                            ++insideVotes;
+                        }
+                    else if ((fwdUnique & 1u) != 0u)
+                        {
+                        ++insideVotes;
+                        }
+                    }
+                outInside = (insideVotes >= 2);
+                return true;
+                }
+            }
+        }
 
     PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(mesh, false);
     if (!visitor.IsValid())
         return true;
 
-    double const maxRayDist = range.low.Distance(range.high) + 1.0;
     bvector<size_t> candidateFacets;
     int insideVotes = 0;
     for (int r = 0; r < 3; ++r)
@@ -188,13 +384,17 @@ bool IsPointStrictlyInsideClosedMesh(
         if (!CheckInterrupt(isInterrupted, err))
             return false;
         DRay3d const ray = DRay3d::FromOriginAndVector(pt, kRays[r]);
-        bvector<double> hitParams;
+        bvector<double> fwdParams;
+        bvector<double> bwdParams;
         FacetLocationDetail detail;
         size_t hitOps = 0;
         if (tree != nullptr)
             {
             DPoint3d const rayEnd = DPoint3d::FromSumOf(pt, kRays[r], maxRayDist);
-            DRange3d const rayBox = DRange3d::From(pt, rayEnd);
+            DPoint3d const rayStart = requireBidirectional
+                ? DPoint3d::FromSumOf(pt, kRays[r], -maxRayDist)
+                : pt;
+            DRange3d const rayBox = DRange3d::From(rayStart, rayEnd);
             candidateFacets.clear();
             tree->CollectInRange(candidateFacets, rayBox, Tolerance::Distance);
             for (size_t readIdx : candidateFacets)
@@ -202,10 +402,12 @@ bool IsPointStrictlyInsideClosedMesh(
                 if ((++hitOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
                     return false;
                 if (visitor->MoveToFacetByReadIndex(readIdx)
-                    && visitor->TryDRay3dIntersectionToFacetLocationDetail(ray, detail)
-                    && detail.a > Tolerance::Distance)
+                    && visitor->TryDRay3dIntersectionToFacetLocationDetail(ray, detail))
                     {
-                    hitParams.push_back(detail.a);
+                    if (detail.a > Tolerance::Distance)
+                        fwdParams.push_back(detail.a);
+                    else if (requireBidirectional && detail.a < -Tolerance::Distance)
+                        bwdParams.push_back(-detail.a);
                     }
                 }
             }
@@ -217,19 +419,23 @@ bool IsPointStrictlyInsideClosedMesh(
                 if ((++hitOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
                     return false;
                 if (detail.a > Tolerance::Distance)
-                    hitParams.push_back(detail.a);
+                    fwdParams.push_back(detail.a);
+                else if (requireBidirectional && detail.a < -Tolerance::Distance)
+                    bwdParams.push_back(-detail.a);
                 }
             }
         // Deduplicate nearly identical hit parameters caused by shared triangle edges.
-        std::sort(hitParams.begin(), hitParams.end());
-        size_t uniqueHits = 0;
-        for (size_t i = 0; i < hitParams.size(); ++i)
+        size_t const fwdUnique = CountUniqueSortedHits(fwdParams);
+        if (requireBidirectional)
             {
-            if (i == 0 || (hitParams[i] - hitParams[i - 1]) > Tolerance::RayHit)
-                ++uniqueHits;
+            size_t const bwdUnique = CountUniqueSortedHits(bwdParams);
+            if ((fwdUnique & 1u) != 0u && (bwdUnique & 1u) != 0u)
+                ++insideVotes;
             }
-        if ((uniqueHits & 1u) != 0u)
+        else if ((fwdUnique & 1u) != 0u)
+            {
             ++insideVotes;
+            }
         }
     outInside = (insideVotes >= 2);
     return true;
