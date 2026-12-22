@@ -310,9 +310,8 @@ static bool ComputeSolidPairDistance(
     double localCutoff = 0.0; // 0.0 means unbounded search
     if (maxCutoffOrNeg >= 0.0)
         {
-        localCutoff = (maxCutoffOrNeg / distScale) + Tolerance::Distance;
-        if (localCutoff <= 0.0)
-            localCutoff = Tolerance::Distance;
+        // SearchClosestApproach tests d < cutoff, whereas DWithin includes the tolerance boundary.
+        localCutoff = std::nextafter((maxCutoffOrNeg + Tolerance::Distance) / distScale, DBL_MAX);
         }
 
     DSegment3d closestSeg;

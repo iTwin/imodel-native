@@ -141,6 +141,7 @@ bool EvaluateConvexPair(PreparedGeometry const&, PreparedGeometry const&, Convex
 // --- Explicit-Tolerance Mixed-Geometry 3D Distance (for GeomVLib.Nearest3d with chordTolerance) ---
 
 struct General3dGeometrySet;
+struct GeometryStreamCursorReader;
 using General3dGeometrySetPtr = std::shared_ptr<General3dGeometrySet>;
 
 bool PrepareGeneral3dGeometry(
@@ -149,7 +150,9 @@ bool PrepareGeneral3dGeometry(
     General3dGeometrySetPtr& outSet,
     bool& outHasAnyMath,
     InterruptCheck const& isInterrupted,
-    Utf8StringR err);
+    Utf8StringR err,
+    GeometryStreamCursorReader* reader = nullptr,
+    DgnElementId elementId = DgnElementId());
 
 bool ComputeGeneral3dDistance(
     General3dGeometrySet const& a,

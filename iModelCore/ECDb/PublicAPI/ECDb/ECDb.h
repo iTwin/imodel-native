@@ -154,8 +154,15 @@ struct ECSqlConfig {
     };
     struct SqlNameSet {
         private:
+            friend struct ECSqlConfig;
             mutable std::mutex m_mutex;
             std::unordered_set<std::string> m_names;
+            // A secondary's extension hooks may also register gates specific to that connection.
+            std::unordered_set<std::string> m_primaryNames;
+            void SyncPrimaryNames(SqlNameSet const& primary) {
+                std::scoped_lock lock(m_mutex, primary.m_mutex);
+                m_primaryNames = primary.m_names;
+            }
             std::atomic<uint64_t>* m_generation = nullptr;
             void BumpGeneration() {
                 if (m_generation != nullptr)
@@ -185,9 +192,10 @@ struct ECSqlConfig {
             }
             bool Exists(Utf8StringCR name) const {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_names.empty())
+                if (m_names.empty() && m_primaryNames.empty())
                     return false;
-                return m_names.find(NormalizeLowerAscii(name)) != m_names.end();
+                auto key = NormalizeLowerAscii(name);
+                return m_names.find(key) != m_names.end() || m_primaryNames.find(key) != m_primaryNames.end();
             }
             void Clear() {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -257,6 +265,8 @@ struct ECSqlConfig {
             if (this == &src)
                 return;
             SetExperimentalFeaturesEnabled(src.GetExperimentalFeaturesEnabled());
+            m_experimentalFunctions.SyncPrimaryNames(src.m_experimentalFunctions);
+            m_experimentalVirtualSchemas.SyncPrimaryNames(src.m_experimentalVirtualSchemas);
             SetPurgeUnusedColumns(src.GetPurgeUnusedColumns());
             m_disabledFunctions.ReplaceAll(src.m_disabledFunctions.GetSnapshot());
             std::unordered_map<OptimizationOptions, bool> optSnapshot;

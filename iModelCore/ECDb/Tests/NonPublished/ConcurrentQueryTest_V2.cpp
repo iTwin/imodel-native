@@ -3414,17 +3414,16 @@ TEST_F(ConcurrentQueryFixture, PrimaryConnectionRequestRunsOnCallerThread) {
 //+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(ConcurrentQueryFixture, CancelAfterCompletionIsSafe) {
     ASSERT_EQ(DbResult::BE_SQLITE_OK, SetupECDb("cancel_after_complete.ecdb"));
+    std::optional<QueryResponse::Future> future;
     ConcurrentQueryMgr::WithInstance(m_ecdb, [&](auto& mgr) {
-        auto future = mgr.Enqueue(ECSqlRequest::MakeRequest("WITH cnt(x) AS (VALUES(1)) SELECT x FROM cnt"));
-        auto r = future.Get(); // block until the request completes
-        ASSERT_EQ(r->GetStatus(), QueryResponse::Status::Done);
-        // Give the worker thread time to run ClearRequest() (which destroys the RunnableRequest)
-        // before we cancel, so this actually exercises the post-destruction path. The cancel
-        // callback captures the request id and queue pointer by value -- never the request -- so
-        // CancelRequest(id) stays a safe no-op once the request has left the queue.
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        future.Cancel();
+        future.emplace(mgr.Enqueue(ECSqlRequest::MakeRequest("WITH cnt(x) AS (VALUES(1)) SELECT x FROM cnt")));
+        future->Wait();
+        future->Cancel();
     });
+    ConcurrentQueryMgr::Shutdown(m_ecdb);
+    future->Cancel();
+    ASSERT_EQ(QueryResponse::Status::Done, future->Get()->GetStatus());
+    future->Cancel();
 }
 
 //---------------------------------------------------------------------------------------
@@ -3674,6 +3673,28 @@ TEST_F(ConcurrentQueryFixture, ExtensionHooks_LifecycleAndDeduplication) {
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(ConcurrentQueryFixture, WorkerContextFailureReturnsError) {
+    ASSERT_EQ(BE_SQLITE_OK, SetupECDb("cq_context_failure.ecdb"));
+    ConfigRestorer restoreConfig;
+    auto config = ConcurrentQueryMgr::Config::Get();
+    config.SetWorkerThreadCount(1);
+    ConcurrentQueryMgr::Config::Reset(config);
+    ConcurrentQueryMgr::ExtensionHooks hooks;
+    hooks.m_createWorkerContext = []() -> std::shared_ptr<void> {
+        throw std::runtime_error("context unavailable");
+    };
+    ConcurrentQueryMgr::RegisterExtensionHooks(m_ecdb, std::move(hooks));
+    ConcurrentQueryMgr::WithInstance(m_ecdb, [&](ConcurrentQueryMgr& mgr) {
+        auto result = mgr.Enqueue(ECSqlRequest::MakeRequest("SELECT 1")).Get();
+        ASSERT_EQ(QueryResponse::Status::Error, result->GetStatus());
+        EXPECT_NE(std::string::npos, result->GetError().find("context unavailable"));
+    });
+    ConcurrentQueryMgr::Shutdown(m_ecdb);
+}
+
+//---------------------------------------------------------------------------------------
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
 TEST_F(ConcurrentQueryFixture, LeasesRespectExperimentalConfigChanges) {
     ASSERT_EQ(BE_SQLITE_OK, SetupECDb("cq_exp_leases.ecdb"));
     m_ecdb.AddFunction(ExperimentalGateFunc::Instance());
@@ -3704,6 +3725,26 @@ TEST_F(ConcurrentQueryFixture, LeasesRespectExperimentalConfigChanges) {
         EXPECT_EQ(nullptr, lease(sql));
         EXPECT_EQ(ECSqlStatus::InvalidECSql, status);
     }
+    m_ecdb.RemoveFunction(ExperimentalGateFunc::Instance());
+}
+
+TEST_F(ConcurrentQueryFixture, WorkerHonorsLateExperimentalRegistration) {
+    ASSERT_EQ(BE_SQLITE_OK, SetupECDb("cq_late_gate.ecdb"));
+    ConfigRestorer restoreConfig;
+    auto config = ConcurrentQueryMgr::Config::Get();
+    config.SetWorkerThreadCount(1);
+    ConcurrentQueryMgr::Config::Reset(config);
+    m_ecdb.AddFunction(ExperimentalGateFunc::Instance());
+    auto& gates = m_ecdb.GetECSqlConfig().GetExperimentalFunctions();
+    ConcurrentQueryMgr::WithInstance(m_ecdb, [&](ConcurrentQueryMgr& mgr) {
+        auto query = [&]() { return mgr.Enqueue(ECSqlRequest::MakeRequest("SELECT imodel_exp_gate_test(21)")).Get(); };
+        ASSERT_EQ(QueryResponse::Status::Done, query()->GetStatus());
+        gates.Add("IMODEL_EXP_GATE_TEST");
+        EXPECT_EQ(QueryResponse::Status::Error_ECSql_PreparedFailed, query()->GetStatus());
+        gates.Remove("imodel_exp_gate_test");
+        EXPECT_EQ(QueryResponse::Status::Done, query()->GetStatus());
+    });
+    ConcurrentQueryMgr::Shutdown(m_ecdb);
     m_ecdb.RemoveFunction(ExperimentalGateFunc::Instance());
 }
 

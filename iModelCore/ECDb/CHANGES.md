@@ -8,6 +8,8 @@ This document including important changes to syntax or file format.
 | ECSQL   | `2.0.4.2` |
 
 ## `12/12/2026`: ConcurrentQuery extension hooks, dynamic `ECSqlConfig` sync, CTE `ECSQLOPTIONS` inheritance, and active-step interrupt/timeout handling
+* Worker-context initialization exceptions now produce query errors. Cancelling a retained future after manager shutdown is a no-op.
+* Worker and schema-source connections honor experimental function and virtual-schema name changes on the primary while retaining their own extension gates.
 * `ConcurrentQueryMgr::RegisterExtensionHooks` now lets higher layers (such as `iModelPlatform`'s `GeomVLib` spatial queries) register keyed per-connection initialization hooks (`Worker`, `SchemaSource`, `Observer`) and RAII worker-thread contexts without layering violations or duplicate registrations across schema imports.
 * `ECSqlConfig` is now synchronized across threads with a monotonic generation counter; `QueryAdaptorCache` tracks the synced generation, propagates dynamic settings from the primary `ECDb` to worker and schema-source connections, invalidates cached statements when primary config changes, and prevents experimental primary-DB SQL functions from leaking ungated onto workers.
 * `OptionsExp::FindLocalOrInheritedOption` now inherits statement-level `ECSQLOPTIONS` (such as `ENABLE_EXPERIMENTAL_FEATURES`) from an enclosing `CommonTableExp`'s main `SELECT` (including ConcurrentQuery's single-subquery pagination wrapper) into CTE blocks unless overridden locally.
@@ -30,10 +32,6 @@ This document including important changes to syntax or file format.
 ## `12/04/2026`: Propagate SQLite step errors for `usePrimaryConn` ConcurrentQuery requests
 * `QueryHelper::Execute` in `ConcurrentQueryManagerImpl` now reads `GetLastError` from `stmt.GetECDb()` when `cachedAdaptor.GetUsePrimaryConn()` is true instead of from the worker connection, so SQLite/virtual-table step errors executed on the primary connection are returned in `QueryResponse::GetError()` rather than being swallowed as empty strings.
 * `ConnectionCache::SyncAttachDbs` and `CachedConnection::SyncAttachDbs` now synchronize `GetPrimaryDb().GetAttachedDbs()` (`PRAGMA database_list`) with `RunnableRequestQueue::ExecuteSynchronously` via `ConnectionCache::m_primaryQueryMutex` (skipping the periodic monitor poll with `try_to_lock` while a synchronous primary query is active), preventing background attachment checks from overwriting `m_primaryDb`'s SQLite error code and message between `Step()` and `GetLastError()`.
-* Profile and ECSql versions are unchanged.
-
-## `12/03/2026`: Fix ECSQL parameter index mapping when `SELECT` and `FROM` both contain parameters
-* `ECSqlParameterMap::AddBinder` now maps named parameters to their 1-based prepare-order slot (`m_binders.size()`) instead of `ParameterExp::GetParameterIndex()`. Because `SingleSelectStatementExp` finalizes `FROM` before `SELECT`, queries containing parameters in both `SELECT` and `FROM` (such as table-valued functions) previously rotated named parameter binders to the wrong slots in release builds and triggered a `BeAssert` in debug builds.
 * Profile and ECSql versions are unchanged.
 
 ## `12/02/2026`: Generic experimental virtual-schema and SQL-function gates in `ECSqlConfig`

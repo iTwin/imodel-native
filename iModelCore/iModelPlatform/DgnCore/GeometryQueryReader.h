@@ -101,6 +101,20 @@ struct SharedNonIndexedSpatialCache
     std::shared_ptr<Models3d const>                          m_models3d;
     bool                                                     m_elementsValid = false;
     std::shared_ptr<bvector<NonIndexedSpatialElement> const> m_elements;
+
+    // Only direct stream entries: part instances can have different world transforms.
+    struct BRepFacets
+        {
+        DgnElementId m_elementId;
+        Utf8String m_entryPath;
+        double m_chordTolerance;
+        PolyfaceHeaderPtr m_mesh;
+        int8_t m_closedState;
+        size_t m_bytes;
+        };
+    DbMutationStamp m_facetStamp;
+    std::list<BRepFacets> m_facets;
+    size_t m_facetBytes = 0;
 };
 
 //=======================================================================================
@@ -304,6 +318,8 @@ public:
     bool ReadElementMetadata(DgnElementId elementId, ElementGeometryMeta& outMeta, Utf8StringR err);
 
     bool ReadElementStream(ElementGeometryMeta const& meta, GeometryStreamR stream, Utf8StringR err);
+    PolyfaceHeaderPtr FindBRepFacets(DgnElementId, Utf8StringCR path, double tol, int8_t& closedState);
+    void CacheBRepFacets(DgnElementId, Utf8StringCR path, double tol, PolyfaceHeaderPtr mesh, int8_t closedState);
     static bool TransformEntry(GeometryEntry& entry, TransformCR transform, bool is2d, Utf8StringR err);
 
     //! Read and decode the full self-contained GeometryQueryValue for an element (parts deduplicated in part-local space).

@@ -174,11 +174,12 @@ static bool TryRayTriangleIntersectUnbounded(
     double const f = 1.0 / a;
     DVec3d const s = DVec3d::FromStartEnd(v0, orig);
     double const u = f * s.DotProduct(h);
-    if (u < -1e-9 || u > 1.0 + 1e-9)
+    constexpr double edgeSnap = 1.0e-12;
+    if (u < -edgeSnap || u > 1.0 + edgeSnap)
         return false;
     DVec3d const q = DVec3d::FromCrossProduct(s, e1);
     double const v = f * dir.DotProduct(q);
-    if (v < -1e-9 || u + v > 1.0 + 1e-9)
+    if (v < -edgeSnap || v > 1.0 + edgeSnap || u + v > 1.0 + edgeSnap)
         return false;
     outT = f * e2.DotProduct(q);
     return std::isfinite(outT);
@@ -188,10 +189,16 @@ static size_t CountUniqueSortedHits(bvector<double>& hits)
     {
     std::sort(hits.begin(), hits.end());
     size_t uniqueHits = 0;
-    for (size_t i = 0; i < hits.size(); ++i)
+    double lastUnique = 0.0;
+    for (double hit : hits)
         {
-        if (i == 0 || (hits[i] - hits[i - 1]) > Tolerance::RayHit)
+        // A fixed ray-hit window can collapse both sides of a thin wall into one crossing.
+        double const roundoff = 64.0 * std::numeric_limits<double>::epsilon() * hit;
+        if (uniqueHits == 0 || hit - lastUnique > std::clamp(roundoff, Tolerance::Distance, Tolerance::RayHit))
+            {
             ++uniqueHits;
+            lastUnique = hit;
+            }
         }
     return uniqueHits;
     }

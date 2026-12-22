@@ -1874,7 +1874,7 @@ struct NearestTableBase final : BeSQLite::EC::ECDbModule::ECDbVirtualTable
                 {
                 General3dGeometrySetPtr candGeneralSet;
                 bool candHasMath = false;
-                if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, candGeneralSet, candHasMath, isInt, err))
+                if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, candGeneralSet, candHasMath, isInt, err, &m_reader, candElemId))
                     return false;
                 if (!candHasMath || candGeneralSet == nullptr)
                     return true;
@@ -2829,7 +2829,7 @@ struct RayHitsModule final : GeometryQueryModuleBase
                 auto candPrepared = PreparedGeometry::CreateFromValue(std::move(candVal));
                 General3dGeometrySetPtr candSet;
                 bool candHasMath = false;
-                if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, candSet, candHasMath, isInt, err))
+                if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, candSet, candHasMath, isInt, err, &m_reader, candElemId))
                     return false;
                 if (!candHasMath || candSet == nullptr)
                     return true;
@@ -3486,7 +3486,7 @@ struct CorridorModule final : GeometryQueryModuleBase
                 auto candPrepared = PreparedGeometry::CreateFromValue(std::move(candVal));
                 General3dGeometrySetPtr candSet;
                 bool candHasMath = false;
-                if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, candSet, candHasMath, isInt, err))
+                if (!PrepareGeneral3dGeometry(*candPrepared, chordTolerance, candSet, candHasMath, isInt, err, &m_reader, candElemId))
                     return false;
                 if (!candHasMath || candSet == nullptr)
                     return true;

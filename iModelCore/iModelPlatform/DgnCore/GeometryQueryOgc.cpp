@@ -8,6 +8,7 @@
 #include <Vu/VuApi.h>
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 
@@ -927,6 +928,8 @@ static void AppendRegionComponents(CurveVectorCR cv, CurveVectorR dst)
         dst.push_back(ICurvePrimitive::CreateChildCurveVector(cloned));
     }
 
+static void ShiftAtomsXY(bvector<OgcAtom>& atoms, TransformCR shiftXY);
+
 static bool VuBooleanRegions2d(
     CurveVectorCR regionA,
     CurveVectorCR regionB,
@@ -1466,24 +1469,8 @@ bool OgcContains2d(PreparedGeometry const& a, PreparedGeometry const& b, bool& o
     if (centerX != 0.0 || centerY != 0.0)
         {
         Transform const shiftXY = Transform::From(-centerX, -centerY, 0.0);
-        auto shiftAtoms = [&shiftXY](bvector<OgcAtom>& atoms)
-            {
-            for (OgcAtom& a : atoms)
-                {
-                shiftXY.Multiply(a.m_point, a.m_point);
-                for (DPoint3d& lp : a.m_linePoints)
-                    shiftXY.Multiply(lp, lp);
-                if (a.m_curveVectorXY.IsValid())
-                    a.m_curveVectorXY = a.m_curveVectorXY->Clone(shiftXY);
-                if (!a.m_box.IsNull())
-                    {
-                    shiftXY.Multiply(a.m_box.low, a.m_box.low);
-                    shiftXY.Multiply(a.m_box.high, a.m_box.high);
-                    }
-                }
-            };
-        shiftAtoms(atomsA);
-        shiftAtoms(atomsB);
+        ShiftAtomsXY(atomsA, shiftXY);
+        ShiftAtomsXY(atomsB, shiftXY);
         }
 
     // Check every atom of B against A:
@@ -1985,21 +1972,6 @@ static void CollectAtomVerticesXY(bvector<OgcAtom> const& atoms, bvector<DPoint3
         }
     }
 
-static double ComputeSignedRingAreaXY(bvector<DPoint3d> const& pts)
-    {
-    if (pts.size() < 3)
-        return 0.0;
-    double area2 = 0.0;
-    size_t const n = pts.size();
-    for (size_t i = 0; i < n; ++i)
-        {
-        DPoint3dCR a = pts[i];
-        DPoint3dCR b = pts[(i + 1) % n];
-        area2 += (a.x * b.y - b.x * a.y);
-        }
-    return 0.5 * area2;
-    }
-
 static bool AppendCleanRegionEntries(
     CurveVectorPtr const& region,
     TransformCR unshift,
@@ -2318,22 +2290,60 @@ static bool IsPointCoveredByRegionOrLines2d(
     return false;
     }
 
+// Index the longer axis, but retain the first input representative and the exact XY distance test.
+struct PointLookup2d
+    {
+    bvector<DPoint3d> const& m_points;
+    std::multimap<double, size_t> m_index;
+    bool m_useX = true;
+
+    double Key(DPoint3dCR p) const {return m_useX ? p.x : p.y;}
+
+    explicit PointLookup2d(bvector<DPoint3d> const& points) : m_points(points)
+        {
+        if (points.size() <= 32)
+            return;
+        DRange3d const range = DRange3d::From(points);
+        m_useX = range.XLength() >= range.YLength();
+        for (size_t i = 0; i < points.size(); ++i)
+            m_index.emplace(Key(points[i]), i);
+        }
+
+    bool Contains(DPoint3dCR p, bvector<bool> const* selected = nullptr) const
+        {
+        auto matches = [&](size_t i)
+            {
+            return (!selected || (*selected)[i]) && DistXY(p, m_points[i]) <= Tolerance::Distance;
+            };
+        if (m_index.empty())
+            {
+            for (size_t i = 0; i < m_points.size(); ++i)
+                if (matches(i))
+                    return true;
+            }
+        else
+            {
+            double const key = Key(p);
+            for (auto it = m_index.lower_bound(key - Tolerance::Distance); it != m_index.end() && it->first <= key + Tolerance::Distance; ++it)
+                if (matches(it->second))
+                    return true;
+            }
+        return false;
+        }
+    };
+
 static void DeduplicatePoints2d(bvector<DPoint3d> const& inPts, bvector<DPoint3d>& outPts)
     {
     outPts.clear();
-    for (DPoint3dCR p : inPts)
+    PointLookup2d lookup(inPts);
+    bvector<bool> selected(inPts.size(), false);
+    for (size_t i = 0; i < inPts.size(); ++i)
         {
-        bool dup = false;
-        for (DPoint3dCR q : outPts)
+        if (!lookup.Contains(inPts[i], &selected))
             {
-            if (DistXY(p, q) <= Tolerance::Distance)
-                {
-                dup = true;
-                break;
-                }
+            selected[i] = true;
+            outPts.push_back(ToXY(inPts[i]));
             }
-        if (!dup)
-            outPts.push_back(ToXY(p));
         }
     }
 
@@ -2699,11 +2709,7 @@ bool OgcConvexHull2d(PreparedGeometry const& a, GeometryQueryValue& outValue, In
         }
 
     // Check if collinear (zero area): pick extreme endpoints along the hull direction.
-    bvector<DPoint3d> shiftedClean;
-    shiftedClean.reserve(clean.size());
-    for (DPoint3dCR p : clean)
-        shiftedClean.push_back(DPoint3d::FromXYZ(p.x - centerX, p.y - centerY, 0.0));
-    double const signedArea = ComputeSignedRingAreaXY(shiftedClean);
+    double const signedArea = PolygonOps::AreaXY(clean);
     if (std::fabs(signedArea) <= Tolerance::ProjectedArea)
         {
         // Find the two furthest points.
@@ -3225,21 +3231,10 @@ bool OgcIntersection2d(PreparedGeometry const& a, PreparedGeometry const& b, Geo
         }
 
     // 4. Points of A covered by B, and points of B covered by A.
+    PointLookup2d const pointsB(ptsB);
     for (DPoint3dCR p : ptsA)
         {
-        bool hit = IsPointCoveredByRegionOrLines2d(p, polyB, linesB);
-        if (!hit)
-            {
-            for (DPoint3dCR q : ptsB)
-                {
-                if (DistXY(p, q) <= Tolerance::Distance)
-                    {
-                    hit = true;
-                    break;
-                    }
-                }
-            }
-        if (hit)
+        if (IsPointCoveredByRegionOrLines2d(p, polyB, linesB) || pointsB.Contains(p))
             rawPoints.push_back(p);
         }
     for (DPoint3dCR p : ptsB)
@@ -3369,20 +3364,10 @@ bool OgcDifference2d(PreparedGeometry const& a, PreparedGeometry const& b, Geome
 
     // Keep points of A that are not covered by B and not already covered by outRegion / outLines.
     bvector<DPoint3d> candidatePts;
+    PointLookup2d const pointsB(ptsB);
     for (DPoint3dCR p : ptsA)
         {
-        if (IsPointCoveredByRegionOrLines2d(p, polyB, linesB))
-            continue;
-        bool inPtsB = false;
-        for (DPoint3dCR q : ptsB)
-            {
-            if (DistXY(p, q) <= Tolerance::Distance)
-                {
-                inPtsB = true;
-                break;
-                }
-            }
-        if (inPtsB)
+        if (IsPointCoveredByRegionOrLines2d(p, polyB, linesB) || pointsB.Contains(p))
             continue;
         if (!IsPointCoveredByRegionOrLines2d(p, outRegion, outLines))
             candidatePts.push_back(p);
@@ -3530,7 +3515,7 @@ static void CollectOrientedPolygonRings2d(CurveVectorCR region, bvector<Oriented
             SimplifyCollinearRing2d(raw, r.m_pts);
             if (r.m_pts.size() < 3)
                 continue;
-            double area = ComputeSignedRingAreaXY(r.m_pts);
+            double area = PolygonOps::AreaXY(r.m_pts);
             if (!std::isfinite(area) || std::fabs(area) <= Tolerance::ProjectedArea)
                 continue;
             if ((isHole && area > 0.0) || (!isHole && area < 0.0))
@@ -3810,7 +3795,7 @@ static CurveVectorPtr AssembleRingsToCurveVector2d(
             continue;
         OuterInfo info;
         info.m_cv = cv;
-        info.m_area = std::fabs(ComputeSignedRingAreaXY(ring));
+        info.m_area = std::fabs(PolygonOps::AreaXY(ring));
         for (DPoint3dCR p : ring)
             info.m_range.Extend(p.x, p.y);
         outers.push_back(std::move(info));
@@ -4396,7 +4381,7 @@ bool OgcBuffer2d(
             SimplifyCollinearRing2d(r, info.m_pts);
             if (info.m_pts.size() < 3)
                 continue;
-            double area = ComputeSignedRingAreaXY(info.m_pts);
+            double area = PolygonOps::AreaXY(info.m_pts);
             if (area < 0.0)
                 {
                 std::reverse(info.m_pts.begin(), info.m_pts.end());
@@ -4421,7 +4406,7 @@ bool OgcBuffer2d(
             SimplifyCollinearRing2d(r, info.m_pts);
             if (info.m_pts.size() < 3)
                 continue;
-            double area = ComputeSignedRingAreaXY(info.m_pts);
+            double area = PolygonOps::AreaXY(info.m_pts);
             if (area > 0.0)
                 {
                 std::reverse(info.m_pts.begin(), info.m_pts.end());

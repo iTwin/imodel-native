@@ -424,6 +424,8 @@ TEST_F(GeometryQueryTests, ContainmentUsesTargetScaleAndPhysicalSegmentLengths)
     Utf8CP small = "POLYGON((1 1,1.01 1,1.01 1.01,1 1.01,1 1))";
     check("POLYGON((0 0,100 0,100 100,0 100,0 0))", small, 1);
     check("POLYGON((0 0,1000000 0,1000000 1000000,0 1000000,0 0))", small, 1);
+    check("POLYGON((0 0,1000000 0,1000000 1000000,0 1000000,0 0))",
+        "POLYGON((1 1,1.001 1,1.001 1.001,1 1.001,1 1))", 1);
     Utf8CP withHole = "POLYGON((0 0,1000000 0,1000000 10,0 10,0 0),"
                       "(500000 4,500000 6,500000.0005 6,500000.0005 4,500000 4))";
     check(withHole, "LINESTRING(499999 5,500001 5)", 0);
@@ -3775,6 +3777,25 @@ TEST_F(GeometryQueryTests, P2SetOperations2d)
     SetupSeedProject();
     m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
 
+    // Retain input order and the first representative, even for vertical point sets.
+    {
+    Utf8String points("MULTIPOINT((0 2),(0 0),(0 1)");
+    for (int i = 3; i < 40; ++i)
+        points.append(Utf8PrintfString(",(0 %d)", i));
+    points.append(",(0 1),(0 2))");
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ST_AsText(ST_Intersection(ST_GeomFromText(:pts), ST_GeomFromText('MULTIPOINT((0 1),(0 2))'))),"
+        "       ST_AsText(ST_Difference(ST_GeomFromText('MULTIPOINT((0 2),(0 41))'), ST_GeomFromText(:pts))),"
+        "       iModel_entry_count(ST_Union(ST_GeomFromText(:pts), ST_GeomFromText('POINT(0 1)')))"
+        " FROM BisCore.Subject LIMIT 1"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindText(1, points.c_str(), IECSqlBinder::MakeCopy::Yes));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step()) << m_db->GetLastError().c_str();
+    EXPECT_STREQ("MULTIPOINT((0 2),(0 1))", stmt.GetValueText(0));
+    EXPECT_STREQ("POINT(0 41)", stmt.GetValueText(1));
+    EXPECT_EQ(40, stmt.GetValueInt(2));
+    }
+
     // 1. Overlapping squares [0,4]x[0,4] and [2,6]x[2,6]: Area(A)=16, Area(B)=16, Inter=4, Diff=12, Union=28.
     {
     ECSqlStatement stmt;
@@ -4192,4 +4213,125 @@ TEST_F(GeometryQueryTests, OpenAndClosedMeshPointContainment)
     }
 
 
+
+TEST_F(GeometryQueryTests, ScaledPartDistancesUseWorldTolerance)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    auto model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+    auto partBuilder = GeometryBuilder::CreateGeometryPart(*m_db, true);
+    auto box = ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(
+        DPoint3d::From(0.5, 0.5, 0.5), DPoint3d::From(1, 1, 1), true));
+    ASSERT_TRUE(partBuilder->Append(*box));
+    auto part = DgnGeometryPart::Create(m_db->GetDictionaryModel(), "DistanceToleranceBox");
+    ASSERT_EQ(SUCCESS, partBuilder->Finish(*part));
+    ASSERT_TRUE(m_db->Elements().Insert<DgnGeometryPart>(*part).IsValid());
+
+    auto place = [&](double s) -> DgnElementId
+        {
+        auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+        auto gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+        EXPECT_TRUE(gb->Append(part->GetId(), Transform::FromRowValues(s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0)));
+        EXPECT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+        auto inserted = m_db->Elements().Insert(*elem);
+        return inserted.IsValid() ? inserted->GetElementId() : DgnElementId();
+        };
+    auto large = place(1000.0);
+    auto small = place(0.25);
+    auto other = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::From(1.375, 0.125, 0.125), DPoint3d::From(0.25, 0.25, 0.25));
+    ASSERT_TRUE(large.IsValid() && small.IsValid() && other.IsValid());
+    m_db->SaveChanges();
+
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(a.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z(250 500 -0.0000005)'), a.FrameId), 0.01), "
+        "iModel_3d_dwithin(b.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z(0.1 0.1 -1)'), b.FrameId), 0.999999999, 0.01), "
+        "iModel_solid_dwithin(b.Geometry, c.Geometry, 0.9999999995), "
+        "iModel_solid_dwithin(c.Geometry, b.Geometry, 0.9999999995), "
+        "iModel_solid_dwithin(b.Geometry, c.Geometry, 0.999999998) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b, GeomVLib.ElementGeometry(?) c"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, large));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(2, small));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(3, other));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(5.0e-7, stmt.GetValueDouble(0), 1.0e-12);
+    EXPECT_EQ(1, stmt.GetValueInt(1));
+    EXPECT_EQ(1, stmt.GetValueInt(2));
+    EXPECT_EQ(1, stmt.GetValueInt(3));
+    EXPECT_EQ(0, stmt.GetValueInt(4));
+    }
+
+TEST_F(GeometryQueryTests, ThinClosedWallsDoNotFillCavity)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    auto model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+    auto opts = IFacetOptions::Create();
+    opts->SetMaxPerFace(3);
+    PolyfaceHeaderPtr mesh;
+    for (double side : {2.0, 1.9999999})
+        {
+        // Build separately so the builder's point deduplication cannot weld the two shells.
+        auto builder = IPolyfaceConstruction::Create(*opts);
+        builder->SetReverseNewFacetIndexOrder(side < 2.0);
+        auto box = ISolidPrimitive::CreateDgnBox(DgnBoxDetail::InitFromCenterAndSize(
+            DPoint3d::FromZero(), DPoint3d::From(side, side, side), true));
+        ASSERT_TRUE(builder->AddSolidPrimitive(*box));
+        if (!mesh.IsValid())
+            mesh = builder->GetClientMeshPtr();
+        else
+            ASSERT_TRUE(mesh->AddIfMatchedLayout(*builder->GetClientMeshPtr()));
+        }
+    ASSERT_TRUE(mesh.IsValid() && mesh->IsClosedByEdgePairing());
+    auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    auto gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*mesh));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    auto inner = InsertSolidBox(*model, GetDefaultCategoryId(), DPoint3d::FromZero(), DPoint3d::From(1, 1, 1));
+    ASSERT_TRUE(inner.IsValid());
+    m_db->SaveChanges();
+
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT iModel_3d_distance(a.Geometry, iModel_in_frame(ST_GeomFromText('POINT Z(0 0 0)'), a.FrameId), 0.01), "
+        "iModel_solid_distance(a.Geometry, b.Geometry) "
+        "FROM GeomVLib.ElementGeometry(?) a, GeomVLib.ElementGeometry(?) b"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, inserted->GetElementId()));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(2, inner));
+    ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+    EXPECT_NEAR(0.99999995, stmt.GetValueDouble(0), 1.0e-9);
+    EXPECT_NEAR(0.49999995, stmt.GetValueDouble(1), 1.0e-9);
+    }
+
+TEST_F(GeometryQueryTests, RayMissesLongTriangleBeyondDiagonal)
+    {
+    SetupSeedProject();
+    m_db->GetECSqlConfig().SetExperimentalFeaturesEnabled(true);
+    auto model = GetDefaultPhysicalModel();
+    ASSERT_TRUE(model.IsValid());
+    auto mesh = PolyfaceHeader::CreateVariableSizeIndexed();
+    mesh->Point().push_back(DPoint3d::FromZero());
+    mesh->Point().push_back(DPoint3d::From(1000, 0, 0));
+    mesh->Point().push_back(DPoint3d::From(0, 1000, 0));
+    for (int index : {1, 2, 3, 0})
+        mesh->PointIndex().push_back(index);
+    auto elem = GenericPhysicalObject::Create(*model, GetDefaultCategoryId());
+    auto gb = GeometryBuilder::Create(*model, GetDefaultCategoryId(), DPoint3d::FromZero());
+    ASSERT_TRUE(gb->Append(*mesh));
+    ASSERT_EQ(SUCCESS, gb->Finish(*elem->ToGeometrySourceP()));
+    auto inserted = m_db->Elements().Insert(*elem);
+    ASSERT_TRUE(inserted.IsValid());
+    m_db->SaveChanges();
+
+    ECSqlStatement stmt;
+    ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(*m_db,
+        "SELECT ElementId FROM GeomVLib.RayHits("
+        "iModel_in_frame(ST_GeomFromText('LINESTRING Z(500 500.0000005 -1, 500 500.0000005 1)'), 'spatial3d'), 0.01, 1, NULL, ?)"));
+    ASSERT_EQ(ECSqlStatus::Success, stmt.BindId(1, model->GetModelId()));
+    EXPECT_EQ(BE_SQLITE_DONE, stmt.Step());
+    }
 

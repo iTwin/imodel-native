@@ -4,6 +4,7 @@
 *--------------------------------------------------------------------------------------------*/
 #include "DgnPlatformInternal.h"
 #include "GeometryQueryOpsInternal.h"
+#include "GeometryQueryReader.h"
 #include <Geom/capi/polygon3d_capi.h>
 #include <algorithm>
 #include <cstring>
@@ -171,7 +172,9 @@ bool PrepareGeneral3dGeometry(
     General3dGeometrySetPtr& outSet,
     bool& outHasAnyMath,
     InterruptCheck const& isInterrupted,
-    Utf8StringR err)
+    Utf8StringR err,
+    GeometryStreamCursorReader* reader,
+    DgnElementId elementId)
     {
     outSet.reset();
     outHasAnyMath = false;
@@ -485,9 +488,11 @@ bool PrepareGeneral3dGeometry(
             if (cachedIt == partMeshCache.end())
                 {
                 PolyfaceHeaderPtr triMesh = mesh->Clone();
-                if (!triMesh.IsValid())
-                    continue;
-                triMesh->Triangulate();
+                if (!triMesh.IsValid() || SUCCESS != triMesh->Triangulate())
+                    {
+                    err = "Failed to triangulate Polyface mesh for mixed-geometry distance.";
+                    return false;
+                    }
                 CachedLocalMeshTess entry;
                 entry.m_localRange = triMesh->PointRange();
                 entry.m_closedSolidState = -1;
@@ -583,6 +588,19 @@ bool PrepareGeneral3dGeometry(
             double effectiveTol = chordTolerance;
             if (!ComputeEffectiveChordTolerance(chordTolerance, Transform::FromIdentity(), false, ref.m_worldBox, true, effectiveTol, err))
                 return false;
+            auto const& path = ref.m_entry->m_source->m_entryPath;
+            bool const cacheable = reader && elementId.IsValid() && !ref.m_isPart && !path.empty();
+            int8_t closedState = -1;
+            if (cacheable)
+                {
+                auto cached = reader->FindBRepFacets(elementId, path, effectiveTol, closedState);
+                if (cached.IsValid())
+                    {
+                    if (!pushWorldMesh(std::move(cached), closedState))
+                        return false;
+                    continue;
+                    }
+                }
             IBRepEntityPtr entity;
             if (!RestoreBRepForEntry(ref, entity, err))
                 return false;
@@ -595,7 +613,9 @@ bool PrepareGeneral3dGeometry(
                 err = "Failed to tessellate BRepEntity for mixed-geometry 3D distance.";
                 return false;
                 }
-            int8_t const closedState = (entity->GetEntityType() == IBRepEntity::EntityType::Solid) ? -1 : 0;
+            closedState = (entity->GetEntityType() == IBRepEntity::EntityType::Solid) ? -1 : 0;
+            if (cacheable)
+                reader->CacheBRepFacets(elementId, path, effectiveTol, mesh, closedState);
             if (!pushWorldMesh(std::move(mesh), closedState))
                 return false;
             continue;
@@ -635,11 +655,13 @@ static bool TryRayTriangleHitParam(
     double const f = 1.0 / a;
     DVec3d const s = DVec3d::FromStartEnd(v0, orig);
     double const u = f * s.DotProduct(h);
-    if (u < -1e-9 || u > 1.0 + 1e-9)
+    // Match the dimensionless edge snap used by PolyfaceVisitor::TryDRay3dIntersectionToFacetLocationDetail.
+    constexpr double edgeSnap = 1.0e-12;
+    if (u < -edgeSnap || u > 1.0 + edgeSnap)
         return false;
     DVec3d const q = DVec3d::FromCrossProduct(s, e1);
     double const v = f * dir.DotProduct(q);
-    if (v < -1e-9 || u + v > 1.0 + 1e-9)
+    if (v < -edgeSnap || v > 1.0 + edgeSnap || u + v > 1.0 + edgeSnap)
         return false;
     outT = f * e2.DotProduct(q);
     return std::isfinite(outT);
@@ -749,7 +771,8 @@ static bool ComputePointToMeshDistance3d(
     if (visitor.IsValid())
         {
         double localBest = DBL_MAX;
-        double const localMaxCutoff = (maxCutoffOrNeg >= 0.0) ? ((maxCutoffOrNeg / mesh.m_distScale) + Tolerance::Distance) : -1.0;
+        double const localTolerance = Tolerance::Distance / mesh.m_distScale;
+        double const localMaxCutoff = (maxCutoffOrNeg >= 0.0) ? ((maxCutoffOrNeg + Tolerance::Distance) / mesh.m_distScale) : -1.0;
         DRange3d const ptBox = DRange3d::From(localPt);
 
         if (tree != nullptr)
@@ -770,12 +793,12 @@ static bool ComputePointToMeshDistance3d(
                         localBest = localPt.Distance(seedClosest);
                     else
                         localBest = localPt.Distance(fPts[0]);
-                    if (localBest <= Tolerance::Distance)
+                    if (localBest <= localTolerance)
                         {
                         outDist = 0.0;
                         return true;
                         }
-                    searchRadius = localBest + Tolerance::Distance;
+                    searchRadius = localBest + localTolerance;
                     }
                 }
 
@@ -800,7 +823,7 @@ static bool ComputePointToMeshDistance3d(
                     if (bsiPolygon_closestPoint(&closestPt, fPts.data(), static_cast<int>(fPts.size()), &localPt) >= 0)
                         {
                         double const d = localPt.Distance(closestPt);
-                        if (d <= Tolerance::Distance)
+                        if (d <= localTolerance)
                             {
                             outDist = 0.0;
                             return true;
@@ -820,26 +843,26 @@ static bool ComputePointToMeshDistance3d(
                 double const minX = std::min({p0.x, p1.x, p2.x});
                 double const maxX = std::max({p0.x, p1.x, p2.x});
                 double const dx = (localPt.x < minX) ? (minX - localPt.x) : (localPt.x > maxX ? (localPt.x - maxX) : 0.0);
-                if (dx >= activeLimit)
+                if (dx > activeLimit)
                     return 0;
                 double const minY = std::min({p0.y, p1.y, p2.y});
                 double const maxY = std::max({p0.y, p1.y, p2.y});
                 double const dy = (localPt.y < minY) ? (minY - localPt.y) : (localPt.y > maxY ? (localPt.y - maxY) : 0.0);
-                if (dy >= activeLimit)
+                if (dy > activeLimit)
                     return 0;
                 double const minZ = std::min({p0.z, p1.z, p2.z});
                 double const maxZ = std::max({p0.z, p1.z, p2.z});
                 double const dz = (localPt.z < minZ) ? (minZ - localPt.z) : (localPt.z > maxZ ? (localPt.z - maxZ) : 0.0);
-                if (dz >= activeLimit)
+                if (dz > activeLimit)
                     return 0;
-                if (dx * dx + dy * dy + dz * dz >= activeLimit * activeLimit)
+                if (dx * dx + dy * dy + dz * dz > activeLimit * activeLimit)
                     return 0;
                 DPoint3d const tri[3] = { p0, p1, p2 };
                 DPoint3d closestPt;
                 if (bsiPolygon_closestPoint(&closestPt, tri, 3, &localPt) >= 0)
                     {
                     double const d = localPt.Distance(closestPt);
-                    if (d <= Tolerance::Distance)
+                    if (d <= localTolerance)
                         {
                         hitZero = true;
                         return 1;
@@ -880,7 +903,7 @@ static bool ComputePointToMeshDistance3d(
                 if (bsiPolygon_closestPoint(&closestPt, fPts.data(), static_cast<int>(fPts.size()), &localPt) >= 0)
                     {
                     double const d = localPt.Distance(closestPt);
-                    if (d <= Tolerance::Distance)
+                    if (d <= localTolerance)
                         {
                         outDist = 0.0;
                         return true;
@@ -947,6 +970,7 @@ static bool ComputePolylineToMeshDistance3d(
         return true;
         }
 
+    double const localTolerance = Tolerance::Distance / mesh.m_distScale;
     PolyfaceVisitorPtr visitor = PolyfaceVisitor::Attach(*mesh.m_mesh, false);
     if (tree != nullptr && visitor.IsValid())
         {
@@ -962,7 +986,7 @@ static bool ComputePolylineToMeshDistance3d(
                         ptA, ptB, fPts.data(), static_cast<int>(fPts.size()), evalPts->data(), static_cast<int>(evalPts->size())))
                     {
                     localBest = ptA.Distance(ptB);
-                    if (localBest <= Tolerance::Distance)
+                    if (localBest <= localTolerance)
                         {
                         outDist = 0.0;
                         return true;
@@ -985,19 +1009,19 @@ static bool ComputePolylineToMeshDistance3d(
             double activeRadius = localBest;
             if (localMaxCutoff >= 0.0 && localMaxCutoff < activeRadius)
                 activeRadius = localMaxCutoff;
-            if (activeRadius < DBL_MAX && BoxDistance3d(segBox, localMeshBox) > activeRadius + Tolerance::Distance)
+            if (activeRadius < DBL_MAX && BoxDistance3d(segBox, localMeshBox) > activeRadius + localTolerance)
                 continue;
 
-            double const queryExpansion = (activeRadius < DBL_MAX) ? (activeRadius + Tolerance::Distance) : 0.0;
+            double const queryExpansion = (activeRadius < DBL_MAX) ? (activeRadius + localTolerance) : 0.0;
             hits.clear();
             tree->CollectInRange(hits, segBox, queryExpansion);
             if (hits.empty())
                 continue;
 
             double const segLen = p0.Distance(p1);
-            bool const hasRay = (segLen > Tolerance::Distance);
+            bool const hasRay = (segLen > localTolerance);
             DRay3d const ray = hasRay ? DRay3d::FromOriginAndTarget(p0, p1) : DRay3d();
-            double const fracEps = hasRay ? (Tolerance::Fraction(segLen)) : 0.0;
+            double const fracEps = hasRay ? localTolerance / segLen : 0.0;
             DPoint3d const segPair[2] = { p0, p1 };
 
             for (size_t readIdx : hits)
@@ -1029,7 +1053,7 @@ static bool ComputePolylineToMeshDistance3d(
                         ptA, ptB, fPts.data(), static_cast<int>(fPts.size()), segPair, 2))
                     {
                     double const d = ptA.Distance(ptB);
-                    if (d <= Tolerance::Distance)
+                    if (d <= localTolerance)
                         {
                         outDist = 0.0;
                         return true;
@@ -1063,10 +1087,10 @@ static bool ComputePolylineToMeshDistance3d(
             DPoint3dCR p0 = (*evalPts)[i];
             DPoint3dCR p1 = (*evalPts)[i + 1];
             double const segLen = p0.Distance(p1);
-            if (segLen <= Tolerance::Distance)
+            if (segLen <= localTolerance)
                 continue;
             DRay3d const ray = DRay3d::FromOriginAndTarget(p0, p1);
-            double const fracEps = Tolerance::Fraction(segLen);
+            double const fracEps = localTolerance / segLen;
             visitor->Reset();
             FacetLocationDetail detail;
             while (visitor->AdvanceToFacetBySearchRay(ray, detail))
@@ -1230,7 +1254,7 @@ static bool ComputeMeshToMeshDistance3d(
 
     double localCutoff = 0.0;
     if (maxCutoffOrNeg >= 0.0)
-        localCutoff = std::max((maxCutoffOrNeg / distScale) + Tolerance::Distance, Tolerance::Distance);
+        localCutoff = std::nextafter((maxCutoffOrNeg + Tolerance::Distance) / distScale, DBL_MAX);
 
     DSegment3d closestSeg;
     if (!PolyfaceQuery::SearchClosestApproach(*evalA, *evalB, localCutoff, closestSeg, evalTreeA, evalTreeB))
@@ -2666,10 +2690,9 @@ bool ComputeCorridorClosest(
             if (bestDist == 0.0 && segStart >= bestStation)
                 break;
 
-            double const worldCut = activeCutoff();
-            double const localCut = worldCut / mesh.m_distScale;
+            double const localCut = (activeCutoff() + Tolerance::Distance) / mesh.m_distScale;
             DRange3d const segBox = DRange3d::From(p0, p1);
-            if (BoxDistance3d(segBox, localMeshBox) > localCut + Tolerance::Distance)
+            if (BoxDistance3d(segBox, localMeshBox) > localCut)
                 continue;
 
             bool inside = false;
@@ -2682,10 +2705,9 @@ bool ComputeCorridorClosest(
                 }
 
             DSegment3d const localSeg = DSegment3d::From(p0, p1);
-            double const localSegLen = p0.Distance(p1);
-            bool const hasRay = localSegLen > Tolerance::Distance;
+            bool const hasRay = segLen > Tolerance::Distance;
             DRay3d const localRay = hasRay ? DRay3d::FromOriginAndTarget(p0, p1) : DRay3d();
-            double const fracEps = hasRay ? Tolerance::Fraction(localSegLen) : 0.0;
+            double const fracEps = hasRay ? Tolerance::Fraction(segLen) : 0.0;
             DPoint3d const segPair[2] = { p0, p1 };
 
             auto evalFacet = [&]()
@@ -2694,7 +2716,7 @@ bool ComputeCorridorClosest(
                 if (fPts.size() < 3)
                     return;
                 DRange3d const fBox = DRange3d::From(fPts.data(), static_cast<int>(fPts.size()));
-                if (BoxDistance3d(segBox, fBox) > (activeCutoff() / mesh.m_distScale) + Tolerance::Distance)
+                if (BoxDistance3d(segBox, fBox) > (activeCutoff() + Tolerance::Distance) / mesh.m_distScale)
                     return;
 
                 if (hasRay)
@@ -2726,7 +2748,7 @@ bool ComputeCorridorClosest(
             if (tree != nullptr)
                 {
                 hits.clear();
-                tree->CollectInRange(hits, segBox, localCut + Tolerance::Distance);
+                tree->CollectInRange(hits, segBox, localCut);
                 for (size_t readIdx : hits)
                     {
                     if ((++facetOps & 0x3fu) == 0 && !CheckInterrupt(isInterrupted, err))
@@ -2742,7 +2764,7 @@ bool ComputeCorridorClosest(
                 double const segDirMagSq = segDir.MagnitudeSquared();
                 if (!ScanDirectIndexedTriangles(*mesh.m_mesh, isInterrupted, err, [&](DPoint3dCR v0, DPoint3dCR v1, DPoint3dCR v2) -> int
                     {
-                    double const curLocalCut = (activeCutoff() / mesh.m_distScale) + Tolerance::Distance;
+                    double const curLocalCut = (activeCutoff() + Tolerance::Distance) / mesh.m_distScale;
                     double const minX = std::min({v0.x, v1.x, v2.x});
                     double const maxX = std::max({v0.x, v1.x, v2.x});
                     if (maxX < segBox.low.x - curLocalCut || minX > segBox.high.x + curLocalCut)

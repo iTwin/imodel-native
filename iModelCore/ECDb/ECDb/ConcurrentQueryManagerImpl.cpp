@@ -1212,6 +1212,7 @@ QueryResponse::Ptr RunnableRequestBase::CreateShutDownResponse() const {
 // @bsimethod
 //---------------------------------------------------------------------------------------
 RunnableRequestQueue::RunnableRequestQueue(ECDbCR ecdb): m_nextId(0), m_state(State::Running),m_ecdb(ecdb) {
+    m_cancellation->m_queue = this;
     auto env = ConcurrentQueryMgr::Config::Get();
     m_quota = env.GetQuota();
     m_maxQueueSize = env.GetRequestQueueSize();
@@ -1337,7 +1338,7 @@ std::unique_ptr<RunnableRequestBase> RunnableRequestQueue::Dequeue(ConnectionCac
 //---------------------------------------------------------------------------------------
 // @bsimethod
 //---------------------------------------------------------------------------------------
-std::unique_ptr<RunnableRequestBase> RunnableRequestQueue::WaitForDequeue(ConnectionCache& conns, std::shared_ptr<CachedConnection>& connection) {
+std::unique_ptr<RunnableRequestBase> RunnableRequestQueue::WaitForDequeue(ConnectionCache& conns, std::shared_ptr<CachedConnection>& connection, bool workerReady) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     m_cond.wait(lock, [&](){
         return !m_requests.empty() || m_state.load() != State::Running;
@@ -1350,6 +1351,11 @@ std::unique_ptr<RunnableRequestBase> RunnableRequestQueue::WaitForDequeue(Connec
     }
 
     if (m_state.load() == State::Running) {
+        if (!workerReady && !m_requests.empty()) {
+            auto request = std::move(m_requests.back());
+            m_requests.pop_back();
+            return request;
+        }
         auto request = Dequeue(conns, connection);
         if (request == nullptr && !m_requests.empty())
             m_cond.wait_for(lock, 1ms);
@@ -1475,13 +1481,14 @@ uint32_t RunnableRequestQueue::Count() {
 // @bsimethod
 //---------------------------------------------------------------------------------------
 bool RunnableRequestQueue::Stop() {
+    recursive_guard_t lock(m_mutex);
     if (m_state.load() == State::Stop)
         return false;
 
     log_trace("%s stopping request queue.", GetTimestamp().c_str());
     m_state.store(State::Stop);
 
-    recursive_guard_t lock(m_mutex);
+    m_cancellation->m_queue = nullptr;
     for(auto & request : m_requests) {
         log_error("%s cancelling request [id=%" PRIu32 "] due to shutdown.", GetTimestamp().c_str(), request->GetId());
         request->SetResponse(request->CreateShutDownResponse());
@@ -1584,17 +1591,18 @@ void RunnableRequestBase::SetResponse(QueryResponse::Ptr response) {
 // @bsimethod
 //---------------------------------------------------------------------------------------
 QueryResponse::Future RunnableRequestWithPromise::GetFuture(ConnectionCache* conns) {
-   // Capture the queue/cache pointers, request id, and shared cancel flag by value rather than `this`.
-   // The RunnableRequest is destroyed as soon as the query completes (CachedConnection::ClearRequest),
-   // while the Future (and this cancel callback) can outlive it. Setting the shared cancel flag closes
-   // the dequeue-to-execute race window, and CancelRequest(id, conns) removes queued requests or
-   // interrupts active workers safely (becoming a no-op once the request has completed).
-   auto* queue = &GetQueue();
+   auto state = GetQueue().m_cancellation;
    const auto id = GetId();
-   auto cancelFlag = GetCancelFlag();
-   return QueryResponse::Future( new QueryResponse::Future::Impl([queue, conns, id, cancelFlag = std::move(cancelFlag)](){
-       cancelFlag->store(true, std::memory_order_release);
-       queue->CancelRequest(id, conns);
+   std::weak_ptr<std::atomic_bool> cancelFlag = GetCancelFlag();
+   return QueryResponse::Future( new QueryResponse::Future::Impl([state, conns, id, cancelFlag](){
+       recursive_guard_t lock(state->m_mutex);
+       if (state->m_queue == nullptr)
+           return;
+       if (auto flag = cancelFlag.lock()) {
+           // Also cover a request dequeued but not yet assigned to its connection.
+           flag->store(true, std::memory_order_release);
+           state->m_queue->CancelRequest(id, conns);
+       }
    }, m_promise.get_future()));
 }
 
@@ -2169,17 +2177,28 @@ QueryExecutor::QueryExecutor(RunnableRequestQueue& queue, ECDbCR primaryDb, uint
         m_threads.emplace_back(std::thread([&](){
             thread_local const auto execId = m_threadCount.fetch_add(1);
             std::vector<std::shared_ptr<void>> workerContexts;
-            for (auto const& hooks : m_connCache.GetPrimaryDb().GetImpl().GetConcurrentQueryExtensionHooks()) {
-                if (hooks.m_createWorkerContext) {
-                    if (auto ctx = hooks.m_createWorkerContext())
-                        workerContexts.push_back(std::move(ctx));
+            std::string startupError;
+            try {
+                for (auto const& hooks : m_connCache.GetPrimaryDb().GetImpl().GetConcurrentQueryExtensionHooks()) {
+                    if (hooks.m_createWorkerContext) {
+                        if (auto ctx = hooks.m_createWorkerContext())
+                            workerContexts.push_back(std::move(ctx));
+                    }
                 }
+            } catch (std::exception const& ex) {
+                startupError = std::string("failed to initialize concurrent query worker: ") + ex.what();
+            } catch (...) {
+                startupError = "failed to initialize concurrent query worker";
             }
             log_trace("%s executor started [id=%" PRIu32 "]",GetTimestamp().c_str(), execId);
             do {
                 std::shared_ptr<CachedConnection> conn;
-                auto runnableQuery = m_queue.WaitForDequeue(m_connCache, conn);
+                auto runnableQuery = m_queue.WaitForDequeue(m_connCache, conn, startupError.empty());
                 if (runnableQuery != nullptr) {
+                    if (!startupError.empty()) {
+                        runnableQuery->SetResponse(runnableQuery->CreateErrorResponse(QueryResponse::Status::Error, startupError));
+                        continue;
+                    }
                     log_trace("%s executor [id=%" PRIu32 "] dequeued request [id=%" PRIu32 "]", GetTimestamp().c_str(), execId, runnableQuery->GetId());
                     runnableQuery->SetExecutorContext(execId, conn->Id());
                     log_trace("%s executor [id=%" PRIu32 "] with request [id=%" PRIu32 "] is assigned connection [id=%" PRIu32 "]",

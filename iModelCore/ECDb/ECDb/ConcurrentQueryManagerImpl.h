@@ -425,6 +425,7 @@ struct RunnableRequestQueue final {
     const static uint32_t kDefaultQueueSize = 1024;
     const static uint32_t kMinQueueSize = 40;
     friend struct QueryExecutor;
+    friend struct RunnableRequestWithPromise;
     enum class State {
         Paused,
         Stop,
@@ -432,7 +433,13 @@ struct RunnableRequestQueue final {
     };
 
     private:
-        recursive_mutex_t m_mutex;
+        // Futures may outlive the queue. Serialize cancellation and detachment using the queue lock.
+        struct CancellationState {
+            recursive_mutex_t m_mutex;
+            RunnableRequestQueue* m_queue = nullptr;
+        };
+        std::shared_ptr<CancellationState> m_cancellation = std::make_shared<CancellationState>();
+        recursive_mutex_t& m_mutex = m_cancellation->m_mutex;
         std::condition_variable_any m_cond;
         std::atomic<State> m_state;
         uint32_t m_maxQueueSize;
@@ -448,7 +455,7 @@ struct RunnableRequestQueue final {
         bool TryInsertSorted(ConnectionCache&, std::unique_ptr<RunnableRequestBase>& request);
         uint32_t GetNextId ();
         std::unique_ptr<RunnableRequestBase> Dequeue(ConnectionCache&, std::shared_ptr<CachedConnection>&);
-        std::unique_ptr<RunnableRequestBase> WaitForDequeue(ConnectionCache&, std::shared_ptr<CachedConnection>&);
+        std::unique_ptr<RunnableRequestBase> WaitForDequeue(ConnectionCache&, std::shared_ptr<CachedConnection>&, bool workerReady);
         QueryQuota AdjustQuota(QueryQuota const& quota) const;
         void ExecuteSynchronously(ConnectionCache&, std::unique_ptr<RunnableRequestBase>);
     public:

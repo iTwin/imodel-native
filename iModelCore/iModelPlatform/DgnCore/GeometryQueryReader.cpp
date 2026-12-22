@@ -1099,7 +1099,8 @@ DbResult GeometryStreamEntryIterator::Next(
         entry.m_subCategoryId = subCatId;
         entry.m_geometryClass = geomClass;
         entry.m_hasExplicitGeometryClass = m_hasExplicitGeometryClass;
-        if (needEntryPath)
+        // A filtered stream's vector index is not a stable key for its BRep facets.
+        if (needEntryPath || (deferPayloadSerialization && egOp.m_opCode == GeometryStreamIO::OpCode::ParasolidBRep))
             entry.m_entryPath.Sprintf("%zu", index);
 
         switch (egOp.m_opCode)
@@ -1424,6 +1425,53 @@ DbResult GeometryStreamCursorReader::NextPartEntry(GeometryPartCursor& cursor, G
         m_partCacheBytes += partBytes;
         }
     return BE_SQLITE_DONE;
+    }
+
+PolyfaceHeaderPtr GeometryStreamCursorReader::FindBRepFacets(DgnElementId id, Utf8StringCR path, double tol, int8_t& closedState)
+    {
+    DbMutationStamp now;
+    if (!m_sharedNonIndexedCache || !m_hasCursorStamp || !CaptureDbMutationStamp(m_db, now) || now != m_cursorStamp)
+        return nullptr;
+    auto& cache = *m_sharedNonIndexedCache;
+    std::lock_guard<std::mutex> lock(cache.m_mutex);
+    if (cache.m_facetStamp != now)
+        return nullptr;
+    for (auto it = cache.m_facets.begin(); it != cache.m_facets.end(); ++it)
+        {
+        if (it->m_elementId == id && it->m_entryPath == path && it->m_chordTolerance == tol)
+            {
+            cache.m_facets.splice(cache.m_facets.begin(), cache.m_facets, it);
+            closedState = it->m_closedState;
+            return it->m_mesh;
+            }
+        }
+    return nullptr;
+    }
+
+void GeometryStreamCursorReader::CacheBRepFacets(DgnElementId id, Utf8StringCR path, double tol, PolyfaceHeaderPtr mesh, int8_t closedState)
+    {
+    DbMutationStamp now;
+    if (!m_sharedNonIndexedCache || !m_hasCursorStamp || !CaptureDbMutationStamp(m_db, now) || now != m_cursorStamp)
+        return;
+    size_t const bytes = EstimateMeshBytes(*mesh) + sizeof(SharedNonIndexedSpatialCache::BRepFacets) + path.size();
+    if (bytes > kMaxCursorCacheBytes)
+        return;
+    auto& cache = *m_sharedNonIndexedCache;
+    std::lock_guard<std::mutex> lock(cache.m_mutex);
+    if (cache.m_facetStamp != now)
+        {
+        cache.m_facets.clear();
+        cache.m_facetBytes = 0;
+        cache.m_facetStamp = now;
+        }
+    static constexpr size_t kMaxFacetEntries = 256;
+    while (cache.m_facets.size() >= kMaxFacetEntries || cache.m_facetBytes + bytes > kMaxCursorCacheBytes)
+        {
+        cache.m_facetBytes -= cache.m_facets.back().m_bytes;
+        cache.m_facets.pop_back();
+        }
+    cache.m_facets.push_front({id, path, tol, std::move(mesh), closedState, bytes});
+    cache.m_facetBytes += bytes;
     }
 
 bool GeometryStreamCursorReader::ReadElementStream(ElementGeometryMeta const& meta, GeometryStreamR stream, Utf8StringR err)
