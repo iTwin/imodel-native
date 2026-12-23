@@ -298,6 +298,7 @@ ECSqlStatus MruStatementCache::PrepareUpdate(CachedWriteStatement& cachedStmt, b
     std::vector<PropertyMap const*> props;
 
     const auto timestampPropName = cachedStmt.GetCurrentTimeStampProperty();
+    cachedStmt.m_hasCurrentTimeStampProperty = !timestampPropName.empty();
     auto& classMap = cachedStmt.GetClassMap();
     ecsql.append(exactClass ? "UPDATE ONLY " : "UPDATE ").append(cachedStmt.GetClass().GetECSqlName()).append(" SET ");
     bool isFirst = true;
@@ -462,13 +463,13 @@ void MruStatementCache::Reset() {
 //----------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+-
-std::optional<DbResult> MruStatementCache::WithPartialUpdate(ECClassId classId, bool exactClass, BeJsConst inst, std::function<DbResult(CachedWriteStatement&, PartialValues const&)> fn) {
+std::optional<DbResult> MruStatementCache::WithPartialUpdate(ECClassId classId, bool exactClass, BeJsConst inst, std::function<DbResult(CachedWriteStatement&, PartialProperties const&)> fn) {
     BeMutexHolder _(m_mutex);
     auto full = TryGet(CacheKey(classId, WriterOp::Update, exactClass));
-    if (full == nullptr)
+    if (full == nullptr || full->HasCurrentTimeStampProperty())
         return std::nullopt;
 
-    PartialValues values;
+    PartialProperties props;
     std::vector<size_t> fullIndexes;
     bool mustMerge = false;
     inst.ForEachProperty([&](auto prop, auto val) {
@@ -480,7 +481,7 @@ std::optional<DbResult> MruStatementCache::WithPartialUpdate(ECClassId classId, 
             return FOREACH_ABORT;
         }
         size_t index = binder - full->GetBinders().data();
-        values.emplace_back(index, val);
+        props.emplace_back(index, prop);
         fullIndexes.push_back(index);
         return FOREACH_CONTINUE;
     });
@@ -489,8 +490,8 @@ std::optional<DbResult> MruStatementCache::WithPartialUpdate(ECClassId classId, 
 
     std::sort(fullIndexes.begin(), fullIndexes.end());
     fullIndexes.erase(std::unique(fullIndexes.begin(), fullIndexes.end()), fullIndexes.end());
-    for (auto& value : values)
-        value.first = std::lower_bound(fullIndexes.begin(), fullIndexes.end(), value.first) - fullIndexes.begin();
+    for (auto& prop : props)
+        prop.first = std::lower_bound(fullIndexes.begin(), fullIndexes.end(), prop.first) - fullIndexes.begin();
 
     Utf8String key;
     for (auto index : fullIndexes)
@@ -516,12 +517,11 @@ std::optional<DbResult> MruStatementCache::WithPartialUpdate(ECClassId classId, 
         for (auto index : fullIndexes)
             stmt->GetBinders().emplace_back(full->GetBinders()[index].GetPropertyMap(), stmt->GetStatement().GetBinder(i++));
         stmt->m_instanceIdIndex = i;
-        stmt->BuildPropertyIndexMap(m_addSupportForJsName);
         it = m_partialCache.insert({cacheKey, std::move(stmt)}).first;
     }
     it->second->GetStatement().ClearBindings();
     it->second->GetStatement().Reset();
-    return fn(*it->second, values);
+    return fn(*it->second, props);
 }
 
 //******************************Impl********************************
@@ -1202,6 +1202,17 @@ DbResult Impl::Insert(BeJsConst inst, InstanceWriter::InsertOptions const& optio
             return false;
         });
 
+        if (bindStatus.IsSuccess()) {
+            if (auto postBind = ctx.GetOptions().GetPostBindHandler()) {
+                bindStatus = postBind([&](Utf8CP name) -> std::optional<PropertyBinder> {
+                    auto prop = stmt.FindBinder(name);
+                    if (prop != nullptr)
+                        return PropertyBinder(prop->GetProperty(), prop->GetBinder());
+                    return std::nullopt;
+                });
+            }
+        }
+
         if (!bindStatus.IsSuccess()) {
             ctx.PrependError("Failed to bind property.");
             return BE_SQLITE_ERROR;
@@ -1265,14 +1276,14 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
         return BE_SQLITE_ERROR;
     }
 
-    // An incremental update sets only the supplied properties, so the stored ones need not be read. Handlers that can see or
-    // skip properties need the full statement and the stored values.
-    if (options.GetUseIncrementalUpdate() && options.GetUserPropertyHandler() == nullptr && options.GetCanBindHandler() == nullptr) {
-        auto partialRc = m_cache.WithPartialUpdate(classId, options.GetExactClass(), inst, [&](CachedWriteStatement& stmt, MruStatementCache::PartialValues const& values) {
+    // An incremental update sets only the supplied properties, so the stored ones need not be read. Handlers that can see,
+    // skip or bind additional properties need the full statement and the stored values.
+    if (options.GetUseIncrementalUpdate() && options.GetUserPropertyHandler() == nullptr && options.GetCanBindHandler() == nullptr && options.GetPostBindHandler() == nullptr) {
+        auto partialRc = m_cache.WithPartialUpdate(classId, options.GetExactClass(), inst, [&](CachedWriteStatement& stmt, MruStatementCache::PartialProperties const& props) {
             ECSqlStatus bindStatus = ECSqlStatus::Success;
-            for (auto& value : values) {
-                auto& binder = stmt.GetBinders()[value.first];
-                bindStatus = BindRootProperty(ctx, binder.GetPropertyMap(), binder.GetBinder(), value.second);
+            for (auto& prop : props) {
+                auto& binder = stmt.GetBinders()[prop.first];
+                bindStatus = BindRootProperty(ctx, binder.GetPropertyMap(), binder.GetBinder(), inst[prop.second.c_str()]);
                 if (!bindStatus.IsSuccess())
                     break;
             }
@@ -1300,6 +1311,14 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
         BeJsDocument storedStructs;
         // m_cache.GetECDb().GetInstanceRepository().Read(ECInstanceKey(classId, id), )
         if (options.GetUseIncrementalUpdate()) {
+            // Record binders that ForEachProperty will visit, so non-enumerable properties are not skipped here and left null.
+            bset<CachedBinder const*> suppliedBinders;
+            inst.ForEachProperty([&](auto prop, auto) {
+                if (auto binder = stmt.FindBinder(prop))
+                    suppliedBinders.insert(binder);
+                return FOREACH_CONTINUE;
+            });
+
             // bind any properties missing in the provided instance by reading it from db
             // if these properties are not binded they are otherwise set to null.
             InstanceReader::Position pos(id, classId);
@@ -1311,20 +1330,18 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
                 param.SetSkipReadOnlyProperties(true);
                 param.SetUseClassFullNameInsteadofClassName(options.GetUseJsNames());
                 row.GetJson(param).ForEachProperty([&](auto prop, auto val) {
-                    if (inst.hasMember(prop)) {
-                        if (val.isObject() && inst[prop].isObject()) {
-                            auto binder = stmt.FindBinder(prop);
-                            if (binder != nullptr && binder->GetProperty().GetIsStruct())
-                                storedStructs[prop].From(val);
-                        }
-                        return FOREACH_CONTINUE
+                    auto binder = stmt.FindBinder(prop);
+                    if (binder == nullptr)
+                        return FOREACH_CONTINUE;
+                    if (suppliedBinders.find(binder) != suppliedBinders.end()) {
+                        if (val.isObject() && binder->GetProperty().GetIsStruct())
+                            storedStructs[binder->GetProperty().GetName()].From(val);
+                        return FOREACH_CONTINUE;
                     }
 
-                    if (auto binder = stmt.FindBinder(prop)) {
-                        bindStatus = BindRootProperty(ctx, binder->GetPropertyMap(), binder->GetBinder(), val);
-                        if (!bindStatus.IsSuccess()) {
-                            return FOREACH_ABORT;
-                        }
+                    bindStatus = BindRootProperty(ctx, binder->GetPropertyMap(), binder->GetBinder(), val);
+                    if (!bindStatus.IsSuccess()) {
+                        return FOREACH_ABORT;
                     }
                     return FOREACH_CONTINUE;
                 });
@@ -1349,9 +1366,10 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
                     }
                 }
 
-                if (val.isObject() && storedStructs.isMember(prop)) {
+                auto& propName = binder->GetProperty().GetName();
+                if (val.isObject() && storedStructs.isMember(propName.c_str())) {
                     BeJsDocument merged;
-                    MergeStruct(merged, binder->GetProperty().GetAsStructProperty()->GetType(), storedStructs[prop], val);
+                    MergeStruct(merged, binder->GetProperty().GetAsStructProperty()->GetType(), storedStructs[propName.c_str()], val);
                     bindStatus = BindRootProperty(ctx, binder->GetPropertyMap(), binder->GetBinder(), merged);
                 } else {
                     bindStatus = BindRootProperty(ctx, binder->GetPropertyMap(), binder->GetBinder(), val);
@@ -1361,6 +1379,17 @@ DbResult Impl::Update(BeJsConst inst, InstanceWriter::UpdateOptions const& optio
                 }
                 return FOREACH_CONTINUE;
             });
+        }
+
+        if (bindStatus.IsSuccess()) {
+            if (auto postBind = ctx.GetOptions().GetPostBindHandler()) {
+                bindStatus = postBind([&](Utf8CP name) -> std::optional<PropertyBinder> {
+                    auto prop = stmt.FindBinder(name);
+                    if (prop != nullptr)
+                        return PropertyBinder(prop->GetProperty(), prop->GetBinder());
+                    return std::nullopt;
+                });
+            }
         }
 
         if (!bindStatus.IsSuccess()) {
@@ -1421,12 +1450,14 @@ DbResult Impl::Delete(BeJsConst inst, InstanceWriter::DeleteOptions const& optio
         return BE_SQLITE_READONLY;
     }
 
-    ECInstanceKey key;
-    if (!TryGetInstanceKey(key, inst, ctx.GetOptions().GetUseJsNames() ? JsFormat::JsName : JsFormat::Standard, options.GetConvertClassIdsToClassNames())) {
+    ECInstanceId id;
+    ECClassId classId = options.GetClassId();
+    const JsFormat fmt = ctx.GetOptions().GetUseJsNames() ? JsFormat::JsName : JsFormat::Standard;
+    if (!TryGetId(id, inst, fmt) || (!classId.IsValid() && !TryGetClassId(classId, inst, fmt, options.GetConvertClassIdsToClassNames()))) {
         ctx.SetError("Failed to get ECInstanceId/id and ECClassId/className/classFullName.");
         return BE_SQLITE_ERROR;
     }
-    return Delete(key, options);
+    return Delete(ECInstanceKey(classId, id), options);
 }
 
 //----------------------------------------------------------------------------------

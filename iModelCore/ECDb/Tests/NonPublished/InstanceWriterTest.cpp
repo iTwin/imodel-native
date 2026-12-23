@@ -2355,6 +2355,47 @@ TEST_F(InstanceWriterFixture, ClassIdAndInstanceIdOptions) {
         ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, doc, opt)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
         EXPECT_STREQ((derivedHex + "|a2|3|d2").c_str(), readRow().c_str());
     }
+
+    const auto exists = [&](ECInstanceId id) {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT 1 FROM ts.Base WHERE ECInstanceId = ?"));
+        stmt.BindId(1, id);
+        return BE_SQLITE_ROW == stmt.Step();
+    };
+
+    // Delete(BeJsConst, DeleteOptions) honors UseClassId when the class is omitted from JSON.
+    {
+        ECInstanceKey key2;
+        BeJsDocument doc;
+        doc.Parse(R"json({ "a": "a3", "d": "d3" })json");
+        InstanceWriter::InsertOptions insertOpt;
+        insertOpt.UseJsNames(true);
+        insertOpt.UseClassId(derivedId);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, insertOpt, key2)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        ASSERT_TRUE(exists(key2.GetInstanceId()));
+
+        BeJsDocument delDoc;
+        delDoc["id"] = key2.GetInstanceId().ToHexStr();
+        InstanceWriter::DeleteOptions delOpt;
+        delOpt.UseJsNames(true);
+        delOpt.UseClassId(derivedId);
+        delOpt.UseExactClass(true);
+        ASSERT_EQ(BE_SQLITE_DONE, m_ecdb.GetInstanceWriter().Delete(delDoc, delOpt)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_FALSE(exists(key2.GetInstanceId()));
+    }
+
+    // UseClassId also wins over a conflicting className in Delete(BeJsConst, DeleteOptions).
+    {
+        BeJsDocument delDoc;
+        delDoc["id"] = key.GetInstanceId().ToHexStr();
+        delDoc["className"] = "TestSchema.Base";
+        InstanceWriter::DeleteOptions delOpt;
+        delOpt.UseJsNames(true);
+        delOpt.UseClassId(derivedId);
+        delOpt.UseExactClass(true);
+        ASSERT_EQ(BE_SQLITE_DONE, m_ecdb.GetInstanceWriter().Delete(delDoc, delOpt)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_FALSE(exists(key.GetInstanceId()));
+    }
 }
 
 //---------------------------------------------------------------------------------------
@@ -2511,9 +2552,132 @@ TEST_F(InstanceWriterFixture, IncrementalUpdateSetsOnlySuppliedProperties) {
         EXPECT_STREQ("a2|100|1.5|x1|y1|d0", readRow().c_str());
     }
 
+    // A post-bind handler runs after input properties are bound and can bind properties that were not supplied.
+    {
+        InstanceWriter::UpdateOptions opt;
+        opt.SetPostBindHandler([](PropertyBinder::Finder finder) {
+            auto binder = finder("d");
+            if (!binder.has_value())
+                return ECSqlStatus::Error;
+            return binder->GetBinder().BindText("fromPostBind", IECSqlBinder::MakeCopy::Yes);
+        });
+        ASSERT_EQ(BE_SQLITE_DONE, updateRow(R"json(, "a": "a3")json", opt)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+        EXPECT_STREQ("a3|100|1.5|x1|y1|fromPostBind", readRow().c_str());
+    }
+
+    // Pairing CanBindHandler with PostBindHandler on insert and full update overrides a property even when omitted.
+    {
+        ECInstanceKey key2;
+        BeJsDocument insertDoc;
+        insertDoc.Parse(R"json({ "className": "TestSchema.Derived", "a": "ignored", "b": 7 })json");
+        InstanceWriter::InsertOptions insertOpt;
+        insertOpt.UseJsNames(true);
+        insertOpt.SetCanBindHandler([](ECPropertyCR prop) { return !prop.GetName().Equals("a"); });
+        insertOpt.SetPostBindHandler([](PropertyBinder::Finder finder) {
+            auto binder = finder("a");
+            return binder.has_value() ? binder->GetBinder().BindText("postInsert", IECSqlBinder::MakeCopy::Yes) : ECSqlStatus::Error;
+        });
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, insertDoc, insertOpt, key2)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+
+        BeJsDocument fullUpdateDoc;
+        fullUpdateDoc.Parse(Utf8PrintfString(R"json({ "id": "%s", "className": "TestSchema.Derived", "b": 8 })json", key2.GetInstanceId().ToHexStr().c_str()));
+        InstanceWriter::UpdateOptions updateOpt;
+        updateOpt.UseJsNames(true);
+        updateOpt.UseIncrementalUpdate(false);
+        updateOpt.SetCanBindHandler([](ECPropertyCR prop) { return !prop.GetName().Equals("a"); });
+        updateOpt.SetPostBindHandler([](PropertyBinder::Finder finder) {
+            auto binder = finder("a");
+            return binder.has_value() ? binder->GetBinder().BindText("postFull", IECSqlBinder::MakeCopy::Yes) : ECSqlStatus::Error;
+        });
+        ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, fullUpdateDoc, updateOpt)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+
+        ECSqlStatement stmt;
+        ASSERT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT a, b FROM ts.Derived WHERE ECInstanceId = ?"));
+        stmt.BindId(1, key2.GetInstanceId());
+        ASSERT_EQ(BE_SQLITE_ROW, stmt.Step());
+        EXPECT_STREQ("postFull", stmt.GetValueText(0));
+        EXPECT_EQ(8, stmt.GetValueInt(1));
+    }
+
     // An invalid value is still rejected.
     EXPECT_EQ(BE_SQLITE_ERROR, updateRow(R"json(, "arr": ["notAnInt"])json", InstanceWriter::UpdateOptions()));
-    EXPECT_STREQ("a2|100|1.5|x1|y1|d0", readRow().c_str());
+    EXPECT_STREQ("a3|100|1.5|x1|y1|fromPostBind", readRow().c_str());
+}
+
+//---------------------------------------------------------------------------------------
+// An incremental update of a class with ClassHasCurrentTimeStampProperty that only supplies properties in a joined
+// subclass table still fires the base table's current-timestamp trigger.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+TEST_F(InstanceWriterFixture, IncrementalUpdateFiresBaseTableCurrentTimeStampTrigger) {
+    static Utf8CP schemaXml = R"xml(<ECSchema schemaName="TestJoinedTs" alias="tjt" version="1.0.0" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.2">
+        <ECSchemaReference name="CoreCustomAttributes" version="01.00.00" alias="CoreCA" />
+        <ECSchemaReference name="ECDbMap" version="02.00.00" alias="ecdbmap" />
+        <ECEntityClass typeName="Base">
+            <ECCustomAttributes>
+                <ClassMap xmlns="ECDbMap.02.00.00">
+                    <MapStrategy>TablePerHierarchy</MapStrategy>
+                </ClassMap>
+                <JoinedTablePerDirectSubclass xmlns="ECDbMap.02.00.00" />
+                <ClassHasCurrentTimeStampProperty xmlns="CoreCustomAttributes.01.00.00">
+                    <PropertyName>LastMod</PropertyName>
+                </ClassHasCurrentTimeStampProperty>
+            </ECCustomAttributes>
+            <ECProperty propertyName="LastMod" typeName="dateTime" readOnly="True">
+                <ECCustomAttributes>
+                    <DateTimeInfo xmlns="CoreCustomAttributes.01.00.00">
+                        <DateTimeKind>Utc</DateTimeKind>
+                    </DateTimeInfo>
+                </ECCustomAttributes>
+            </ECProperty>
+            <ECProperty propertyName="BaseProp" typeName="string" />
+        </ECEntityClass>
+        <ECEntityClass typeName="Child">
+            <BaseClass>Base</BaseClass>
+            <ECProperty propertyName="ChildProp" typeName="string" />
+        </ECEntityClass>
+    </ECSchema>)xml";
+
+    ASSERT_EQ(SUCCESS, SetupECDb(BeTest::GetNameOfCurrentTest(), SchemaItem(schemaXml)));
+
+    ECInstanceKey key;
+    {
+        BeJsDocument doc;
+        doc.Parse(R"json({ "className": "TestJoinedTs.Child", "baseProp": "b0", "childProp": "c0" })json");
+        InstanceWriter::InsertOptions opt;
+        opt.UseJsNames(true);
+        ASSERT_EQ(BE_SQLITE_DONE, InsertInstance(m_ecdb, doc, opt, key)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+
+    const auto readLastMod = [&]() {
+        ECSqlStatement stmt;
+        EXPECT_EQ(ECSqlStatus::Success, stmt.Prepare(m_ecdb, "SELECT LastMod, BaseProp, ChildProp FROM tjt.Child WHERE ECInstanceId = ?"));
+        stmt.BindId(1, key.GetInstanceId());
+        EXPECT_EQ(BE_SQLITE_ROW, stmt.Step());
+        return std::make_tuple(stmt.GetValueDateTime(0).ToString(), Utf8String(stmt.GetValueText(1)), Utf8String(stmt.GetValueText(2)));
+    };
+
+    ASSERT_EQ(BE_SQLITE_OK, m_ecdb.ExecuteSql(Utf8PrintfString("UPDATE tjt_Base SET LastMod = julianday('2000-01-01') WHERE Id = %s", key.GetInstanceId().ToString().c_str()).c_str()));
+    auto [beforeMod, beforeBase, beforeChild] = readLastMod();
+    ASSERT_STREQ("b0", beforeBase.c_str());
+    ASSERT_STREQ("c0", beforeChild.c_str());
+
+    // Supply only ChildProp, which maps to the joined subclass table tjt_Child.
+    {
+        BeJsDocument doc;
+        doc["id"] = key.GetInstanceId().ToHexStr();
+        doc["className"] = "TestJoinedTs.Child";
+        doc["childProp"] = "c1";
+        InstanceWriter::UpdateOptions opt;
+        opt.UseJsNames(true);
+        opt.UseIncrementalUpdate(true);
+        ASSERT_EQ(BE_SQLITE_DONE, UpdateInstance(m_ecdb, doc, opt)) << m_ecdb.GetInstanceWriter().GetLastError().c_str();
+    }
+
+    auto [afterMod, afterBase, afterChild] = readLastMod();
+    EXPECT_STREQ("b0", afterBase.c_str());
+    EXPECT_STREQ("c1", afterChild.c_str());
+    EXPECT_STRNE(beforeMod.c_str(), afterMod.c_str());
 }
 
 //---------------------------------------------------------------------------------------

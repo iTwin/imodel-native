@@ -46,6 +46,7 @@ public:
         using CustomBindHandler = std::function<PropertyHandlerResult(ECN::ECPropertyCR, IECSqlBinder&, BeJsConst, BeJsConst, ECSqlStatus&)>;
         using UserPropertyHandler = std::function<PropertyHandlerResult(Utf8CP, BeJsConst, PropertyBinder::Finder, ECSqlStatus&)>;
         using CanBindHanlder = std::function<bool(ECN::ECPropertyCR)>;
+        using PostBindHandler = std::function<ECSqlStatus(PropertyBinder::Finder)>;
 
     protected:
         bool m_useJsName;
@@ -54,6 +55,7 @@ public:
         UserPropertyHandler m_userPropertyHandler;
         CustomBindHandler m_customBindHandler;
         CanBindHanlder m_canBindHandler;
+        PostBindHandler m_postBindHandler;
         WriterOp m_op;
 
     public:
@@ -70,6 +72,7 @@ public:
         CustomBindHandler GetCustomBindHandler() const { return m_customBindHandler; }
         CanBindHanlder GetCanBindHandler() const { return m_canBindHandler; }
         UserPropertyHandler GetUserPropertyHandler() const { return m_userPropertyHandler; }
+        PostBindHandler GetPostBindHandler() const { return m_postBindHandler; }
         Options& UseJsNames(bool v) {
             m_useJsName = v;
             return *this;
@@ -88,6 +91,12 @@ public:
         }
         Options& SetCanBindHandler(CanBindHanlder handler) {
             m_canBindHandler = handler;
+            return *this;
+        }
+        //! Called after the properties of the instance are bound and before the statement is executed.
+        //! On an incremental update, setting this uses the full update statement so that any writable property can be bound.
+        Options& SetPostBindHandler(PostBindHandler handler) {
+            m_postBindHandler = handler;
             return *this;
         }
         InsertOptions& asInsert() {
@@ -125,10 +134,10 @@ public:
         //! When true, only the properties that the instance supplies are changed, and the others keep their stored values.
         //! Otherwise, every property that the instance does not supply is set to null.
         //! A supplied struct object is merged with the stored struct, so that its omitted members are kept.
-        //! @remarks When no UserPropertyHandler or CanBindHandler is set and no struct object is supplied, the update sets
-        //! only the supplied properties and does not read the stored instance, and a CustomBindHandler is called only for
-        //! the supplied properties. Otherwise, the update reads the stored instance and writes every property, and a
-        //! CustomBindHandler is also called for the stored values that are written back.
+        //! @remarks When no UserPropertyHandler, CanBindHandler or PostBindHandler is set, the class has no current-timestamp
+        //! property, and no struct object is supplied, the update sets only the supplied properties and does not read the stored
+        //! instance, and a CustomBindHandler is called only for the supplied properties. Otherwise, the update reads the stored
+        //! instance and writes every property, and a CustomBindHandler is also called for the stored values that are written back.
         UpdateOptions& UseIncrementalUpdate(bool v) {
             m_useIncrementalUpdate = v;
             return *this;

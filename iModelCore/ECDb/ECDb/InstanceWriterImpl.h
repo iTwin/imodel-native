@@ -88,6 +88,7 @@ struct InstanceWriter::Impl final {
             ECSqlStatement m_stmt;
             BinderList m_propertyBinders = {};
             int m_instanceIdIndex = -1;
+            bool m_hasCurrentTimeStampProperty = false;
 
             // for now us hash table
             std::unordered_map<Utf8String, CachedBinder*> m_propertyIndexMap;
@@ -96,6 +97,7 @@ struct InstanceWriter::Impl final {
         public:
             CachedWriteStatement(ClassMap const& cls) : m_classMap(&cls) {}
             Utf8String GetCurrentTimeStampProperty() const;
+            bool HasCurrentTimeStampProperty() const { return m_hasCurrentTimeStampProperty; }
             ECClassCR GetClass() const { return m_classMap->GetClass(); }
             ClassMap const& GetClassMap() const { return *m_classMap; }
             ECSqlStatement& GetStatement() { return m_stmt; }
@@ -131,12 +133,14 @@ struct InstanceWriter::Impl final {
         DbResult WithInsert(ECClassId classId, std::function<DbResult(CachedWriteStatement&)> fn);
         DbResult WithUpdate(ECClassId classId, bool exactClass, std::function<DbResult(CachedWriteStatement&)> fn);
         DbResult WithDelete(ECClassId classId, bool exactClass, std::function<DbResult(CachedWriteStatement&)> fn);
-        // The supplied values of a partial update, by the index of their binder in the partial statement.
-        using PartialValues = std::vector<std::pair<size_t, BeJsConst>>;
+        // The supplied properties of a partial update: binder index in the partial statement and property name in inst.
+        // Property names are stored rather than BeJsConst values so N-API handles do not outlive ForEachProperty's HandleScope.
+        using PartialProperties = std::vector<std::pair<size_t, Utf8String>>;
         // Calls fn with a statement that updates only the properties that inst supplies. Returns nullopt, without calling fn,
-        // when the instance supplies no property or a struct object that must be merged with the stored struct.
+        // when the class has a current-timestamp property (whose base-table trigger must still fire) or the instance supplies
+        // no property or a struct object that must be merged with the stored struct.
         // Properties without a binder are ignored, so this must not be used with a UserPropertyHandler.
-        std::optional<DbResult> WithPartialUpdate(ECClassId classId, bool exactClass, BeJsConst inst, std::function<DbResult(CachedWriteStatement&, PartialValues const&)> fn);
+        std::optional<DbResult> WithPartialUpdate(ECClassId classId, bool exactClass, BeJsConst inst, std::function<DbResult(CachedWriteStatement&, PartialProperties const&)> fn);
     };
     //---------------------------------------------------------------------------------------
     // @bsistruct

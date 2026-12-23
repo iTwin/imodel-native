@@ -935,7 +935,22 @@ struct AspectBatch {
     }
 };
 
-// Binds the owner of an aspect to its Element navigation property, whatever the props say about it.
+// Skips the Element navigation property during input enumeration so that bindOwnerPost can bind the validated owner once.
+bool skipOwner(ECPropertyCR prop) {
+    return !prop.GetIsNavigation() || !prop.GetName().Equals("Element");
+}
+
+// Binds the validated owner of an aspect to its Element navigation property, independent of input enumeration.
+InstanceWriter::Options::PostBindHandler bindOwnerPost(DgnElementId ownerId, ECClassId relClassId) {
+    return [ownerId, relClassId](PropertyBinder::Finder finder) {
+        auto binder = finder("Element");
+        if (!binder.has_value())
+            return ECSqlStatus::Error;
+        return binder->GetBinder().BindNavigation(ownerId, relClassId);
+    };
+}
+
+// Binds the owner of an aspect to its Element navigation property when it is enumerated by an incremental update.
 InstanceWriter::Options::CustomBindHandler bindOwner(DgnElementId ownerId, ECClassId relClassId) {
     return [ownerId, relClassId](ECPropertyCR prop, IECSqlBinder& binder, BeJsConst, BeJsConst, ECSqlStatus& rc) {
         if (!prop.GetIsNavigation() || !prop.GetName().Equals("Element"))
@@ -980,10 +995,12 @@ Napi::Array JsInterop::InsertElementAspects(DgnDbR db, Napi::Array input) {
         DgnElementId ownerId = owner->GetElementId();
         ECClassCP aspectClassP = &aspectClass;
         batch.Processed(ownerId, aspectClass.GetId(), hookArg, [&batch, &writer, &ids, aspectClassP, ownerId, relClassId, isUnique, obj, i]() {
+            Napi::HandleScope scope(obj.Env());
             InstanceWriter::InsertOptions options;
             options.UseJsNames(true);
             options.UseClassId(aspectClassP->GetId());
-            options.SetCustomBindHandler(bindOwner(ownerId, relClassId));
+            options.SetCanBindHandler(skipOwner);
+            options.SetPostBindHandler(bindOwnerPost(ownerId, relClassId));
             if (isUnique) {
                 ECInstanceKey existing = batch.FindUniqueAspect(*aspectClassP, ownerId);
                 if (existing.IsValid()) {
@@ -1060,13 +1077,19 @@ void JsInterop::UpdateElementAspects(DgnDbR db, Napi::Array input, bool incremen
             batch.Fail(DgnDbStatus::BadSchema, Utf8PrintfString("the class of aspect %s is not found", stored.GetInstanceId().ToHexStr().c_str()));
 
         batch.Processed(owner->GetElementId(), aspectClass.GetId(), hookArg, [&batch, &writer, incremental, obj, stored, storedOwnerId, storedRelClassId, i]() {
+            Napi::HandleScope scope(obj.Env());
             InstanceWriter::UpdateOptions options;
             options.UseJsNames(true);
             options.UseIncrementalUpdate(incremental);
             options.UseInstanceId(stored.GetInstanceId());
             options.UseClassId(stored.GetClassId());
             options.UseExactClass(true);
-            options.SetCustomBindHandler(bindOwner(storedOwnerId, storedRelClassId));
+            if (incremental) {
+                options.SetCustomBindHandler(bindOwner(storedOwnerId, storedRelClassId));
+            } else {
+                options.SetCanBindHandler(skipOwner);
+                options.SetPostBindHandler(bindOwnerPost(storedOwnerId, storedRelClassId));
+            }
             DbResult rc = writer.Update(BeJsConst(obj), options);
             if (BE_SQLITE_DONE != rc)
                 return batch.WriteFailed(rc, Utf8PrintfString("failed to update props[%u]: %s", i, writer.GetLastError().c_str()));
