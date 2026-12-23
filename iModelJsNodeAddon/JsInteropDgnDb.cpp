@@ -781,6 +781,7 @@ struct AspectBatch {
 
     struct Owner {
         DgnElementId m_id;
+        bool m_readOnlyDomain;
         bvector<Write> m_writes;
     };
 
@@ -789,6 +790,7 @@ struct AspectBatch {
     Utf8CP m_functionName;
     bvector<Owner> m_owners;
     bmap<DgnElementId, size_t> m_ownerIndex;
+    bset<DgnElementId> m_extraCacheDropOwners;
     bvector<std::pair<DgnClassId, Napi::Object>> m_hookArgs;
     DbResult m_writeRc = BE_SQLITE_OK;
     Utf8String m_writeError;
@@ -889,11 +891,12 @@ struct AspectBatch {
     }
 
     // Queues the write of the aspect so that it is performed when its owner is updated, once, by Finish.
-    void Processed(DgnElementId ownerId, DgnClassId classId, Napi::Object hookArg, Write write) {
+    void Processed(DgnElementCR owner, DgnClassId classId, Napi::Object hookArg, Write write) {
+        DgnElementId ownerId = owner.GetElementId();
         auto found = m_ownerIndex.find(ownerId);
         if (found == m_ownerIndex.end()) {
             found = m_ownerIndex.Insert(ownerId, m_owners.size()).first;
-            m_owners.push_back(Owner{ownerId, {}});
+            m_owners.push_back(Owner{ownerId, m_lastModOnly && owner.GetElementHandler().GetDomain().IsReadonly(), {}});
         }
         m_owners[found->second].m_writes.push_back(std::move(write));
         m_hookArgs.push_back(std::make_pair(classId, hookArg));
@@ -941,17 +944,19 @@ struct AspectBatch {
             m_db.CallJsHandlerMethod(hook.first, postHook, hook.second);
     }
 
-    // Writes the queued aspects, then sets only the LastMod of each owning element instead of updating it. The handlers of the
-    // owning elements and their parents are not called.
+    // Sets only the LastMod of each owning element instead of updating it, then writes the queued aspects and drops any
+    // cached aspects on loaded owners. The handlers of the owning elements, their models, and their parents are not called.
     void TouchOwners() {
-        for (auto& owner : m_owners) {
-            for (auto& write : owner.m_writes) {
-                if (!write())
-                    FailSql(m_writeRc, m_writeError);
-            }
-        }
         if (m_owners.empty())
             return;
+        if (m_db.IsReadonly())
+            Fail(DgnDbStatus::ReadOnly, Utf8PrintfString("failed to update owning element %s", m_owners[0].m_id.ToHexStr().c_str()));
+        for (auto& owner : m_owners) {
+            if (owner.m_readOnlyDomain)
+                Fail(DgnDbStatus::ReadOnlyDomain, Utf8PrintfString("failed to update owning element %s", owner.m_id.ToHexStr().c_str()));
+        }
+        // Touch owning elements before writing aspects so a missing owner (e.g., deleted by a pre-handler) fails before
+        // any aspect rows are written.
         CachedStatementPtr stmt = m_db.GetCachedStatement("UPDATE " BIS_TABLE(BIS_CLASS_Element) " SET LastMod=julianday('now') WHERE Id=?");
         if (!stmt.IsValid())
             Fail(DgnDbStatus::SQLiteError, "failed to prepare the update of the owning elements");
@@ -963,9 +968,23 @@ struct AspectBatch {
             if (1 != m_db.GetModifiedRowCount())
                 Fail(DgnDbStatus::NotFound, Utf8PrintfString("owning element %s no longer exists", owner.m_id.ToHexStr().c_str()));
             stmt->Reset();
-            // LastMod is not cached on the element, but its aspects may be. Update drops them from the original element.
+        }
+        for (auto& owner : m_owners) {
+            for (auto& write : owner.m_writes) {
+                if (!write())
+                    FailSql(m_writeRc, m_writeError);
+            }
+        }
+        // LastMod is not cached on the element, but its aspects may be. Update drops them from the original element.
+        for (auto& owner : m_owners) {
             if (DgnElementCP loaded = m_db.Elements().FindLoadedElement(owner.m_id))
                 loaded->DropCachedAspects();
+        }
+        for (DgnElementId extraOwnerId : m_extraCacheDropOwners) {
+            if (m_ownerIndex.find(extraOwnerId) == m_ownerIndex.end()) {
+                if (DgnElementCP loaded = m_db.Elements().FindLoadedElement(extraOwnerId))
+                    loaded->DropCachedAspects();
+            }
         }
     }
 };
@@ -1014,7 +1033,7 @@ Napi::Array JsInterop::InsertElementAspects(DgnDbR db, Napi::Array input, bool l
         // same element and class wins.
         DgnElementId ownerId = owner->GetElementId();
         ECClassCP aspectClassP = &aspectClass;
-        batch.Processed(ownerId, aspectClass.GetId(), hookArg, [&batch, &writer, &ids, aspectClassP, ownerId, relClassId, isUnique, obj, i]() {
+        batch.Processed(*owner, aspectClass.GetId(), hookArg, [&batch, &writer, &ids, aspectClassP, ownerId, relClassId, isUnique, obj, i]() {
             InstanceWriter::InsertOptions options;
             options.UseJsNames(true);
             options.UseClassId(aspectClassP->GetId());
@@ -1094,7 +1113,9 @@ void JsInterop::UpdateElementAspects(DgnDbR db, Napi::Array input, bool incremen
         if (nullptr == db.Schemas().GetClass(stored.GetClassId()))
             batch.Fail(DgnDbStatus::BadSchema, Utf8PrintfString("the class of aspect %s is not found", stored.GetInstanceId().ToHexStr().c_str()));
 
-        batch.Processed(owner->GetElementId(), aspectClass.GetId(), hookArg, [&batch, &writer, incremental, obj, stored, storedOwnerId, storedRelClassId, i]() {
+        if (lastModOnly && storedOwnerId != owner->GetElementId())
+            batch.m_extraCacheDropOwners.insert(storedOwnerId);
+        batch.Processed(*owner, aspectClass.GetId(), hookArg, [&batch, &writer, incremental, obj, stored, storedOwnerId, storedRelClassId, i]() {
             InstanceWriter::UpdateOptions options;
             options.UseJsNames(true);
             options.UseIncrementalUpdate(incremental);
@@ -1140,7 +1161,7 @@ void JsInterop::DeleteElementAspects(DgnDbR db, Napi::Array input, bool lastModO
         hookArg.Set("elementId", Napi::String::New(input.Env(), owner->GetElementId().ToHexStr().c_str()));
         db.CallJsHandlerMethod(classId, "onDelete", hookArg);
 
-        batch.Processed(owner->GetElementId(), classId, hookArg, [&batch, &writer, classId, aspectId]() {
+        batch.Processed(*owner, classId, hookArg, [&batch, &writer, classId, aspectId]() {
             DbResult rc = writer.Delete(ECInstanceKey(classId, aspectId), InstanceWriter::DeleteOptions().UseExactClass(true));
             if (BE_SQLITE_DONE != rc)
                 return batch.WriteFailed(rc, Utf8PrintfString("failed to delete aspect %s: %s", aspectId.ToHexStr().c_str(), writer.GetLastError().c_str()));

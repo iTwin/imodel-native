@@ -6,6 +6,7 @@
 #include <Bentley/BeTimeUtilities.h>
 #include <DgnPlatform/PlatformLib.h>
 #include <DgnPlatform/WebMercator.h>
+#include <ECDb/InstanceWriter.h>
 
 USING_NAMESPACE_BENTLEY_SQLITE
 USING_NAMESPACE_BENTLEY_SQLITE_EC
@@ -934,4 +935,103 @@ TEST_F(ElementAspectTests, PresentationRuleScenarios)
             }
         ASSERT_EQ(6, aspectCount);
         }
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+TEST_F(ElementAspectTests, DropCachedAspects)
+    {
+    SetupSeedProject();
+    DgnCategoryId categoryId = DgnDbTestUtils::InsertSpatialCategory(*m_db, "DropCacheCategory");
+    PhysicalModelPtr physicalModel = DgnDbTestUtils::InsertPhysicalModel(*m_db, "DropCacheModel");
+
+    ECN::ECClassCP uniqueClass = m_db->Schemas().GetClass(DPTEST_SCHEMA_NAME, DPTEST_CLASS_TestUniqueAspectNoHandler);
+    ECN::ECClassCP multiClass = m_db->Schemas().GetClass(DPTEST_SCHEMA_NAME, DPTEST_CLASS_TestMultiAspectNoHandler);
+    ASSERT_TRUE(nullptr != uniqueClass);
+    ASSERT_TRUE(nullptr != multiClass);
+
+    TestElementPtr tempEl = TestElement::Create(*m_db, physicalModel->GetModelId(), categoryId);
+    ASSERT_TRUE(tempEl.IsValid());
+
+    auto uAspect = DgnElement::UniqueAspect::CreateAspect(*m_db, *uniqueClass);
+    ASSERT_TRUE(uAspect.IsValid());
+    ASSERT_EQ(DgnDbStatus::Success, uAspect->SetPropertyValue(DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty, ECN::ECValue("u1")));
+    DgnElement::UniqueAspect::SetAspect(*tempEl, *uAspect);
+
+    auto mAspect = DgnElement::MultiAspect::CreateAspect(*m_db, *multiClass);
+    ASSERT_TRUE(mAspect.IsValid());
+    ASSERT_EQ(DgnDbStatus::Success, mAspect->SetPropertyValue(DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty, ECN::ECValue("m1")));
+    DgnElement::MultiAspect::AddAspect(*tempEl, *mAspect);
+
+    DgnElementCPtr el = tempEl->Insert();
+    ASSERT_TRUE(el.IsValid());
+
+    ECInstanceId uniqueId;
+    ECInstanceId multiId;
+        {
+        CachedECSqlStatementPtr stmt = m_db->GetPreparedECSqlStatement("SELECT ECInstanceId FROM " DPTEST_SCHEMA(DPTEST_CLASS_TestUniqueAspectNoHandler) " WHERE Element.Id=?");
+        stmt->BindId(1, el->GetElementId());
+        ASSERT_EQ(BE_SQLITE_ROW, stmt->Step());
+        uniqueId = stmt->GetValueId<ECInstanceId>(0);
+        }
+        {
+        CachedECSqlStatementPtr stmt = m_db->GetPreparedECSqlStatement("SELECT ECInstanceId FROM " DPTEST_SCHEMA(DPTEST_CLASS_TestMultiAspectNoHandler) " WHERE Element.Id=?");
+        stmt->BindId(1, el->GetElementId());
+        ASSERT_EQ(BE_SQLITE_ROW, stmt->Step());
+        multiId = stmt->GetValueId<ECInstanceId>(0);
+        }
+    ASSERT_TRUE(uniqueId.IsValid());
+    ASSERT_TRUE(multiId.IsValid());
+
+    // Populate cached aspects on the loaded element and attach unrelated AppData.
+    AssertUniqueAspectPropertyValue("u1", *el, *uniqueClass, DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty);
+    AssertMultiAspectPropertyValue("m1", *el, *multiClass, multiId, DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty);
+
+    struct DummyAppData : DgnElement::AppData
+        {
+        static Key const& GetKey() { static Key s_key; return s_key; }
+        };
+    el->AddAppData(DummyAppData::GetKey(), new DummyAppData());
+
+    // Update both aspects directly via InstanceWriter without calling DgnElement::Update.
+    auto& writer = m_db->GetInstanceWriter();
+        {
+        BeJsDocument doc;
+        doc[DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty] = "u2";
+        InstanceWriter::UpdateOptions opts;
+        opts.UseIncrementalUpdate(true);
+        opts.UseInstanceId(uniqueId);
+        opts.UseClassId(uniqueClass->GetId());
+        opts.UseExactClass(true);
+        ASSERT_EQ(BE_SQLITE_DONE, writer.Update(BeJsConst(doc), opts));
+        }
+        {
+        BeJsDocument doc;
+        doc[DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty] = "m2";
+        InstanceWriter::UpdateOptions opts;
+        opts.UseIncrementalUpdate(true);
+        opts.UseInstanceId(multiId);
+        opts.UseClassId(multiClass->GetId());
+        opts.UseExactClass(true);
+        ASSERT_EQ(BE_SQLITE_DONE, writer.Update(BeJsConst(doc), opts));
+        }
+
+    // Without DropCachedAspects, the loaded element still serves the stale cached aspects.
+    AssertUniqueAspectPropertyValue("u1", *el, *uniqueClass, DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty);
+    AssertMultiAspectPropertyValue("m1", *el, *multiClass, multiId, DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty);
+
+    // DropCachedAspects clears cached aspects while preserving unrelated AppData.
+    el->DropCachedAspects();
+    ASSERT_TRUE(el->FindAppData(DummyAppData::GetKey()).IsValid());
+    AssertUniqueAspectPropertyValue("u2", *el, *uniqueClass, DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty);
+    AssertMultiAspectPropertyValue("m2", *el, *multiClass, multiId, DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty);
+
+    // Staged (pending) aspect changes on a copy-for-edit are preserved by DropCachedAspects.
+    DgnElementPtr editEl = el->CopyForEdit();
+    SetUniqueAspectPropertyValue(*editEl, *uniqueClass, DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty, "u-staged");
+    SetMultiAspectPropertyValue(*editEl, *multiClass, multiId, DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty, "m-staged");
+    editEl->DropCachedAspects();
+    AssertUniqueAspectPropertyValue("u-staged", *editEl, *uniqueClass, DPTEST_TEST_UNIQUE_ASPECT_TestUniqueAspectProperty);
+    AssertMultiAspectPropertyValue("m-staged", *editEl, *multiClass, multiId, DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty);
     }
