@@ -17,8 +17,5 @@
   "author": {
     "name": "Bentley Systems, Inc.",
     "url": "www.bentley.com"
-  },
-   "scripts": {
-    "postinstall": "node ./installNativePlatform.js"
-   }
+  }
 }

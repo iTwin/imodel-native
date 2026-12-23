@@ -4,7 +4,7 @@ Copyright © 2019-2023 Bentley Systems, Incorporated. All rights reserved.
 
 ## Description
 
-The `@bentley/imodeljs-native` package is responsible for installing the appropriate platform-specific native module.
+`@bentley/imodeljs-native` declares the platform binaries as optional dependencies so the package manager installs the one for your operating system and CPU. The matching binary is required at runtime. Keep optional dependencies enabled when installing and deploying the backend. No install script is required.
 
 ## License
 

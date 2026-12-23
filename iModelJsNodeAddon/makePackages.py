@@ -10,6 +10,7 @@
 import os
 import sys
 import re
+import json
 import shutil
 import subprocess
 import glob
@@ -106,7 +107,7 @@ def generate_imodeljs_native_platform_api(outdirParent, parentSourceDir, package
     packageTemplateFileName = 'package.json.template'
 
     # Copy some files into place without modifying them.
-    filesToCopy = ['installNativePlatform.js', 'README.md', 'LICENSE.md']
+    filesToCopy = ['README.md', 'LICENSE.md']
 
     for fileToCopy in filesToCopy:
         shutil.copyfile(os.path.join(apiSourceDir, fileToCopy), os.path.join(outputpackagedir, fileToCopy))
@@ -119,9 +120,16 @@ def generate_imodeljs_native_platform_api(outdirParent, parentSourceDir, package
 
     # Generate the package.json file
     dstpackagefile = os.path.join(outputpackagedir, 'package.json')
-    shutil.copyfile(os.path.join(apiSourceDir, packageTemplateFileName), dstpackagefile)
-
-    writePackageJson(dstpackagefile, PACKAGE_VERSION = packageVersion)
+    with open(os.path.join(apiSourceDir, packageTemplateFileName), encoding='utf-8') as template:
+        package = json.load(template)
+    package['version'] = packageVersion.lower()
+    package['optionalDependencies'] = {
+        f"@bentley/imodeljs-{platform['NodeOS']}-{platform['NodeCPU']}".lower(): package['version']
+        for platform in SUPPORTED_PLATFORMS.values()
+    }
+    with open(dstpackagefile, 'w', encoding='utf-8') as output:
+        json.dump(package, output, indent=2)
+        output.write('\n')
 
     return outputpackagedir
 
