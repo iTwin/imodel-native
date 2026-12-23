@@ -8,10 +8,24 @@ These steps are described in more detail in the sections below.
 
 # Supported Platforms
 
-The ./api_package/installNativePlatform.js script contains a hard-wired list of all supported platforms. Keep this list up to date!
+## Packaging decision
 
-installNativePlatform.js is the post-install script for imodeljs-native. It decides which addon to install to fit
-the current platform. When it detects an unsupported platform, it prints a user-friendly error message and exits.
+`makePackages.py` generates an exact-version optional dependency for each entry in `SUPPORTED_PLATFORMS`.
+Publish the platform packages before the wrapper. Their `os` and `cpu` fields let the original package manager select the binary using the project's registry settings, without a second npm install.
+
+Keep optional dependencies enabled. For local builds, stage the wrapper and its `imodeljs-<os>-<cpu>` directory together with the scripts below. Setting `IMODELJS_NATIVE_OVERRIDE` during installation no longer copies files into the wrapper.
+
+## Installation benchmark
+
+Pack the generated wrapper and install it in an empty project with `--ignore-scripts` against a registry containing the matching platform packages. Count the platform tarballs fetched and call `NativeLibrary.load()` twice. Both calls must return the same addon. Check that `NativeCloudSqlite.Daemon.exeName({})` resolves beside it.
+
+| macOS arm64, version 5.17.31 | Platform tarballs fetched | Result |
+| --- | ---: | --- |
+| Published wrapper, npm 11.20.0 | 0 | Addon missing with scripts disabled |
+| Generated wrapper, npm 11.20.0 | 1 | Loaded the arm64 addon |
+| Generated wrapper, pnpm 10.34.5 | 1 | Loaded the arm64 addon |
+
+The generated-wrapper runs used a local test registry and the published macOS binary. This checks package selection, not download speed.
 
 # Changing and Publishing the Native Platform Packages
 

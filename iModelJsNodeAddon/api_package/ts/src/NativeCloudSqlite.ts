@@ -233,7 +233,7 @@ export namespace NativeCloudSqlite {
 
   export class Daemon {
     public static exeName(props: DaemonProps) {
-      return props.exePath ?? path.join(__dirname, NativeLibrary.archName, os.platform() === "win32" ? "iTwinDaemon.exe" : "iTwinDaemon");
+      return props.exePath ?? path.join(NativeLibrary.platformDir, os.platform() === "win32" ? "iTwinDaemon.exe" : "iTwinDaemon");
     }
     public static daemonDir(props: CacheProps) {
       return props.rootDir ?? path.join(NativeLibrary.defaultCacheDir, "itwin-daemon");
