@@ -1782,6 +1782,11 @@ public:
     //! @return SUCCESS if an entry with \a key is found and dropped.
     DGNPLATFORM_EXPORT StatusInt DropAppData(AppData::Key const& key) const;
 
+    //! Drop the aspects cached on this element that have no pending changes, so that they are loaded again when next requested.
+    //! Like the update of an element does for the original element, after its aspects were written without updating it.
+    //! @private
+    DGNPLATFORM_EXPORT void DropCachedAspects() const;
+
     //! Find DgnElementAppData on this element by key.
     //! @param[in] key The key for the AppData of interest.
     //! @return the AppData for key \a key, or nullptr.

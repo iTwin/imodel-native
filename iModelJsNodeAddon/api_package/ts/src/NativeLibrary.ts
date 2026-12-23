@@ -715,8 +715,10 @@ export declare namespace IModelJsNative {
     public deleteAllTxns(): void;
     public deleteElement(elemIdJson: string): void;
     public deleteElements(elementIds: Id64Array): BulkDeleteElementsResult;
-    /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws. */
-    public deleteElementAspects(aspectIds: Id64Array): void;
+    /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws.
+     * When `lastModOnly` is true, only each owning element's `LastMod` is updated instead of running a full element update; aspect handlers still run, but owner, model, and parent update handlers (`Element.onUpdated`, `Model.onUpdateElement`/`onUpdatedElement`, and `Element.onChildUpdate`/`onChildUpdated`) are skipped. Only use when the caller knows those handlers are not needed.
+     */
+    public deleteElementAspects(aspectIds: Id64Array, lastModOnly?: boolean): void;
     public deleteLinkTableRelationship(props: RelationshipProps): DbResult;
     public deleteLinkTableRelationships(props: ReadonlyArray<RelationshipProps>): DbResult;
     public deleteLocalValue(name: string): void;
@@ -801,8 +803,10 @@ export declare namespace IModelJsNative {
     public inlineGeometryPartReferences(): InlineGeometryPartsResult;
     public insertCodeSpec(name: string, jsonProperties: CodeSpecProperties): Id64String;
     public insertElement(elemProps: ElementProps, options?: { forceUseId?: boolean }): Id64String;
-    /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws. */
-    public insertElementAspects(aspectProps: ReadonlyArray<ElementAspectProps>): Id64String[];
+    /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws.
+     * When `lastModOnly` is true, only each owning element's `LastMod` is updated instead of running a full element update; aspect handlers still run, but owner, model, and parent update handlers (`Element.onUpdated`, `Model.onUpdateElement`/`onUpdatedElement`, and `Element.onChildUpdate`/`onChildUpdated`) are skipped. Only use when the caller knows those handlers are not needed.
+     */
+    public insertElementAspects(aspectProps: ReadonlyArray<ElementAspectProps>, lastModOnly?: boolean): Id64String[];
     public insertLinkTableRelationship(props: RelationshipProps): Id64String;
     public insertModel(modelProps: ModelProps): Id64String;
     public isChangeCacheAttached(): boolean;
@@ -879,8 +883,9 @@ export declare namespace IModelJsNative {
     public changeElementModel(props: { id: Id64String, modelId: Id64String }): void;
     /** Validates the input and calls the pre-handlers in order, and throws on the first problem before writing anything. Aspects are then written while each owner is updated. The caller must abandon the txn if this throws.
      * Unless `incremental` is true, every property of an aspect that is not in its props is set to null.
+     * When `lastModOnly` is true, only each owning element's `LastMod` is updated instead of running a full element update; aspect handlers still run, but owner, model, and parent update handlers (`Element.onUpdated`, `Model.onUpdateElement`/`onUpdatedElement`, and `Element.onChildUpdate`/`onChildUpdated`) are skipped. Only use when the caller knows those handlers are not needed.
      */
-    public updateElementAspects(aspectProps: ReadonlyArray<ElementAspectProps>, incremental?: boolean): void;
+    public updateElementAspects(aspectProps: ReadonlyArray<ElementAspectProps>, incremental?: boolean, lastModOnly?: boolean): void;
     public updateElementGeometryCache(props: ElementGeometryCacheRequestProps): Promise<ElementGeometryCacheResponseProps>;
     /** Throws for an invalid geographic coordinate system before changing any geolocation properties.
      * Custom vertical transforms are registered only after the entire replacement definition is valid.

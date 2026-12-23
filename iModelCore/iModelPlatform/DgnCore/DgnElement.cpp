@@ -2424,6 +2424,7 @@ struct MultiAspectMux : DgnElement::AppData
 
     static MultiAspectMux* Find(DgnElementCR, ECClassCR);
     static MultiAspectMux& Get(DgnElementCR, ECClassCR);
+    static bool DropCached(DgnElement::AppData&);
 
     MultiAspectMux(ECClassCR cls) : m_ecclass(cls) {;}
     DropMe _OnInserted(DgnElementCR el) override;
@@ -2452,6 +2453,42 @@ MultiAspectMux* MultiAspectMux::Find(DgnElementCR el, ECClassCR cls)
 MultiAspectMux& MultiAspectMux::Get(DgnElementCR el, ECClassCR cls)
     {
     return *el.ObtainAppData(GetKey(cls), [&]() { return new MultiAspectMux(cls); });
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* Returns true if appData is a cached aspect without pending changes, or a set of cached multi-aspects that has none left
+* after removing those without pending changes.
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+bool MultiAspectMux::DropCached(DgnElement::AppData& appData)
+    {
+    if (auto aspect = dynamic_cast<DgnElement::Aspect*>(&appData))
+        return DgnElement::Aspect::ChangeType::None == aspect->m_changeType;
+
+    auto mux = dynamic_cast<MultiAspectMux*>(&appData);
+    if (nullptr == mux)
+        return false;
+
+    auto& instances = mux->m_instances;
+    instances.erase(std::remove_if(instances.begin(), instances.end(),
+        [](RefCountedPtr<DgnElement::MultiAspect> const& instance) { return DgnElement::Aspect::ChangeType::None == static_cast<DgnElement::Aspect const&>(*instance).m_changeType; }),
+        instances.end());
+    return instances.empty();
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+void DgnElement::DropCachedAspects() const
+    {
+    BeMutexHolder lock(GetElementsMutex());
+    for (auto entry=m_appData.begin(); entry!=m_appData.end(); )
+        {
+        if (MultiAspectMux::DropCached(*entry->second))
+            entry = m_appData.erase(entry);
+        else
+            ++entry;
+        }
     }
 
 /*---------------------------------------------------------------------------------**//**

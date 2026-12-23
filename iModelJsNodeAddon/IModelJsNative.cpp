@@ -2245,25 +2245,37 @@ struct NativeDgnDb : BeObjectWrap<NativeDgnDb>, SQLiteOps<DgnDb>
         return ret;
         }
 
+    static bool OptionalBool(NapiInfoCR info, size_t i, Utf8CP errMsg) {
+        if (info.Length() <= i || info[i].IsUndefined())
+            return false;
+        if (!info[i].IsBoolean())
+            THROW_JS_TYPE_EXCEPTION(errMsg);
+        return info[i].As<Napi::Boolean>().Value();
+    }
+
     Napi::Value InsertElementAspects(NapiInfoCR info) {
         auto& db = GetOpenedDb(info);
         if (ARGUMENT_IS_NOT_PRESENT(0) || !info[0].IsArray())
             THROW_JS_TYPE_EXCEPTION("Invalid argument given to insertElementAspects");
-        return JsInterop::InsertElementAspects(db, info[0].As<Napi::Array>());
+        bool lastModOnly = OptionalBool(info, 1, "Invalid argument given to insertElementAspects");
+        return JsInterop::InsertElementAspects(db, info[0].As<Napi::Array>(), lastModOnly);
     }
 
     void UpdateElementAspects(NapiInfoCR info) {
         auto& db = GetOpenedDb(info);
-        if (ARGUMENT_IS_NOT_PRESENT(0) || !info[0].IsArray() || (ARGUMENT_IS_PRESENT(1) && !info[1].IsUndefined() && !info[1].IsBoolean()))
+        if (ARGUMENT_IS_NOT_PRESENT(0) || !info[0].IsArray())
             THROW_JS_TYPE_EXCEPTION("Invalid argument given to updateElementAspects");
-        JsInterop::UpdateElementAspects(db, info[0].As<Napi::Array>(), ARGUMENT_IS_PRESENT(1) && info[1].IsBoolean() && info[1].As<Napi::Boolean>().Value());
+        bool incremental = OptionalBool(info, 1, "Invalid argument given to updateElementAspects");
+        bool lastModOnly = OptionalBool(info, 2, "Invalid argument given to updateElementAspects");
+        JsInterop::UpdateElementAspects(db, info[0].As<Napi::Array>(), incremental, lastModOnly);
     }
 
     void DeleteElementAspects(NapiInfoCR info) {
         auto& db = GetOpenedDb(info);
         if (ARGUMENT_IS_NOT_PRESENT(0) || !info[0].IsArray())
             THROW_JS_TYPE_EXCEPTION("Invalid argument given to deleteElementAspects");
-        JsInterop::DeleteElementAspects(db, info[0].As<Napi::Array>());
+        bool lastModOnly = OptionalBool(info, 1, "Invalid argument given to deleteElementAspects");
+        JsInterop::DeleteElementAspects(db, info[0].As<Napi::Array>(), lastModOnly);
     }
 
     Napi::Value ExportGraphics(NapiInfoCR info)

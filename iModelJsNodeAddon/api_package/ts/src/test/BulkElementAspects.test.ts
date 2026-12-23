@@ -2,7 +2,7 @@
 * Copyright (c) Bentley Systems, Incorporated. All rights reserved.
 * See LICENSE.md in the project root for license terms and full copyright notice.
 *--------------------------------------------------------------------------------------------*/
-import { DbResult, Id64, Id64String, IModelStatus } from "@itwin/core-bentley";
+import { DbResult, Id64, Id64String, IModelStatus, OpenMode } from "@itwin/core-bentley";
 import type { ElementAspectProps, SubjectProps } from "@itwin/core-common";
 import { expect } from "chai";
 import { openDgnDb } from ".";
@@ -87,11 +87,12 @@ function makeMockJsDb(throwIn?: string, onCall?: (call: HookCall) => void) {
 
 describe("bulk element aspects", () => {
   let db: IModelJsNative.DgnDb;
+  let dbPath: string;
   let subjectCounter = 0;
 
   before(() => {
-    const fileName = copyFile("bulkElementAspects.bim", dbFileName);
-    db = openDgnDb(fileName, { schemaLockHeld: true });
+    dbPath = copyFile("bulkElementAspects.bim", dbFileName);
+    db = openDgnDb(dbPath, { schemaLockHeld: true });
     db.importXmlSchemas([testSchemaXml], { schemaLockHeld: true });
     db.saveChanges();
     db.enableTxnTesting();
@@ -575,5 +576,131 @@ describe("bulk element aspects", () => {
     expect(db.reinstateTxn()).to.equal(IModelStatus.Success);
     expect(db.reinstateTxn()).to.equal(IModelStatus.Success);
     expect(aspectsOf(ids)).to.deep.equal([undefined, "m1", undefined]);
+  });
+
+  describe("lastModOnly", () => {
+    it("inserts, updates, and deletes aspects, updates LastMod, and supports undo/redo", () => {
+      const e1 = insertOwner();
+      const e2 = insertOwner();
+      db.saveChanges();
+
+      const beforeInsert1 = backdateLastMod(e1);
+      const beforeInsert2 = backdateLastMod(e2);
+      const ids = db.insertElementAspects([uniqueProps(e1, "u1", 1), multiProps(e1, "m1", 2), multiProps(e2, "m2", 3)], true);
+      expect(lastMod(e1)).to.not.equal(beforeInsert1);
+      expect(lastMod(e2)).to.not.equal(beforeInsert2);
+      expect(readAspect(ids[0])).to.deep.include({ strProp: "u1", intProp: 1 });
+      expect(readAspect(ids[1])).to.deep.include({ strProp: "m1", intProp: 2 });
+      expect(readAspect(ids[2])).to.deep.include({ strProp: "m2", intProp: 3 });
+      db.saveChanges();
+
+      const beforeUpdate1 = backdateLastMod(e1);
+      const beforeUpdate2 = backdateLastMod(e2);
+      db.updateElementAspects([uniqueProps(e1, "u1-new"), { ...multiProps(e2, "m2-new"), id: ids[2] }], true, true);
+      expect(lastMod(e1)).to.not.equal(beforeUpdate1);
+      expect(lastMod(e2)).to.not.equal(beforeUpdate2);
+      expect(readAspect(ids[0])).to.deep.include({ strProp: "u1-new", intProp: 1 });
+      expect(readAspect(ids[2])).to.deep.include({ strProp: "m2-new", intProp: 3 });
+      db.saveChanges();
+
+      const beforeDelete1 = backdateLastMod(e1);
+      db.deleteElementAspects([ids[0], ids[1]], true);
+      expect(lastMod(e1)).to.not.equal(beforeDelete1);
+      expect(readAspect(ids[0])).to.be.undefined;
+      expect(readAspect(ids[1])).to.be.undefined;
+      db.saveChanges();
+
+      expect(db.reverseTxns(1)).to.equal(IModelStatus.Success);
+      expect(readAspect(ids[0])).to.deep.include({ strProp: "u1-new", intProp: 1 });
+      expect(readAspect(ids[1])).to.deep.include({ strProp: "m1", intProp: 2 });
+      expect(db.reinstateTxn()).to.equal(IModelStatus.Success);
+      expect(readAspect(ids[0])).to.be.undefined;
+      expect(readAspect(ids[1])).to.be.undefined;
+    });
+
+    it("runs aspect pre/post handlers but skips owner, model, and parent update handlers", () => {
+      const e1 = insertOwner();
+      const { mockJsDb, calls } = makeMockJsDb();
+      const ownerHooks = () => calls.filter((c) => !c.className.startsWith("BulkAspectTest:"))
+        .map((c) => `${c.className}.${c.method}`);
+      const aspectHooks = () => calls.filter((c) => c.className.startsWith("BulkAspectTest:")).map((c) => `${c.className}.${c.method}`);
+
+      db.setIModelDb(mockJsDb);
+      // Baseline: default mode fires owner, model, and parent update handlers.
+      const [baselineId] = db.insertElementAspects([multiProps(e1, "baseline")]);
+      expect(ownerHooks()).to.include("BisCore:RepositoryModel.onUpdateElement");
+      expect(ownerHooks()).to.include("BisCore:Subject.onChildUpdate");
+      expect(ownerHooks()).to.include("BisCore:Subject.onUpdated");
+      expect(ownerHooks()).to.include("BisCore:RepositoryModel.onUpdatedElement");
+      expect(ownerHooks()).to.include("BisCore:Subject.onChildUpdated");
+      db.deleteElementAspects([baselineId]);
+
+      calls.length = 0;
+      const ids = db.insertElementAspects([multiProps(e1, "m1"), multiProps(e1, "m2")], true);
+      expect(ownerHooks()).to.deep.equal([]);
+      expect(aspectHooks()).to.deep.equal([`${multiClass}.onInsert`, `${multiClass}.onInsert`, `${multiClass}.onInserted`, `${multiClass}.onInserted`]);
+
+      calls.length = 0;
+      db.updateElementAspects([{ ...multiProps(e1, "m1-new"), id: ids[0] }], false, true);
+      expect(ownerHooks()).to.deep.equal([]);
+      expect(aspectHooks()).to.deep.equal([`${multiClass}.onUpdate`, `${multiClass}.onUpdated`]);
+
+      calls.length = 0;
+      db.deleteElementAspects(ids, true);
+      expect(ownerHooks()).to.deep.equal([]);
+      expect(aspectHooks()).to.deep.equal([`${multiClass}.onDelete`, `${multiClass}.onDelete`, `${multiClass}.onDeleted`, `${multiClass}.onDeleted`]);
+    });
+
+    it("throws before writing aspects if a pre-handler deletes an owning element", () => {
+      const e1 = insertOwner();
+      const e2 = insertOwner();
+      db.saveChanges();
+      const { mockJsDb } = makeMockJsDb(undefined, (c) => {
+        if (c.method === "onInsert" && c.arg.props?.strProp === "m2")
+          db.deleteElements([e2]);
+      });
+      db.setIModelDb(mockJsDb);
+      expect(() => db.insertElementAspects([multiProps(e1, "m1"), multiProps(e2, "m2")], true))
+        .to.throw(new RegExp(`insertElementAspects: owning element ${e2} no longer exists`));
+
+      const stmt = new iModelJsNative.ECSqlStatement();
+      expect(stmt.prepare(db, "SELECT COUNT(*) FROM bat.TestMultiAspect WHERE Element.Id IN (?,?)").status).to.equal(DbResult.BE_SQLITE_OK);
+      stmt.getBinder(1).bindId(e1);
+      stmt.getBinder(2).bindId(e2);
+      expect(stmt.step()).to.equal(DbResult.BE_SQLITE_ROW);
+      expect(stmt.getValue(0).getInt()).to.equal(0);
+      stmt.dispose();
+    });
+
+    it("throws ReadOnly on a read-only iModel", () => {
+      const e1 = insertOwner();
+      const [id] = db.insertElementAspects([multiProps(e1, "m1")]);
+      db.saveChanges();
+
+      const roPath = copyFile("bulkElementAspectsReadonly.bim", dbPath);
+      const roDb = new iModelJsNative.DgnDb();
+      roDb.openIModel(roPath, OpenMode.Readonly);
+      try {
+        expect(() => roDb.insertElementAspects([multiProps(e1, "m2")], true))
+          .to.throw(/failed to update owning element/).with.property("errorNumber", IModelStatus.ReadOnly);
+        expect(() => roDb.updateElementAspects([{ ...multiProps(e1, "m1-new"), id }], false, true))
+          .to.throw(/failed to update owning element/).with.property("errorNumber", IModelStatus.ReadOnly);
+        expect(() => roDb.deleteElementAspects([id], true))
+          .to.throw(/failed to update owning element/).with.property("errorNumber", IModelStatus.ReadOnly);
+      } finally {
+        roDb.closeFile();
+      }
+    });
+
+    it("rejects non-boolean lastModOnly arguments", () => {
+      for (const bad of [1, "true", { lastModOnly: true }, null]) {
+        expect(() => db.insertElementAspects([], bad as any)).to.throw("Invalid argument given to insertElementAspects");
+        expect(() => db.updateElementAspects([], undefined, bad as any)).to.throw("Invalid argument given to updateElementAspects");
+        expect(() => db.deleteElementAspects([], bad as any)).to.throw("Invalid argument given to deleteElementAspects");
+      }
+      expect(db.insertElementAspects([], undefined)).to.deep.equal([]);
+      expect(() => db.updateElementAspects([], undefined, undefined)).to.not.throw();
+      expect(() => db.deleteElementAspects([], undefined)).to.not.throw();
+    });
   });
 });
