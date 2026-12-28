@@ -3,7 +3,7 @@
 * See LICENSE.md in the project root for license terms and full copyright notice.
 *--------------------------------------------------------------------------------------------*/
 import { DbResult, Guid, Id64, Id64String } from "@itwin/core-bentley";
-import { Code, ElementProps, IModel } from "@itwin/core-common";
+import { Code, ElementAspectProps, ElementProps, IModel } from "@itwin/core-common";
 import { expect } from "chai";
 import * as fs from "fs";
 import * as path from "path";
@@ -61,6 +61,23 @@ function makeMockJsDb(overrides: { [className: string]: { [method: string]: (arg
   return { mockJsDb, calls };
 }
 
+const testSchemaXml = `<?xml version="1.0" encoding="UTF-8"?>
+<ECSchema schemaName="BulkCloneTest" alias="bct" version="01.00.00" xmlns="http://www.bentley.com/schemas/Bentley.ECXML.3.1">
+  <ECSchemaReference name="BisCore" version="01.00.00" alias="bis"/>
+  <ECEntityClass typeName="TestUniqueAspect">
+    <BaseClass>bis:ElementUniqueAspect</BaseClass>
+    <ECProperty propertyName="StrProp" typeName="string"/>
+  </ECEntityClass>
+  <ECEntityClass typeName="TestMultiAspect">
+    <BaseClass>bis:ElementMultiAspect</BaseClass>
+    <ECProperty propertyName="StrProp" typeName="string"/>
+  </ECEntityClass>
+  <ECEntityClass typeName="OtherMultiAspect">
+    <BaseClass>bis:ElementMultiAspect</BaseClass>
+    <ECProperty propertyName="StrProp" typeName="string"/>
+  </ECEntityClass>
+</ECSchema>`;
+
 describe("ImportContext.bulkCloneElements", () => {
   let sourceDb: IModelJsNative.DgnDb;
   let targetDb: IModelJsNative.DgnDb;
@@ -84,7 +101,10 @@ describe("ImportContext.bulkCloneElements", () => {
     if (fs.existsSync(fileName))
       fs.unlinkSync(fileName);
     fs.copyFileSync(dbFileName, fileName);
-    return openDgnDb(fileName);
+    const db = openDgnDb(fileName, { schemaLockHeld: true });
+    db.importXmlSchemas([testSchemaXml], { schemaLockHeld: true });
+    db.saveChanges();
+    return db;
   };
 
   const insertSourceElement = (props: Partial<ElementProps> & { [key: string]: any } = {}): Id64String => sourceDb.insertElement({
@@ -96,6 +116,21 @@ describe("ImportContext.bulkCloneElements", () => {
   } as ElementProps);
 
   const getTargetElement = (id: Id64String): any => targetDb.getElement({ id });
+
+  const aspectProps = (className: string, element: Id64String, strProp: string) => ({ classFullName: `BulkCloneTest:${className}`, element: { id: element }, strProp } as ElementAspectProps);
+
+  /** Returns the class name, relationship class name and StrProp of each aspect of a target element, sorted. */
+  const readTargetAspects = (elementId: Id64String): string[] => {
+    const stmt = new iModelJsNative.ECSqlStatement();
+    const select = (className: string) => `SELECT ec_classname(ECClassId, 'c'), ec_classname(Element.RelECClassId, 'c'), StrProp FROM bct.${className} WHERE Element.Id=:id`;
+    expect(stmt.prepare(targetDb, ["TestUniqueAspect", "TestMultiAspect", "OtherMultiAspect"].map(select).join(" UNION ALL ")).status).to.equal(DbResult.BE_SQLITE_OK);
+    stmt.getBinder("id").bindId(elementId);
+    const rows: string[] = [];
+    while (DbResult.BE_SQLITE_ROW === stmt.step())
+      rows.push(`${stmt.getValue(0).getString()} ${stmt.getValue(1).getString()} ${stmt.getValue(2).isNull() ? "" : stmt.getValue(2).getString()}`);
+    stmt.dispose();
+    return rows.sort();
+  };
 
   before(() => {
     sourceDb = openCopy("BulkCloneSource.bim");
@@ -171,6 +206,7 @@ describe("ImportContext.bulkCloneElements", () => {
     expect(() => importContext.bulkCloneElements(["not an id"])).to.throw("sourceIds must be an array of ids");
     expect(() => importContext.bulkCloneElements([], { aspects: "clone" as any })).to.throw("options.aspects");
     expect(() => importContext.bulkCloneElements([], { deferredClassIds: ["0"] })).to.throw("options.deferredClassIds must be an array of ids");
+    expect(() => importContext.bulkCloneElements([], { excludedAspectClassIds: ["0"] })).to.throw("options.excludedAspectClassIds must be an array of ids");
     expect(() => importContext.bulkCloneElements([], 1 as any)).to.throw("options must be an object");
   });
 
@@ -240,5 +276,58 @@ describe("ImportContext.bulkCloneElements", () => {
     const sourceId = insertSourceElement();
     expect(() => importContext.bulkCloneElements([sourceId])).to.throw("onInsert rejected");
     expect(Id64.isValidId64(importContext.findElementId(sourceId))).to.be.false;
+  });
+
+  it("copies aspects natively and calls the base ElementAspect insert handlers", () => {
+    const { mockJsDb, calls } = makeMockJsDb();
+    targetDb.setIModelDb(mockJsDb);
+    const ownerId = insertSourceElement();
+    sourceDb.insertElementAspects([aspectProps("TestUniqueAspect", ownerId, "u"), aspectProps("TestMultiAspect", ownerId, "m1"), aspectProps("TestMultiAspect", ownerId, "m2")]);
+
+    const result = importContext.bulkCloneElements([ownerId], { aspects: "native" });
+    expect(result.sourceIds).to.deep.equal([ownerId]);
+    expect(result.aspectOwnerIds).to.deep.equal([]);
+    expect(result.aspectCount).to.equal(3);
+    const targetId = result.targetIds[0];
+    expect(readTargetAspects(targetId)).to.deep.equal([
+      "TestMultiAspect ElementOwnsMultiAspects m1",
+      "TestMultiAspect ElementOwnsMultiAspects m2",
+      "TestUniqueAspect ElementOwnsUniqueAspect u",
+    ]);
+
+    const aspectCalls = calls.filter((c) => c.className.startsWith("BulkCloneTest:"));
+    expect(aspectCalls.map((c) => c.method)).to.deep.equal(["onInsert", "onInserted", "onInsert", "onInserted", "onInsert", "onInserted"]);
+    for (const call of aspectCalls) {
+      expect(call.arg.model).to.equal(physicalModelId);
+      expect(call.arg.props).to.deep.equal({ classFullName: call.className, element: { id: targetId } });
+    }
+    // The owner's handlers are called before its aspects are inserted.
+    expect(calls.findIndex((c) => c.method === "onInserted" && c.className === "Generic:PhysicalObject")).to.be.lessThan(calls.indexOf(aspectCalls[0]));
+  });
+
+  it("reports owners of aspects it cannot copy natively, and skips excluded aspect classes", () => {
+    const { mockJsDb, calls } = makeMockJsDb({ "BulkCloneTest:OtherMultiAspect": { onInsert: () => { } } });
+    targetDb.setIModelDb(mockJsDb);
+    const mixedId = insertSourceElement();
+    sourceDb.insertElementAspects([aspectProps("TestMultiAspect", mixedId, "m"), aspectProps("OtherMultiAspect", mixedId, "o")]);
+    const nativeId = insertSourceElement();
+    sourceDb.insertElementAspects([aspectProps("TestMultiAspect", nativeId, "m")]);
+
+    // A class whose JS class overrides onInsert makes its owner fall back, and none of the owner's aspects are copied.
+    let result = importContext.bulkCloneElements([mixedId, nativeId], { aspects: "native" });
+    expect(result.sourceIds).to.deep.equal([mixedId, nativeId]);
+    expect(result.aspectOwnerIds).to.deep.equal([mixedId]);
+    expect(result.aspectCount).to.equal(1);
+    expect(readTargetAspects(result.targetIds[0])).to.deep.equal([]);
+    expect(readTargetAspects(result.targetIds[1])).to.deep.equal(["TestMultiAspect ElementOwnsMultiAspects m"]);
+    expect(calls.some((c) => c.className === "BulkCloneTest:OtherMultiAspect")).to.be.false;
+
+    const excludedId = insertSourceElement();
+    sourceDb.insertElementAspects([aspectProps("TestMultiAspect", excludedId, "m"), aspectProps("OtherMultiAspect", excludedId, "o")]);
+    const otherClassId = queryId(sourceDb, "SELECT ECInstanceId FROM meta.ECClassDef WHERE Name='OtherMultiAspect'");
+    result = importContext.bulkCloneElements([excludedId], { aspects: "native", excludedAspectClassIds: [otherClassId] });
+    expect(result.aspectOwnerIds).to.deep.equal([]);
+    expect(result.aspectCount).to.equal(1);
+    expect(readTargetAspects(result.targetIds[0])).to.deep.equal(["TestMultiAspect ElementOwnsMultiAspects m"]);
   });
 });

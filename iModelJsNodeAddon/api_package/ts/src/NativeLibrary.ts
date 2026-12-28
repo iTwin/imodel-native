@@ -1858,6 +1858,9 @@ export declare namespace IModelJsNative {
      *   `onChildInsert`, only `onInsert` is called before the insert, with props holding just `classFullName`, `model`, `code`,
      *   `parent` and `federationGuid`. Otherwise the pre-insert handlers get the full props, without geometry, and the clone is
      *   updated from any changes they make.
+     * - With `aspects: "native"`, each copied aspect is inserted after its owner, calling the aspect class's `onInsert` and
+     *   `onInserted` with props holding just `classFullName` and `element.id`. Aspects of classes that override either handler are
+     *   not copied natively. Unlike `IModelDb.Elements.insertAspect`, copying aspects does not update the owner element.
      * @throws If the import context is not between two different iModels, or if a handler throws. Elements inserted before
      * the error remain inserted and mapped.
      * @throws If an insert fails after writing to the target iModel. The caller must abandon the current transaction.
@@ -1912,8 +1915,16 @@ export declare namespace IModelJsNative {
   interface BulkCloneElementsOptions {
     /** What to do with a source element that owns aspects. `"defer"` (the default) defers it with reason `hasAspects`.
      * `"insertElementOnly"` inserts the element without its aspects and lists it in [[BulkCloneElementsResult.aspectOwnerIds]].
+     * `"native"` inserts the element and copies its aspects, other than those of [[excludedAspectClassIds]]. Either all of an
+     * element's aspects are copied or none are, and then the element is listed in [[BulkCloneElementsResult.aspectOwnerIds]].
+     * An element's aspects are not copied if any of them:
+     * - has a class that is not in the target, that has a native handler, or whose JavaScript class overrides `onInsert` or `onInserted`;
+     * - has a class with a primitive property whose extended type is `Id`, since such ids are not remapped;
+     * - has a navigation property, other than `element`, that refers to an element, other than its owner, that is not mapped.
      */
-    aspects?: "defer" | "insertElementOnly";
+    aspects?: "defer" | "insertElementOnly" | "native";
+    /** Source ECClassIds of aspects, including aspects of derived classes, that `aspects: "native"` does not copy. */
+    excludedAspectClassIds?: Id64String[];
     /** Source ECClassIds whose elements, including elements of derived classes, are always deferred with reason `deferredClass`. */
     deferredClassIds?: Id64String[];
     /** If true (the default), drop each source element and each inserted element from its iModel's element cache, to bound memory use. */
@@ -1929,8 +1940,10 @@ export declare namespace IModelJsNative {
     deferredIds: Id64String[];
     /** `deferredReasons[i]` is why `deferredIds[i]` was not inserted. */
     deferredReasons: BulkCloneDeferReason[];
-    /** Inserted source elements whose aspects were not copied, with `aspects: "insertElementOnly"`. */
+    /** Inserted source elements whose aspects were not copied (see [[BulkCloneElementsOptions.aspects]]). */
     aspectOwnerIds: Id64String[];
+    /** The number of aspects copied with `aspects: "native"`. */
+    aspectCount: number;
   }
 
   interface ChangedInstanceOpsProps {
