@@ -3089,3 +3089,361 @@ TEST_F(RevisionTestFixture, SqliteStat1DataConflictReplacesWithPendingTxns)
     ASSERT_TRUE(QueryBeLocalStat(*m_db, mergedStat));
     EXPECT_STREQ(incomingStat.c_str(), mergedStat.c_str());
     }
+
+//=======================================================================================
+// Under schema sync, SynchronousChannel.Reservations gives every briefcase the same id for an element
+// with a given federationGuid (BeBriefcaseId::SchemaSyncElementReserved). These tests insert such an
+// element, with aspects and relationships, in two briefcases and rebase one onto the other. See
+// iTwin/itwinjs-core#9892.
+//
+// Each briefcase puts the shared element in a model of its own. Inserting an element bumps its
+// model's LastMod, and two briefcases bumping the same model conflict in a way only the JavaScript
+// rebase handler resolves. The rebase skips the element row the second briefcase inserted, so which
+// model it named does not matter.
+// @bsiclass
+//=======================================================================================
+struct ReservedElementRebaseTest : RevisionTestFixture
+    {
+    DgnModelId m_modelA;
+    DgnModelId m_modelB;
+    DgnElementId m_x;
+    DgnElementId m_y;
+
+    static DgnElementId ReservedId(uint64_t localId)
+        {
+        return DgnElementId(BeBriefcaseBasedId(BeBriefcaseId(BeBriefcaseId::SchemaSyncElementReserved()), localId).GetValue());
+        }
+
+    //! Every briefcase starts from this: a model for each briefcase and two ordinary elements to relate to.
+    void SetupBase(WCharCP fileName, bool enableSchemaSync, std::function<void()> addToBase = nullptr)
+        {
+        SetupDgnDb(RevisionTestFixture::s_seedFileInfo.fileName, fileName);
+        m_modelA = DgnDbTestUtils::InsertPhysicalModel(*m_db, "BriefcaseA")->GetModelId();
+        m_modelB = DgnDbTestUtils::InsertPhysicalModel(*m_db, "BriefcaseB")->GetModelId();
+        m_x = InsertElement(m_defaultModelId);
+        m_y = InsertElement(m_defaultModelId);
+        ASSERT_TRUE(m_x.IsValid() && m_y.IsValid());
+        if (addToBase)
+            addToBase();
+
+        ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("base"));
+        ASSERT_TRUE(CreateRevision("-base").IsValid());
+
+        if (enableSchemaSync)
+            {
+            BeFileName syncFileName(m_db->GetDbFileName(), true);
+            syncFileName.AppendString(L".sync");
+            if (syncFileName.DoesPathExist())
+                ASSERT_EQ(BeFileNameStatus::Success, BeFileName::BeDeleteFile(syncFileName));
+
+            ECDb syncDb;
+            ASSERT_EQ(BE_SQLITE_OK, syncDb.CreateNewDb(syncFileName));
+            ASSERT_EQ(BE_SQLITE_OK, syncDb.SaveChanges());
+            syncDb.CloseDb();
+            ASSERT_EQ(SchemaSync::Status::OK, m_db->Schemas().GetSchemaSync().Init(SchemaSync::SyncDbUri(syncFileName.GetNameUtf8().c_str()), "reserved-element-rebase", false));
+            ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("enable schema sync"));
+            if (m_db->Txns().HasPendingTxns())
+                ASSERT_TRUE(CreateRevision("-schemasync").IsValid());
+
+            ASSERT_TRUE(m_db->Schemas().GetSchemaSync().IsEnabled());
+            }
+
+        BackupTestFile();
+        }
+
+    //! Turn the open file into a briefcase of its own, so that the aspects and relationships it
+    //! inserts get ids from their own range, as on a hub.
+    void BecomeBriefcase(uint32_t briefcaseId, bool restoreBase)
+        {
+        if (restoreBase)
+            RestoreTestFile();
+
+        ASSERT_EQ(BE_SQLITE_OK, m_db->ResetBriefcaseId(BeBriefcaseId(briefcaseId)));
+        }
+
+    DgnElementId InsertElement(DgnModelId modelId, DgnElementId id = DgnElementId(), std::vector<Utf8CP> const& aspects = {}, Utf8CP uniqueAspect = nullptr, std::function<void(DgnElementR)> customize = nullptr)
+        {
+        auto model = m_db->Models().Get<PhysicalModel>(modelId);
+        EXPECT_TRUE(model.IsValid());
+        if (!model.IsValid())
+            return DgnElementId();
+
+        GenericPhysicalObjectPtr element = GenericPhysicalObject::Create(*model, m_defaultCategoryId);
+        if (id.IsValid())
+            element->CopyIdentityFrom(id, BeGuid(id.GetValue(), (uint64_t) 9892)); // the same in every briefcase, as with a reservation
+
+        for (auto value : aspects)
+            DgnElement::MultiAspect::AddAspect(*element, *TestMultiAspect::Create(value));
+
+        if (nullptr != uniqueAspect)
+            DgnElement::UniqueAspect::SetAspect(*element, *TestUniqueAspect::Create(uniqueAspect));
+
+        if (customize)
+            customize(*element);
+
+        DgnDbStatus status;
+        auto inserted = element->Insert(&status);
+        EXPECT_EQ(DgnDbStatus::Success, status);
+        return inserted.IsValid() ? inserted->GetElementId() : DgnElementId();
+        }
+
+    //! MemberPriority stays NULL, which the unique index of bis_ElementRefersToElements does not catch.
+    void InsertGroupMember(DgnElementId source, DgnElementId target)
+        {
+        auto relClass = m_db->Schemas().GetClass(BIS_ECSCHEMA_NAME, BIS_REL_ElementGroupsMembers);
+        ASSERT_TRUE(nullptr != relClass && nullptr != relClass->GetRelationshipClassCP());
+        ECInstanceKey key;
+        ASSERT_EQ(BE_SQLITE_OK, m_db->InsertLinkTableRelationship(key, *relClass->GetRelationshipClassCP(), source, target));
+        }
+
+    //! bis_ElementDrivesElement has a unique index on (SourceId,TargetId,ECClassId), so a duplicate would fail the rebase.
+    void InsertDrivesElement(DgnElementId source, DgnElementId target)
+        {
+        auto relClass = m_db->Schemas().GetClass(DPTEST_SCHEMA_NAME, DPTEST_TEST_ELEMENT_DRIVES_ELEMENT_CLASS_NAME);
+        ASSERT_TRUE(nullptr != relClass && nullptr != relClass->GetRelationshipClassCP());
+        ECInstanceKey key;
+        ASSERT_EQ(BE_SQLITE_OK, m_db->InsertLinkTableRelationship(key, *relClass->GetRelationshipClassCP(), source, target));
+        }
+
+    int Count(Utf8CP ecsql, DgnElementId id1, DgnElementId id2 = DgnElementId())
+        {
+        auto stmt = m_db->GetPreparedECSqlStatement(ecsql);
+        if (!stmt.IsValid())
+            return -1;
+
+        stmt->BindId(1, id1);
+        if (id2.IsValid())
+            stmt->BindId(2, id2);
+        return BE_SQLITE_ROW == stmt->Step() ? stmt->GetValueInt(0) : -1;
+        }
+
+    int CountAspects(DgnElementId id, Utf8CP value)
+        {
+        auto stmt = m_db->GetPreparedECSqlStatement("SELECT COUNT(*) FROM " DPTEST_SCHEMA(DPTEST_TEST_MULTI_ASPECT_CLASS_NAME) " WHERE Element.Id=? AND " DPTEST_TEST_MULTI_ASPECT_TestMultiAspectProperty "=?");
+        if (!stmt.IsValid())
+            return -1;
+
+        stmt->BindId(1, id);
+        stmt->BindText(2, value, IECSqlBinder::MakeCopy::No);
+        return BE_SQLITE_ROW == stmt->Step() ? stmt->GetValueInt(0) : -1;
+        }
+
+    int CountGroupMembers(DgnElementId source, DgnElementId target)
+        {
+        auto stmt = m_db->GetPreparedECSqlStatement("SELECT COUNT(*) FROM " BIS_SCHEMA(BIS_REL_ElementGroupsMembers) " WHERE SourceECInstanceId=? AND TargetECInstanceId=?");
+        if (!stmt.IsValid())
+            return -1;
+
+        stmt->BindId(1, source);
+        stmt->BindId(2, target);
+        return BE_SQLITE_ROW == stmt->Step() ? stmt->GetValueInt(0) : -1;
+        }
+    };
+
+//---------------------------------------------------------------------------------------
+// The rebase skips the element row, and the aspects and relationships that match ones another
+// briefcase pushed for it, at either end of the relationship. Rows that differ are kept.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ReservedElementRebaseTest, RowsAnotherBriefcasePushedAreSkipped)
+    {
+    SetupBase(L"ReservedElementRebaseSkipsDuplicates.bim", true);
+    const auto shared = ReservedId(1);
+
+    BecomeBriefcase(2, false);
+    ASSERT_EQ(shared, InsertElement(m_modelA, shared, {"shared"}));
+    InsertGroupMember(shared, m_x);
+    InsertGroupMember(m_y, shared);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("A inserts the reserved element"));
+    const auto csA = CreateRevision("-A");
+    ASSERT_TRUE(csA.IsValid());
+
+    BecomeBriefcase(3, true);
+    ASSERT_EQ(shared, InsertElement(m_modelB, shared, {"shared", "B only"}));
+    InsertGroupMember(shared, m_x);
+    InsertGroupMember(m_y, shared);
+    InsertGroupMember(shared, m_y);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B inserts the same reserved element"));
+
+    // Without the filter the element row conflicts on its primary key, which only a JavaScript handler resolves.
+    ASSERT_EQ(ChangesetStatus::Success, m_db->Txns().PullMergeApply(*csA));
+
+    auto element = m_db->Elements().GetElement(shared);
+    ASSERT_TRUE(element.IsValid());
+    EXPECT_EQ(m_modelA, element->GetModelId()) << "the element A pushed must stay";
+    EXPECT_EQ(1, CountAspects(shared, "shared"));
+    EXPECT_EQ(1, CountAspects(shared, "B only"));
+    EXPECT_EQ(1, CountGroupMembers(shared, m_x)) << "reserved element at the source end";
+    EXPECT_EQ(1, CountGroupMembers(m_y, shared)) << "reserved element at the target end";
+    EXPECT_EQ(1, CountGroupMembers(shared, m_y));
+    EXPECT_TRUE(m_db->Txns().HasPendingTxns()) << "B's own rows are still to be pushed";
+    }
+
+//---------------------------------------------------------------------------------------
+// The same for a unique aspect and an ElementDrivesElement relationship. A duplicate of the latter
+// would break the unique index of bis_ElementDrivesElement rather than survive the rebase.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ReservedElementRebaseTest, UniqueAspectAndDrivingRelationshipAreSkipped)
+    {
+    SetupBase(L"ReservedElementRebaseUniqueAndDrives.bim", true);
+    const auto shared = ReservedId(4);
+
+    BecomeBriefcase(2, false);
+    ASSERT_EQ(shared, InsertElement(m_modelA, shared, {}, "unique"));
+    InsertDrivesElement(shared, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("A inserts the reserved element"));
+    const auto csA = CreateRevision("-A");
+    ASSERT_TRUE(csA.IsValid());
+
+    BecomeBriefcase(3, true);
+    ASSERT_EQ(shared, InsertElement(m_modelB, shared, {}, "unique"));
+    InsertDrivesElement(shared, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B inserts the same reserved element"));
+
+    ASSERT_EQ(ChangesetStatus::Success, m_db->Txns().PullMergeApply(*csA));
+
+    EXPECT_EQ(1, Count("SELECT COUNT(*) FROM " DPTEST_SCHEMA(DPTEST_TEST_UNIQUE_ASPECT_CLASS_NAME) " WHERE Element.Id=?", shared));
+    EXPECT_EQ(1, Count("SELECT COUNT(*) FROM " DPTEST_SCHEMA(DPTEST_TEST_ELEMENT_DRIVES_ELEMENT_CLASS_NAME) " WHERE SourceECInstanceId=? AND TargetECInstanceId=?", shared, m_x));
+    }
+
+//---------------------------------------------------------------------------------------
+// A briefcase's own rows are never taken for duplicates, so repeating a row on purpose survives a
+// rebase: the aspect within one txn, the relationship across two. No txn updates the element, as
+// replaying an update conflicts in a way only the JavaScript rebase handler resolves.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ReservedElementRebaseTest, OwnRepeatedRowsAreKept)
+    {
+    SetupBase(L"ReservedElementRebaseOwnRows.bim", true);
+    const auto mine = ReservedId(2);
+
+    BecomeBriefcase(2, false);
+    ASSERT_TRUE(InsertElement(m_modelA).IsValid());
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("A inserts an unrelated element"));
+    const auto csA = CreateRevision("-A");
+    ASSERT_TRUE(csA.IsValid());
+
+    BecomeBriefcase(3, true);
+    ASSERT_EQ(mine, InsertElement(m_modelB, mine, {"repeated", "repeated"}));
+    InsertGroupMember(mine, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B inserts a reserved element with a repeated aspect"));
+    InsertGroupMember(mine, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B repeats its relationship"));
+
+    ASSERT_EQ(ChangesetStatus::Success, m_db->Txns().PullMergeApply(*csA));
+
+    EXPECT_TRUE(m_db->Elements().GetElement(mine).IsValid());
+    EXPECT_EQ(2, CountAspects(mine, "repeated"));
+    EXPECT_EQ(2, CountGroupMembers(mine, m_x));
+    }
+
+//---------------------------------------------------------------------------------------
+// Without schema sync, reserved ids get no special treatment.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ReservedElementRebaseTest, NothingSkippedWithoutSchemaSync)
+    {
+    const auto reserved = ReservedId(3);
+    SetupBase(L"ReservedElementRebaseWithoutSchemaSync.bim", false, [&]()
+        {
+        ASSERT_EQ(reserved, InsertElement(m_defaultModelId, reserved));
+        });
+    ASSERT_FALSE(m_db->Schemas().GetSchemaSync().IsEnabled());
+
+    BecomeBriefcase(2, false);
+    InsertGroupMember(reserved, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("A relates the reserved element"));
+    const auto csA = CreateRevision("-A");
+    ASSERT_TRUE(csA.IsValid());
+
+    BecomeBriefcase(3, true);
+    InsertGroupMember(reserved, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B relates the reserved element the same way"));
+
+    ASSERT_EQ(ChangesetStatus::Success, m_db->Txns().PullMergeApply(*csA));
+    EXPECT_EQ(2, CountGroupMembers(reserved, m_x));
+    }
+
+//---------------------------------------------------------------------------------------
+// Under schema sync, rows that refer only to ordinary elements are never taken for duplicates.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ReservedElementRebaseTest, RowsOfOrdinaryElementsAreKept)
+    {
+    SetupBase(L"ReservedElementRebaseOrdinaryElements.bim", true);
+
+    BecomeBriefcase(2, false);
+    InsertGroupMember(m_y, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("A relates two ordinary elements"));
+    const auto csA = CreateRevision("-A");
+    ASSERT_TRUE(csA.IsValid());
+
+    BecomeBriefcase(3, true);
+    InsertGroupMember(m_y, m_x);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B relates them the same way"));
+
+    ASSERT_EQ(ChangesetStatus::Success, m_db->Txns().PullMergeApply(*csA));
+    EXPECT_EQ(2, CountGroupMembers(m_y, m_x));
+    }
+
+//---------------------------------------------------------------------------------------
+// A local insert under a reserved id is skipped only if it is for the element already held under
+// that id. With a different federationGuid it is not, and the conflict goes to the conflict handler,
+// which without JavaScript aborts the rebase.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ReservedElementRebaseTest, DifferentElementUnderReservedIdIsNotSkipped)
+    {
+    SetupBase(L"ReservedElementRebaseDifferentElement.bim", true);
+    const auto shared = ReservedId(5);
+
+    BecomeBriefcase(2, false);
+    ASSERT_EQ(shared, InsertElement(m_modelA, shared));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("A inserts the reserved element"));
+    const auto csA = CreateRevision("-A");
+    ASSERT_TRUE(csA.IsValid());
+
+    BecomeBriefcase(3, true);
+    ASSERT_EQ(shared, InsertElement(m_modelB, shared, {}, nullptr, [](DgnElementR element) { element.SetFederationGuid(BeGuid(true)); }));
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B inserts another element under the same reserved id"));
+
+    expectToThrow([&]() { m_db->Txns().PullMergeApply(*csA); }, "failed to apply changes");
+    }
+
+//---------------------------------------------------------------------------------------
+// The same element is still skipped when it differs in columns that do not identify it.
+// @bsimethod
+//---------------------------------------------------------------------------------------
+TEST_F(ReservedElementRebaseTest, SameElementWithOtherPropertiesIsSkipped)
+    {
+    SetupBase(L"ReservedElementRebaseSameElement.bim", true);
+    const auto shared = ReservedId(6);
+    auto insertWith = [&](DgnModelId modelId, Utf8CP note, double lastMod)
+        {
+        ASSERT_EQ(shared, InsertElement(modelId, shared, {}, nullptr, [note](DgnElementR element) { element.GetUserPropertiesR("test")["note"] = note; }));
+        Statement stmt;
+        ASSERT_EQ(BE_SQLITE_OK, stmt.Prepare(*m_db, "UPDATE " BIS_TABLE(BIS_CLASS_Element) " SET LastMod=? WHERE Id=?"));
+        stmt.BindDouble(1, lastMod);
+        stmt.BindId(2, shared);
+        ASSERT_EQ(BE_SQLITE_DONE, stmt.Step());
+        };
+
+    BecomeBriefcase(2, false);
+    insertWith(m_modelA, "from A", 2460000.25);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("A inserts the reserved element"));
+    const auto csA = CreateRevision("-A");
+    ASSERT_TRUE(csA.IsValid());
+
+    BecomeBriefcase(3, true);
+    insertWith(m_modelB, "from B", 2460000.75);
+    ASSERT_EQ(BE_SQLITE_OK, m_db->SaveChanges("B inserts the same element with other properties"));
+
+    ASSERT_EQ(ChangesetStatus::Success, m_db->Txns().PullMergeApply(*csA));
+
+    m_db->Elements().ClearCache();
+    auto element = m_db->Elements().GetElement(shared);
+    ASSERT_TRUE(element.IsValid());
+    EXPECT_EQ(m_modelA, element->GetModelId()) << "the element A pushed must stay";
+    EXPECT_STREQ("from A", element->GetUserProperties("test")["note"].asString().c_str());
+    }

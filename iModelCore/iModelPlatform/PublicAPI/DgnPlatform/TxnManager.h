@@ -76,6 +76,9 @@ struct TxnMonitor {
 };
 
 struct ChangesetFileReader;
+struct ReservedElementRebaseFilter;
+//! Defined in ChangesetTxns.cpp, where ReservedElementRebaseFilter is a complete type.
+std::shared_ptr<ReservedElementRebaseFilter> CreateReservedElementRebaseFilter(DgnDbR);
 namespace dgn_TxnTable {
     struct Element;
     struct ElementDep;
@@ -419,6 +422,8 @@ private:
     BeSQLite::SnappyToBlob   m_snappyTo;
     TxnRelationshipLinkTables m_rlt;
     bool m_allowSaveChangesDuringRebase = false;
+    // Lives for one rebase, see PullMergeRebaseReinstateTxn. A shared_ptr because the type is incomplete here and shared_ptr type-erases its deleter.
+    std::shared_ptr<ReservedElementRebaseFilter> m_reservedElementRebaseFilter;
     int m_txnErrors = 0;
     bool m_fatalValidationError;
     bool m_initTableHandlers;
@@ -1121,6 +1126,7 @@ public:
 struct LocalChangeSet : BeSQLite::ChangeSet {
 private:
     BeSQLite::ChangeSet::ConflictResolution _OnConflict(BeSQLite::ChangeSet::ConflictCause, BeSQLite::Changes::Change iter) override;
+    FilterChangeAction _FilterChange(BeSQLite::Changes::Change const&) override;
     Utf8String m_lastErrorMessage;
     DgnDbR m_dgndb;
     TxnManager::TxnId m_id;
@@ -1130,6 +1136,8 @@ private:
     bool m_ecChangesSupersedeBriefcase = false;
     BeSQLite::ChangeGroup m_supersedingRows;
     bool m_hasSupersedingRows = false;
+    ReservedElementRebaseFilter* m_reservedElementFilter = nullptr; // not owned; set only under schema sync
+    std::map<Utf8String, uint64_t> m_skippedRows; // by table, for LogSkippedRows
 
 public:
        LocalChangeSet(DgnDbR db, TxnManager::TxnId id, TxnType type, Utf8StringCR description)
@@ -1142,6 +1150,13 @@ public:
     void DetermineSchemaSyncPrecedence();
     //! Write the superseding rows an insert conflict had to leave alone. Call after ApplyChanges.
     BeSQLite::DbResult ApplySupersedingRows();
+    //! Under schema sync, skip the inserts of this txn that the pulled changes already hold under
+    //! reserved element ids, rather than replaying them: _OnConflict skips the element's own rows, and
+    //! the filter its duplicate aspects and relationships. Call before ApplyChanges. The filter is not
+    //! owned, and is shared by the txns of one rebase so that each table is looked up once.
+    void SetReservedElementFilter(ReservedElementRebaseFilter* filter) { m_reservedElementFilter = filter; }
+    //! Log, in one line, the rows skipped because of reserved element ids. Call after ApplyChanges.
+    void LogSkippedRows() const;
 };
 
 END_BENTLEY_DGN_NAMESPACE
