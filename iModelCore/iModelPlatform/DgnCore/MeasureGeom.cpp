@@ -791,6 +791,12 @@ void MeasureGeomCollector::_OutputGraphics (ViewContextR context)
             break;
             }
 
+        case GeometricPrimitive::GeometryType::SMLibBRepEntity:
+            {
+            m_geomPrimitive->AddToGraphic(*builder);
+            break;
+            }
+
         case GeometricPrimitive::GeometryType::TextString:
             {
             TextStringPtr geom = m_geomPrimitive->GetAsTextString();

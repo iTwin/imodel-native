@@ -634,6 +634,28 @@ bool EvaluateInterior(SnapMode snapMode) const
             break;
             }
 
+        case GeometricPrimitive::GeometryType::SMLibBRepEntity:
+            {
+            bool              useCurvePoint = (HitGeomType::Point == m_snapGeomType || SnapMode::Center == snapMode);
+            DPoint3d          testPointLocal = (useCurvePoint ? m_snapCurveDetail.point : m_hitClosePtLocal); // Prefer face identified by original hit location to disambiguate face for edge...
+            DRay3d            boresite = GetBoresite(testPointLocal, m_hitLocalToView.M1);
+            DVec3d            viewZ = DVec3d::FromScale(boresite.direction, -1.0);
+            SMLibBRepEntityCR entity = *m_hitGeom->GetAsSMLibBRepEntity();
+            DPoint3d          point;
+            DVec3d            normal;
+
+            if (!SMLibBRepUtil::SnapEvaluateInterior(entity, localPoint, testPointLocal, viewZ, point, normal))
+                return false;
+
+            if (useCurvePoint && testPointLocal.Distance(point) > 1.0e-5)
+                return false; // reject point not on surface...
+
+            if (interiorPt)
+                m_snapCurveDetail.point = point;
+            m_snapNormalLocal = normal;
+            break;
+            }
+
         default:
             {
             // Shouldn't be any surface type not covered above...
@@ -1774,6 +1796,14 @@ bool ProcessBody(IBRepEntityCR entity, DPoint3dCR localPoint)
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
+bool ProcessSMLibBody(SMLibBRepEntityCR entity, DPoint3dCR localPoint)
+    {
+    return SMLibBRepUtil::SnapFindClosestCurve(entity, localPoint, m_snapDivisor, *this);
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
 bool ProcessTextString(TextStringCR text, DPoint3dCR localPoint)
     {
     if (text.GetText().empty())
@@ -1868,6 +1898,9 @@ bool ProcessGeometry(GeometricPrimitiveR geom, TransformCR localToWorld, DRange3
 
             return ProcessBody(entity, localPoint);
             }
+
+        case GeometricPrimitive::GeometryType::SMLibBRepEntity:
+            return ProcessSMLibBody(*geom.GetAsSMLibBRepEntity(), localPoint);
 
         case GeometricPrimitive::GeometryType::TextString:
             {

@@ -187,6 +187,8 @@ $(CoreObjs)FenceContext$(oext) :                    $(DgnCoreDir)FenceContext.cp
 
 $(CoreObjs)MeasureGeom$(oext) :                     $(DgnCoreDir)MeasureGeom.cpp $(iModelPlatformAPISrc)MeasureGeom.h ${MultiCompileDepends}
 
+$(CoreObjs)SMLibBRepUtil$(oext) :                   $(DgnCoreDir)SMLibBRepUtil.cpp $(iModelPlatformAPISrc)SMLibBRepUtil.h ${MultiCompileDepends}
+
 $(CoreObjs)DgnCore$(oext) :                         $(DgnCoreDir)DgnCore.cpp $(DgnCoreDir)DgnCoreDLLInlines.h $(iModelPlatformAPISrc)PlatformLib.h  ${MultiCompileDepends}
 
 $(CoreObjs)ViewContext$(oext) :                     $(DgnCoreDir)ViewContext.cpp $(contextDepends) $(HandlerDepends) $(iModelPlatformAPISrc)DgnModel.h ${MultiCompileDepends}

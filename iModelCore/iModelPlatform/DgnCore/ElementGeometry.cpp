@@ -154,6 +154,12 @@ bool GeometricPrimitive::GetLocalCoordinateFrame(TransformR localToWorld) const
             break;
             }
 
+        case GeometryType::SMLibBRepEntity:
+            {
+            localToWorld = GetAsSMLibBRepEntity()->GetEntityTransform();
+            break;
+            }
+
         case GeometryType::TextString:
             {
             TextStringCR text = *GetAsTextString();
@@ -220,6 +226,9 @@ bool GeometricPrimitive::GetLocalRange(DRange3dR localRange, TransformR localToW
     else
         {
         clone = Clone();
+
+        if (!clone.IsValid())
+            return false;
         }
 
     Transform worldToLocal;
@@ -304,6 +313,22 @@ template<> bool getRange(IBRepEntityCR geom, DRange3dR range, TransformCP transf
 /*----------------------------------------------------------------------------------*//**
 * @bsimethod
 +---------------+---------------+---------------+---------------+---------------+------*/
+template<> bool getRange(SMLibBRepEntityCR geom, DRange3dR range, TransformCP transform)
+    {
+    range = geom.GetEntityRange();
+
+    if (range.IsNull())
+        return false;
+
+    if (nullptr != transform)
+        transform->Multiply(range, range);
+
+    return true;
+    }
+
+/*----------------------------------------------------------------------------------*//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
 template<> bool getRange(TextStringCR text, DRange3dR range, TransformCP transform)
     {
     DRange2dCR textRange = text.GetRange();
@@ -378,6 +403,9 @@ bool GeometricPrimitive::GetRange(DRange3dR range, TransformCP transform) const
             return getRange(geom, range, transform);
             }
 
+        case GeometryType::SMLibBRepEntity:
+            return getRange(*GetAsSMLibBRepEntity(), range, transform);
+
         case GeometryType::TextString:
             {
             TextStringCR geom = *GetAsTextString();
@@ -448,6 +476,9 @@ bool GeometricPrimitive::TransformInPlace(TransformCR transform)
 
             return true;
             }
+
+        case GeometryType::SMLibBRepEntity:
+            return GetAsSMLibBRepEntity()->PreMultiplyEntityTransformInPlace(transform); // Just change entity transform...
 
         case GeometryType::TextString:
             {
@@ -528,6 +559,9 @@ bool GeometricPrimitive::IsSameStructureAndGeometry(GeometricPrimitiveCR primiti
             return geom1.IsSameStructureAndGeometry(geom2, tolerance);
             }
 
+        case GeometryType::SMLibBRepEntity:
+            return GetAsSMLibBRepEntity()->IsSameStructureAndGeometry(*primitive.GetAsSMLibBRepEntity(), tolerance);
+
         case GeometryType::TextString: // <- Don't currently need to compare TextString...
         case GeometryType::Image: // <- Don't currently need to compare ImageGraphic...
         default:
@@ -582,6 +616,13 @@ GeometricPrimitivePtr GeometricPrimitive::Clone() const
             IBRepEntityPtr geom = GetAsIBRepEntity()->Clone();
 
             return new GeometricPrimitive(geom);
+            }
+
+        case GeometryType::SMLibBRepEntity:
+            {
+            SMLibBRepEntityPtr geom = GetAsSMLibBRepEntity()->Clone();
+
+            return geom.IsValid() ? new GeometricPrimitive(geom) : nullptr;
             }
 
         case GeometryType::TextString:
@@ -658,6 +699,27 @@ void GeometricPrimitive::AddToGraphic(Render::GraphicBuilderR graphic) const
             break;
             }
 
+        case GeometryType::SMLibBRepEntity:
+            {
+            SMLibBRepEntityCR geom = *GetAsSMLibBRepEntity();
+
+            if (SMLibBRepEntity::EntityType::Wire == geom.GetEntityType())
+                {
+                CurveVectorPtr curves = SMLibBRepUtil::BodyToCurveVector(geom);
+
+                if (curves.IsValid())
+                    graphic.AddCurveVector(*curves, false);
+                break;
+                }
+
+            IFacetOptionsPtr facetOpt = IFacetOptions::CreateForCurves();
+            PolyfaceHeaderPtr polyface = SMLibBRepUtil::FacetEntity(geom, *facetOpt);
+
+            if (polyface.IsValid())
+                graphic.AddPolyface(*polyface, false);
+            break;
+            }
+
         case GeometryType::TextString:
             {
             TextStringCR geom = *GetAsTextString();
@@ -704,6 +766,9 @@ bool GeometricPrimitive::IsSolid() const
         case GeometryType::BRepEntity:
             return IBRepEntity::EntityType::Solid == GetAsIBRepEntity()->GetEntityType();
 
+        case GeometryType::SMLibBRepEntity:
+            return SMLibBRepEntity::EntityType::Solid == GetAsSMLibBRepEntity()->GetEntityType();
+
         default:
             return false;
         }
@@ -731,6 +796,9 @@ bool GeometricPrimitive::IsSheet() const
         case GeometryType::BRepEntity:
             return IBRepEntity::EntityType::Sheet == GetAsIBRepEntity()->GetEntityType();
 
+        case GeometryType::SMLibBRepEntity:
+            return SMLibBRepEntity::EntityType::Sheet == GetAsSMLibBRepEntity()->GetEntityType();
+
         default:
             return false;
         }
@@ -751,6 +819,9 @@ bool GeometricPrimitive::IsWire() const
 
         case GeometryType::BRepEntity:
             return IBRepEntity::EntityType::Wire == GetAsIBRepEntity()->GetEntityType();
+
+        case GeometryType::SMLibBRepEntity:
+            return SMLibBRepEntity::EntityType::Wire == GetAsSMLibBRepEntity()->GetEntityType();
 
         default:
             return false;
@@ -782,6 +853,9 @@ IBRepEntity::EntityType GeometricPrimitive::GetBRepEntityType() const
         case GeometryType::BRepEntity:
             return GetAsIBRepEntity()->GetEntityType();
 
+        case GeometryType::SMLibBRepEntity:
+            return (IBRepEntity::EntityType) GetAsSMLibBRepEntity()->GetEntityType(); // NOTE: Enum values match...
+
         default:
             return IBRepEntity::EntityType::Invalid;
         }
@@ -798,6 +872,7 @@ GeometricPrimitive::GeometricPrimitive(PolyfaceHeaderPtr const& source) {m_type 
 GeometricPrimitive::GeometricPrimitive(IBRepEntityPtr const& source) {m_type = GeometryType::BRepEntity; m_data = source;}
 GeometricPrimitive::GeometricPrimitive(TextStringPtr const& source) {m_type = GeometryType::TextString; m_data = source;}
 GeometricPrimitive::GeometricPrimitive(ImageGraphicPtr const& source) {m_type = GeometryType::Image; m_data = source;}
+GeometricPrimitive::GeometricPrimitive(SMLibBRepEntityPtr const& source) {m_type = GeometryType::SMLibBRepEntity; m_data = source;}
 
 /*----------------------------------------------------------------------------------*//**
 * @bsimethod
@@ -810,6 +885,7 @@ GeometricPrimitivePtr GeometricPrimitive::Create(PolyfaceHeaderPtr const& source
 GeometricPrimitivePtr GeometricPrimitive::Create(IBRepEntityPtr const& source) {return (source.IsValid() ? new GeometricPrimitive(source) : nullptr);}
 GeometricPrimitivePtr GeometricPrimitive::Create(TextStringPtr const& source) {return (source.IsValid() ? new GeometricPrimitive(source) : nullptr);}
 GeometricPrimitivePtr GeometricPrimitive::Create(ImageGraphicPtr const& source) {return source.IsValid() ? new GeometricPrimitive(source) : nullptr;}
+GeometricPrimitivePtr GeometricPrimitive::Create(SMLibBRepEntityPtr const& source) {return (source.IsValid() ? new GeometricPrimitive(source) : nullptr);}
 
 /*----------------------------------------------------------------------------------*//**
 * @bsimethod
@@ -822,6 +898,7 @@ GeometricPrimitivePtr GeometricPrimitive::Create(PolyfaceQueryCR source) {Polyfa
 GeometricPrimitivePtr GeometricPrimitive::Create(IBRepEntityCR source) {IBRepEntityPtr clone = source.Clone(); return Create(clone);}
 GeometricPrimitivePtr GeometricPrimitive::Create(TextStringCR source) {TextStringPtr clone = source.Clone(); return Create(clone);}
 GeometricPrimitivePtr GeometricPrimitive::Create(ImageGraphicCR source) {return Create(source.Clone());}
+GeometricPrimitivePtr GeometricPrimitive::Create(SMLibBRepEntityCR source) {SMLibBRepEntityPtr clone = source.Clone(); return Create(clone);}
 
 /*----------------------------------------------------------------------------------*//**
 * @bsimethod
@@ -844,6 +921,7 @@ PolyfaceHeaderPtr GeometricPrimitive::GetAsPolyfaceHeader() const {return (Geome
 IBRepEntityPtr GeometricPrimitive::GetAsIBRepEntity() const {return (GeometryType::BRepEntity == m_type ? static_cast <IBRepEntityP> (m_data.get()) : nullptr);}
 TextStringPtr GeometricPrimitive::GetAsTextString() const {return (GeometryType::TextString == m_type ? static_cast <TextStringP> (m_data.get()) : nullptr);}
 ImageGraphicPtr GeometricPrimitive::GetAsImage() const {return GeometryType::Image == m_type ? static_cast<ImageGraphicP>(m_data.get()) : nullptr;}
+SMLibBRepEntityPtr GeometricPrimitive::GetAsSMLibBRepEntity() const {return (GeometryType::SMLibBRepEntity == m_type ? static_cast <SMLibBRepEntityP> (m_data.get()) : nullptr);}
 
 /*---------------------------------------------------------------------------------**//**
 * @bsimethod
@@ -861,6 +939,7 @@ bool GeometryStreamIO::Operation::IsGeometryOp() const
         case OpCode::SolidPrimitive:
         case OpCode::BsplineSurface:
         case OpCode::ParasolidBRep:
+        case OpCode::SMLibBRep:
         case OpCode::TextString:
         case OpCode::Image:
             return true;
@@ -1411,6 +1490,18 @@ void GeometryStreamIO::Writer::AppendNonBRepRepresentation(IBRepEntityCR entity,
 bool GeometryStreamIO::Writer::AppendNonBRepRepresentation(Operation const& egOp, IFacetOptionsCP facetOptIn)
     {
     GeometryStreamIO::Reader reader(m_db);
+
+    if (OpCode::SMLibBRep == egOp.m_opCode)
+        {
+        SMLibBRepEntityPtr smlibEntityPtr;
+
+        if (!reader.Get(egOp, smlibEntityPtr))
+            return false;
+
+        AppendNonBRepRepresentation(*smlibEntityPtr, facetOptIn);
+        return true;
+        }
+
     IBRepEntityPtr entityPtr;
 
     if (!reader.Get(egOp, entityPtr))
@@ -1479,6 +1570,103 @@ void GeometryStreamIO::Writer::Append(IBRepEntityCR entity)
 
     fbb.Finish(mloc);
     Append(Operation(OpCode::ParasolidBRep, (uint32_t) fbb.GetSize(), fbb.GetBufferPointer()));
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+void GeometryStreamIO::Writer::AppendNonBRepRepresentation(SMLibBRepEntityCR entity, IFacetOptionsCP facetOptIn)
+    {
+    switch (entity.GetEntityType())
+        {
+        case SMLibBRepEntity::EntityType::Wire:
+            {
+            CurveVectorPtr curve = SMLibBRepUtil::BodyToCurveVector(entity);
+
+            if (curve.IsValid())
+                Append(*curve);
+            else
+                BeAssert(false && "no curve created for wire body");
+            break;
+            }
+
+        case SMLibBRepEntity::EntityType::Sheet:
+            {
+            // Save sheet body that is a single planar face as CurveVector...
+            CurveVectorPtr curve = SMLibBRepUtil::BodyToCurveVector(entity);
+
+            if (curve.IsValid())
+                {
+                Append(*curve);
+                break;
+                }
+
+            // Fall through...
+            }
+
+        case SMLibBRepEntity::EntityType::Solid:
+            {
+            IFacetOptionsPtr facetOpt;
+
+            if (nullptr == facetOptIn)
+                {
+                facetOpt = IFacetOptions::CreateForCurves();
+
+                facetOpt->SetAngleTolerance(0.2);
+                facetOpt->SetNormalsRequired(true);
+                facetOpt->SetParamsRequired(true);
+                }
+            else
+                {
+                facetOpt = facetOptIn->Clone();
+                }
+
+            PolyfaceHeaderPtr polyface = SMLibBRepUtil::FacetEntity(entity, *facetOpt);
+
+            if (!polyface.IsValid())
+                {
+                BeAssert(false && "no facets produced for solid or sheet body");
+                break;
+                }
+
+            polyface->NormalizeParameters(); // Normalize uv parameters or materials won't have correct scale...
+            Append(*polyface);
+            break;
+            }
+
+        default:
+            break;
+        }
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+void GeometryStreamIO::Writer::Append(SMLibBRepEntityCR entity)
+    {
+    bvector<uint8_t> buffer;
+
+    // NOTE: Only sheets and solids should be persisted as breps, display code only facets...
+    if (SMLibBRepEntity::EntityType::Wire == entity.GetEntityType() || SUCCESS != SMLibBRepUtil::SaveEntityToMemory(buffer, entity) || buffer.empty())
+        {
+        AppendNonBRepRepresentation(entity);
+        return;
+        }
+
+    FlatBufferBuilder fbb;
+
+    auto entityData = fbb.CreateVector(buffer.data(), buffer.size());
+
+    FB::BRepDataBuilder builder(fbb);
+    Transform entityTransform = entity.GetEntityTransform();
+    builder.add_entityTransform((FB::Transform*) &entityTransform);
+    builder.add_brepType((FB::BRepType) entity.GetEntityType()); // Allow possibility of checking type w/o expensive restore of brep...
+    builder.add_entityData(entityData);
+
+    auto mloc = builder.Finish();
+
+    fbb.Finish(mloc);
+    Append(Operation(OpCode::SMLibBRep, (uint32_t) fbb.GetSize(), fbb.GetBufferPointer()));
     }
 
 /*---------------------------------------------------------------------------------**//**
@@ -1762,6 +1950,10 @@ void GeometryStreamIO::Writer::Append(GeometricPrimitiveCR elemGeom)
 
         case GeometricPrimitive::GeometryType::BRepEntity:
             Append(*elemGeom.GetAsIBRepEntity());
+            break;
+
+        case GeometricPrimitive::GeometryType::SMLibBRepEntity:
+            Append(*elemGeom.GetAsSMLibBRepEntity());
             break;
 
         case GeometricPrimitive::GeometryType::TextString:
@@ -2049,6 +2241,41 @@ bool GeometryStreamIO::Reader::Get(Operation const& egOp, IBRepEntityPtr& entity
 
     entity = ReadBRepEntity(egOp.m_data, egOp.m_dataSize);
     return entity.IsValid();
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+bool GeometryStreamIO::Reader::Get(Operation const& egOp, SMLibBRepEntityPtr& entity) const
+    {
+    if (OpCode::SMLibBRep != egOp.m_opCode)
+        return false;
+
+    entity = ReadSMLibBRepEntity(egOp.m_data, egOp.m_dataSize);
+    return entity.IsValid();
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+SMLibBRepEntityPtr GeometryStreamIO::Reader::ReadSMLibBRepEntity(uint8_t const* data, size_t dataSize)
+    {
+    auto ppfb = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(data, dataSize);
+    if (nullptr == ppfb)
+        return nullptr;
+
+    auto entityData         = ppfb->entityData();
+    auto entityTransform    = (TransformCP) ppfb->entityTransform();
+    if (nullptr == entityData)
+        return nullptr;
+
+    SMLibBRepEntityPtr entity;
+
+    if (SUCCESS != SMLibBRepUtil::RestoreEntityFromMemory(entity, entityData->data(), entityData->size(),
+                                                          (nullptr != entityTransform ? *entityTransform : Transform::FromIdentity())))
+        return nullptr;
+
+    return entity;
     }
 
 /*---------------------------------------------------------------------------------**//**
@@ -2691,6 +2918,17 @@ bool GeometryStreamIO::Reader::Get(Operation const& egOp, GeometricPrimitivePtr&
             return true;
             }
 
+        case GeometryStreamIO::OpCode::SMLibBRep:
+            {
+            SMLibBRepEntityPtr entityPtr;
+
+            if (!Get(egOp, entityPtr))
+                break;
+
+            elemGeom = GeometricPrimitive::Create(entityPtr);
+            return true;
+            }
+
         case GeometryStreamIO::OpCode::TextString:
             {
             TextStringPtr text = TextString::Create(m_db);
@@ -2918,6 +3156,17 @@ DgnDbStatus GeometryStreamIO::Import(GeometryStreamR dest, GeometryStreamCR sour
                 break;
                 }
 
+            case GeometryStreamIO::OpCode::SMLibBRep:
+                {
+                auto ppfb = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(egOp.m_data, egOp.m_dataSize);
+                if (nullptr == ppfb || nullptr == ppfb->entityData())
+                    return DgnDbStatus::ValidationFailed;
+
+                // NOTE: Face symbology is not currently written for SMLib bodies, no ids to remap...
+                writer.Append(egOp);
+                break;
+                }
+
             case GeometryStreamIO::OpCode::TextString:
                 {
                 TextStringPtr text = TextString::Create(importer.GetSourceDb());
@@ -3044,6 +3293,7 @@ void DefinitionElementUsageInfo::ScanGeometryStream(GeometryStreamCR geometryStr
                 break;
 
             case GeometryStreamIO::OpCode::ParasolidBRep:
+            case GeometryStreamIO::OpCode::SMLibBRep:
                 if (!m_renderMaterialIds.empty())
                     {
                     auto brepFB = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(entry.m_data, entry.m_dataSize);
@@ -3113,6 +3363,7 @@ DgnDbStatus GeometryStreamIO::ConvertBRepsToPolyfacesOrCurves(DgnDbR db, Geometr
                 break; // Appended by Reset() above.
 
             case GeometryStreamIO::OpCode::ParasolidBRep:
+            case GeometryStreamIO::OpCode::SMLibBRep:
                 {
                 writer.AppendNonBRepRepresentation(egOp, facetOptions.get());
                 changed = true;
@@ -3296,6 +3547,7 @@ DgnDbStatus GeometryStreamIO::ProcessGeometryStream(DgnElementCR element, Napi::
                 break;
 
             case GeometryStreamIO::OpCode::ParasolidBRep:
+            case GeometryStreamIO::OpCode::SMLibBRep:
                 {
                 hasBRep = true;
 
@@ -3561,6 +3813,7 @@ bool GeometryStreamIO::Collection::HasSymbologyChanges(Render::GeometryParamsCR 
                 break;
 
             case GeometryStreamIO::OpCode::ParasolidBRep:
+            case GeometryStreamIO::OpCode::SMLibBRep:
                 {
                 // Don't instance BReps with face-attached materials.
                 auto ppfb = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(entry.m_data, entry.m_dataSize);
@@ -3606,6 +3859,10 @@ static void debugGeomId(GeometryStreamIO::IDebugOutput& output, GeometricPrimiti
 
         case GeometricPrimitive::GeometryType::BRepEntity:
             geomType.assign("BRepEntity");
+            break;
+
+        case GeometricPrimitive::GeometryType::SMLibBRepEntity:
+            geomType.assign("SMLibBRepEntity");
             break;
 
         case GeometricPrimitive::GeometryType::TextString:
@@ -3906,6 +4163,12 @@ void GeometryStreamIO::Debug(IDebugOutput& output, GeometryStreamCR stream, DgnD
             case GeometryStreamIO::OpCode::ParasolidBRep:
                 {
                 output._DoOutputLine("OpCode::ParasolidBRep\n");
+                break;
+                }
+
+            case GeometryStreamIO::OpCode::SMLibBRep:
+                {
+                output._DoOutputLine("OpCode::SMLibBRep\n");
                 break;
                 }
 
@@ -4640,6 +4903,39 @@ void GeometryStreamIO::Collection::Draw(Render::GraphicBuilderR mainGraphic, Vie
                 break;
                 }
 
+            case GeometryStreamIO::OpCode::SMLibBRep:
+                {
+                entryId.Increment();
+                currGraphic->SetGeometryStreamEntryId(&entryId);
+
+                if (!DrawHelper::IsGeometryVisible(context, geomParams, &subGraphicRange))
+                    break;
+
+                SMLibBRepEntityPtr entityPtr;
+                if (!reader.Get(egOp, entityPtr) || !entityPtr.IsValid())
+                    break;
+
+                if (SMLibBRepEntity::EntityType::Wire == entityPtr->GetEntityType())
+                    {
+                    CurveVectorPtr curvePtr = SMLibBRepUtil::BodyToCurveVector(*entityPtr);
+                    if (!curvePtr.IsValid())
+                        break;
+
+                    DrawHelper::CookGeometryParams(context, geomParams, *currGraphic, geomParamsChanged);
+                    currGraphic->AddCurveVectorR(*curvePtr, false);
+                    break;
+                    }
+
+                IFacetOptionsPtr facetOpt = IFacetOptions::CreateForCurves();
+                PolyfaceHeaderPtr polyface = SMLibBRepUtil::FacetEntity(*entityPtr, *facetOpt);
+                if (!polyface.IsValid())
+                    break;
+
+                DrawHelper::CookGeometryParams(context, geomParams, *currGraphic, geomParamsChanged);
+                currGraphic->AddPolyface(*polyface, DrawHelper::IsFillVisible(context, geomParams));
+                break;
+                }
+
             case GeometryStreamIO::OpCode::TextString:
                 {
                 entryId.Increment();
@@ -4783,6 +5079,9 @@ GeometryCollection::Iterator::EntryType GeometryCollection::Iterator::GetEntryTy
         case GeometryStreamIO::OpCode::ParasolidBRep:
             return EntryType::BRepEntity;
 
+        case GeometryStreamIO::OpCode::SMLibBRep:
+            return EntryType::SMLibBRepEntity;
+
         case GeometryStreamIO::OpCode::TextString:
             return EntryType::TextString;
 
@@ -4905,6 +5204,13 @@ bool GeometryCollection::Iterator::IsSurface() const
             return (nullptr != ppfb && IBRepEntity::EntityType::Sheet == ((IBRepEntity::EntityType) ppfb->brepType()));
             }
 
+        case GeometryStreamIO::OpCode::SMLibBRep:
+            {
+            auto ppfb = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(m_egOp.m_data, m_egOp.m_dataSize);
+
+            return (nullptr != ppfb && SMLibBRepEntity::EntityType::Sheet == ((SMLibBRepEntity::EntityType) ppfb->brepType()));
+            }
+
         default:
             return false;
         }
@@ -4936,6 +5242,13 @@ bool GeometryCollection::Iterator::IsSolid() const
             auto ppfb = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(m_egOp.m_data, m_egOp.m_dataSize);
 
             return (nullptr != ppfb && IBRepEntity::EntityType::Solid == ((IBRepEntity::EntityType) ppfb->brepType()));
+            }
+
+        case GeometryStreamIO::OpCode::SMLibBRep:
+            {
+            auto ppfb = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(m_egOp.m_data, m_egOp.m_dataSize);
+
+            return (nullptr != ppfb && SMLibBRepEntity::EntityType::Solid == ((SMLibBRepEntity::EntityType) ppfb->brepType()));
             }
 
         default:
@@ -5528,6 +5841,32 @@ void GeometryCollection::ToJson(BeJsValue output, BeJsConst opts) const
                 break;
                 }
 
+            case GeometryStreamIO::OpCode::SMLibBRep:
+                {
+                auto ppfb = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::BRepData>(egOp.m_data, egOp.m_dataSize);
+                if (nullptr == ppfb)
+                    break;
+
+                auto value = output.appendValue()["smlibBRep"];
+                value.SetEmptyObject();
+                if (wantBRepData && ppfb->has_entityData())
+                    {
+                    Utf8String  brepStr;
+
+                    Base64Utilities::Encode(brepStr, ppfb->entityData()->data(), ppfb->entityData()->size(), JsValueRef::base64Header);
+                    value["data"] = brepStr.c_str();
+                    }
+
+                if (0 != ppfb->brepType())
+                    value["type"] = ppfb->brepType();
+
+                auto entityTransform = (TransformCP) ppfb->entityTransform();
+                if (nullptr != entityTransform && !entityTransform->IsIdentity())
+                    BeJsGeomUtils::TransformToJson(value["transform"], *entityTransform);
+
+                break;
+                }
+
             case GeometryStreamIO::OpCode::PointPrimitive:
             case GeometryStreamIO::OpCode::PointPrimitive2d:
             case GeometryStreamIO::OpCode::ArcPrimitive:
@@ -5603,6 +5942,7 @@ static bool is3dGeometryType(GeometricPrimitive::GeometryType geomType)
         case GeometricPrimitive::GeometryType::BsplineSurface:
         case GeometricPrimitive::GeometryType::Polyface:
         case GeometricPrimitive::GeometryType::BRepEntity:
+        case GeometricPrimitive::GeometryType::SMLibBRepEntity:
             return true;
 
         default:
@@ -6028,6 +6368,7 @@ void GeometryBuilder::OnNewGeom(DRange3dCR localRangeIn, bool isSubGraphic, Geom
         case GeometryStreamIO::OpCode::SolidPrimitive:
         case GeometryStreamIO::OpCode::BsplineSurface:
         case GeometryStreamIO::OpCode::ParasolidBRep:
+        case GeometryStreamIO::OpCode::SMLibBRep:
             allowMaterial = true;
             break;
 
@@ -6221,6 +6562,10 @@ bool GeometryBuilder::AppendLocal(GeometricPrimitiveCR geom)
             opCode = GeometryStreamIO::OpCode::ParasolidBRep;
             break;
 
+        case GeometricPrimitive::GeometryType::SMLibBRepEntity:
+            opCode = GeometryStreamIO::OpCode::SMLibBRep;
+            break;
+
         case GeometricPrimitive::GeometryType::TextString:
             opCode = GeometryStreamIO::OpCode::TextString;
             break;
@@ -6279,6 +6624,9 @@ bool GeometryBuilder::Append(GeometricPrimitiveCR geom, CoordSystem coord)
     else
         {
         clone = geom.Clone();
+
+        if (!clone.IsValid())
+            return false;
         }
 
     return AppendWorld(*clone);
@@ -6468,6 +6816,38 @@ bool GeometryBuilder::Append(IBRepEntityCR geom, CoordSystem coord)
         return false;
 
     GeometricPrimitivePtr geomPtr = GeometricPrimitive::Create(instance);
+
+    return AppendWorld(*geomPtr);
+    }
+
+/*---------------------------------------------------------------------------------**//**
+* @bsimethod
++---------------+---------------+---------------+---------------+---------------+------*/
+bool GeometryBuilder::Append(SMLibBRepEntityCR geom, CoordSystem coord)
+    {
+    if (!m_is3d)
+        {
+        BeAssert(false); // 3d only geometry...
+        return false;
+        }
+
+    if (CoordSystem::Local == coord)
+        {
+        DRange3d localRange;
+
+        if (!getRange(geom, localRange, nullptr))
+            return false;
+
+        OnNewGeom(localRange, m_appendAsSubGraphics, GeometryStreamIO::OpCode::SMLibBRep);
+        m_writer.Append(geom);
+
+        return true;
+        }
+
+    GeometricPrimitivePtr geomPtr = GeometricPrimitive::Create(geom);
+
+    if (!geomPtr.IsValid())
+        return false;
 
     return AppendWorld(*geomPtr);
     }

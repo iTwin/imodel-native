@@ -15,6 +15,7 @@
 #include "ExportMacros.h"
 #include <Geom/GeomApi.h>
 #include <Geom/BRepEntity.h>
+#include <Geom/SMLibBRepEntity.h>
 #include <Bentley/NonCopyableClass.h>
 #include <Bentley/bvector.h>
 #include "DgnPlatform.r.h"

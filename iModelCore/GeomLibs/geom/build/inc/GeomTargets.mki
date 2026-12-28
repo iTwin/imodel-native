@@ -656,6 +656,8 @@ $(OUT_DIR)TopologyPrimitive$(OUT_EXT)    : $(geomSrcBRepEntity)TopologyPrimitive
 
 $(OUT_DIR)FaceAttachment$(OUT_EXT)    : $(geomSrcBRepEntity)FaceAttachment.cpp         $(OTHER_DEPENDENCIES) ${MultiCompileDepends}
 
+$(OUT_DIR)SMLibBRepEntity$(OUT_EXT)    : $(geomSrcBRepEntity)SMLibBRepEntity.cpp         $(OTHER_DEPENDENCIES) ${MultiCompileDepends}
+
 $(OUT_DIR)sp_CurveIntersection$(OUT_EXT)  : $(geomSrcSolidPrimitive)sp_CurveIntersection.cpp  \
                     $(geomSrcSolidPrimitive)sp_CurvePrimitiveIntersection.h \
                     $(geomSrcSolidPrimitive)sp_rayIntersection.h \
