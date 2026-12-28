@@ -24,25 +24,29 @@ static constexpr size_t MaxSpillReadChunkBytes = 1024 * 1024;
 // @bsiclass
 //+===============+===============+===============+===============+===============+======
 struct ByteWriter final {
+    // Fixed-width fields store one low-order byte at a time, least significant first.
+    static Byte LowByte(uint64_t v) { return static_cast<Byte>(v & 0xff); }
+
     static void PutByte(std::vector<Byte>& out, Byte b) { out.push_back(b); }
     static void PutVarint(std::vector<Byte>& out, uint64_t v) {
+        // Each non-final byte stores seven data bits and sets the high bit to signal another byte.
         while (v >= 0x80) {
-            out.push_back(static_cast<Byte>(v | 0x80));
+            out.push_back(static_cast<Byte>((v & 0x7f) | 0x80));
             v >>= 7;
         }
         out.push_back(static_cast<Byte>(v));
     }
     static void PutFixed64(std::vector<Byte>& out, uint64_t v) {
         for (int i = 0; i < 8; ++i)
-            out.push_back(static_cast<Byte>(v >> (8 * i)));
+            out.push_back(LowByte(v >> (8 * i)));
     }
     static void PutFixed32(std::vector<Byte>& out, uint32_t v) {
         for (int i = 0; i < 4; ++i)
-            out.push_back(static_cast<Byte>(v >> (8 * i)));
+            out.push_back(LowByte(v >> (8 * i)));
     }
     static void PatchFixed32(std::vector<Byte>& out, size_t pos, uint32_t v) {
         for (int i = 0; i < 4; ++i)
-            out[pos + i] = static_cast<Byte>(v >> (8 * i));
+            out[pos + i] = LowByte(v >> (8 * i));
     }
     static void PutBytes(std::vector<Byte>& out, void const* data, size_t size) {
         PutVarint(out, size);

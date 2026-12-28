@@ -31,10 +31,11 @@ TEST(TempFile, RoundTripAndCleanup)
 
     // Larger than what one VFS call can transfer, so the helper has to split it.
     std::vector<Byte> first(300000), second(5000);
+    // Use distinct deterministic byte patterns that wrap modulo 256.
     for (size_t i = 0; i < first.size(); ++i)
-        first[i] = (Byte) (i * 7);
+        first[i] = (Byte) ((i * 7) & 0xff);
     for (size_t i = 0; i < second.size(); ++i)
-        second[i] = (Byte) (i * 13 + 1);
+        second[i] = (Byte) ((i * 13 + 1) & 0xff);
     ASSERT_EQ(BE_SQLITE_OK, file.Write(first.data(), first.size(), 0));
     ASSERT_EQ(BE_SQLITE_OK, file.Write(second.data(), second.size(), first.size()));
 

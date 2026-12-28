@@ -33,6 +33,8 @@ private:
     THash m_hash;
 
     static uint64_t Mix(size_t hash) { return static_cast<uint64_t>(hash) * 0x9E3779B97F4A7C15ull; }
+    // The tag compares only the low 32 bits; slot placement mixes the full hash.
+    static uint32_t HashTag(size_t hash) { return static_cast<uint32_t>(hash & UINT32_MAX); }
     size_t Home(uint64_t mixed) const { return static_cast<size_t>(mixed >> m_shift); }
     size_t Mask() const { return m_slots.size() - 1; }
 
@@ -51,7 +53,7 @@ private:
             --m_shift;
         for (size_t i = 0; i < m_entries.size(); ++i) {
             const size_t hash = m_hash(m_entries[i].first);
-            PlaceSlot(Mix(hash), static_cast<uint32_t>(hash), static_cast<uint32_t>(i + 1));
+            PlaceSlot(Mix(hash), HashTag(hash), static_cast<uint32_t>(i + 1));
         }
     }
 
@@ -78,7 +80,7 @@ public:
         if (m_entries.empty())
             return nullptr;
         const size_t hash = m_hash(key);
-        const uint32_t tag = static_cast<uint32_t>(hash);
+        const uint32_t tag = HashTag(hash);
         for (size_t pos = Home(Mix(hash));; pos = (pos + 1) & Mask()) {
             Slot const& slot = m_slots[pos];
             if (slot.m_entryPlusOne == 0)
@@ -96,7 +98,7 @@ public:
         ReserveForOneMore();
         const size_t hash = m_hash(key);
         m_entries.emplace_back(key, std::move(value));
-        PlaceSlot(Mix(hash), static_cast<uint32_t>(hash), static_cast<uint32_t>(m_entries.size()));
+        PlaceSlot(Mix(hash), HashTag(hash), static_cast<uint32_t>(m_entries.size()));
     }
 
     //! Moves all entries out (insertion order) and empties the map.
