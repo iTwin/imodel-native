@@ -1,0 +1,232 @@
+# Publishes the imodel-native npm packages built, signed and audited by the ADO
+# "NodeAddon release" pipeline (definition 8449, bentleycs/iModelTechnologies).
+# ADO dispatches this workflow on the release tag v<version>, so github.sha is the
+# exact source commit. The job downloads ADO's "npm-publish" pipeline artifact,
+# verifies every byte against the dispatched manifest hash, and publishes with npm
+# trusted publishing (OIDC, provenance on). No npm or ADO secrets are stored here.
+# See https://github.com/iTwin/general/issues/227.
+#
+# Artifact contract: manifest.json plus the .tgz files it lists:
+#   {"schemaVersion":1,"repo":"iTwin/imodel-native","commit":"<40-char sha>","tag":"v<version>",
+#    "adoBuildId":<int>,"adoDefinitionId":8449,
+#    "packages":[{"name":"@bentley/imodeljs-native","version":"x.y.z","file":"<tgz>",
+#                 "sha512":"sha512-<base64>","distTag":"latest"}]}
+# manifest_sha256 is the lowercase hex sha256 of the manifest.json bytes.
+#
+# Setup prerequisites:
+#   1. A dedicated user-assigned managed identity for npm releases (tenant
+#      067e9632-ea4c-4ed9-9e6d-e294956e284b) with a federated credential whose subject is
+#      repo:iTwin/imodel-native:environment:npm-publish (audience api://AzureADTokenExchange).
+#   2. That identity added as an ADO user in the bentleycs org with read access to the
+#      build artifacts of pipeline 8449 in iModelTechnologies.
+#   3. Repository variables (not secrets): NPM_RELEASE_AZURE_CLIENT_ID (the identity's
+#      client ID) and NPM_RELEASE_AZURE_TENANT_ID.
+#   4. A GitHub environment "npm-publish" with a deployment tag policy of v* and no
+#      required reviewers.
+#   5. npm trusted publishing configured for each package (one 2FA prompt window):
+#        for pkg in @bentley/imodeljs-native @bentley/imodeljs-win32-x64 @bentley/imodeljs-linux-x64 \
+#                   @bentley/imodeljs-linux-arm64 @bentley/imodeljs-darwin-arm64; do
+#          npm trust github "$pkg" --repo iTwin/imodel-native --file npm-publish.yml --env npm-publish --allow-publish --yes
+#        done
+#   6. Each package's repository.url must point at github.com/iTwin/imodel-native.
+#   7. This file must exist at the tagged commit being dispatched.
+
+name: npm-publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      ado_build_id:
+        description: "ID of the ADO run of pipeline 8449 (NodeAddon release)"
+        required: true
+        type: string
+      artifact_name:
+        description: "ADO pipeline artifact that holds manifest.json and the tarballs"
+        required: false
+        default: npm-publish
+        type: string
+      manifest_sha256:
+        description: "Lowercase hex sha256 of manifest.json"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency: npm-publish
+
+env:
+  ADO_ORG_URL: https://dev.azure.com/bentleycs
+  ADO_PROJECT: iModelTechnologies
+  ADO_DEFINITION_ID: "8449"
+  # Azure DevOps resource ID (app ID) for Entra access tokens.
+  ADO_RESOURCE: 499b84ac-1321-427f-aa17-267ca6975798
+  ALLOWED_PACKAGES: >-
+    @bentley/imodeljs-native
+    @bentley/imodeljs-win32-x64
+    @bentley/imodeljs-linux-x64
+    @bentley/imodeljs-linux-arm64
+    @bentley/imodeljs-darwin-arm64
+  ADO_BUILD_ID: ${{ inputs.ado_build_id }}
+  ARTIFACT_NAME: ${{ inputs.artifact_name }}
+  MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$ADO_BUILD_ID" =~ ^[0-9]+$ ]] || { echo "::error::ado_build_id must be numeric"; exit 1; }
+          [[ "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::artifact_name has invalid characters"; exit 1; }
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::manifest_sha256 must be 64 lowercase hex characters"; exit 1; }
+          [[ "$GITHUB_REF" == refs/tags/* ]] || { echo "::error::Must be dispatched on a release tag, got $GITHUB_REF"; exit 1; }
+          echo "ADO build ${ADO_BUILD_ID}, artifact ${ARTIFACT_NAME}, ref ${GITHUB_REF} (${GITHUB_SHA})"
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.NPM_RELEASE_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.NPM_RELEASE_AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      # The ADO token is acquired and used only inside this step so it never reaches later steps.
+      - name: Validate ADO build and download artifact
+        run: |
+          set -euo pipefail
+          token=$(az account get-access-token --resource "$ADO_RESOURCE" --query accessToken -o tsv)
+          echo "::add-mask::$token"
+          ado_get() {
+            curl -fsSL --retry 3 --retry-all-errors -H "Authorization: Bearer $token" "$@"
+          }
+          api="$ADO_ORG_URL/$ADO_PROJECT/_apis/build/builds/$ADO_BUILD_ID"
+
+          build=$(ado_get "$api?api-version=7.1")
+          definition=$(jq -r '.definition.id' <<< "$build")
+          status=$(jq -r '.status' <<< "$build")
+          result=$(jq -r '.result // ""' <<< "$build")
+          echo "ADO build $ADO_BUILD_ID: definition=$definition status=$status result=$result"
+          if [ "$definition" != "$ADO_DEFINITION_ID" ]; then
+            echo "::error::ADO build $ADO_BUILD_ID is from definition $definition, expected $ADO_DEFINITION_ID"; exit 1
+          fi
+          case "$status" in
+            inProgress) ;;
+            completed)
+              case "$result" in
+                failed|canceled) echo "::error::ADO build $ADO_BUILD_ID completed with result $result"; exit 1 ;;
+              esac ;;
+            *) echo "::error::ADO build $ADO_BUILD_ID has unexpected status $status"; exit 1 ;;
+          esac
+
+          artifact=$(ado_get "$api/artifacts?artifactName=$ARTIFACT_NAME&api-version=7.1")
+          url=$(jq -r '.resource.downloadUrl // ""' <<< "$artifact")
+          [ -n "$url" ] || { echo "::error::Artifact $ARTIFACT_NAME has no downloadUrl"; exit 1; }
+          if [[ "$url" == *format=* ]]; then
+            url=$(sed -E 's/format=[^&]*/format=zip/' <<< "$url")
+          elif [[ "$url" == *\?* ]]; then
+            url="$url&format=zip"
+          else
+            url="$url?format=zip"
+          fi
+          ado_get -o "$RUNNER_TEMP/artifact.zip" "$url"
+
+          unzip -q "$RUNNER_TEMP/artifact.zip" -d "$RUNNER_TEMP/artifact"
+          mapfile -t manifests < <(find "$RUNNER_TEMP/artifact" -type f -name manifest.json)
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one manifest.json in the artifact, found ${#manifests[@]}"; exit 1
+          fi
+          echo "PKG_DIR=$(dirname "${manifests[0]}")" >> "$GITHUB_ENV"
+
+      - name: Verify manifest and tarballs
+        working-directory: ${{ env.PKG_DIR }}
+        run: |
+          set -euo pipefail
+          errors=0
+          fail() { echo "::error::$*"; errors=$((errors + 1)); }
+
+          actual_sha256=$(sha256sum manifest.json | cut -d' ' -f1)
+          [ "$actual_sha256" = "$MANIFEST_SHA256" ] || { echo "::error::manifest.json sha256 $actual_sha256 does not match input"; exit 1; }
+          jq -e 'type == "object"' manifest.json > /dev/null || { echo "::error::manifest.json is not a JSON object"; exit 1; }
+
+          field() { jq -r "$1 | tostring" manifest.json; }
+          [ "$(field .schemaVersion)" = "1" ] || fail "Unsupported schemaVersion $(field .schemaVersion)"
+          [ "$(field .repo)" = "$GITHUB_REPOSITORY" ] || fail "manifest repo $(field .repo) != $GITHUB_REPOSITORY"
+          [ "$(field .commit)" = "$GITHUB_SHA" ] || fail "manifest commit $(field .commit) != $GITHUB_SHA"
+          [ "refs/tags/$(field .tag)" = "$GITHUB_REF" ] || fail "manifest tag $(field .tag) does not match $GITHUB_REF"
+          [ "$(field .adoBuildId)" = "$ADO_BUILD_ID" ] || fail "manifest adoBuildId $(field .adoBuildId) != $ADO_BUILD_ID"
+          [ "$(field .adoDefinitionId)" = "$ADO_DEFINITION_ID" ] || fail "manifest adoDefinitionId $(field .adoDefinitionId) != $ADO_DEFINITION_ID"
+
+          count=$(jq '.packages | if type == "array" then length else 0 end' manifest.json)
+          [ "$count" -gt 0 ] || fail "manifest has no packages"
+          [ "$(jq '[.packages[]?.name] | length == (unique | length)' manifest.json)" = "true" ] || fail "manifest lists a package more than once"
+
+          for ((i = 0; i < count; i++)); do
+            pkg() { jq -r --argjson i "$i" ".packages[\$i].$1 // \"\" | tostring" manifest.json; }
+            name=$(pkg name); version=$(pkg version); file=$(pkg file); sri=$(pkg sha512); dist_tag=$(pkg distTag)
+            echo "Checking $name@$version ($file, tag $dist_tag)"
+
+            [[ " $ALLOWED_PACKAGES " == *" $name "* ]] || { fail "$name is not in the allowlist"; continue; }
+            [[ "$file" =~ ^[A-Za-z0-9@._+-]+\.tgz$ ]] || { fail "$name: invalid file name '$file'"; continue; }
+            [[ -f "$file" && ! -L "$file" ]] || { fail "$name: $file is missing from the artifact"; continue; }
+            [[ "$dist_tag" =~ ^[A-Za-z][A-Za-z0-9._-]*$ ]] || fail "$name: invalid distTag '$dist_tag'"
+
+            actual_sri="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+            [ "$actual_sri" = "$sri" ] || fail "$name: $file sha512 $actual_sri != manifest $sri"
+
+            pkg_json=$(tar -xOzf "$file" package/package.json) || { fail "$name: cannot read package/package.json from $file"; continue; }
+            [ "$(jq -r .name <<< "$pkg_json")" = "$name" ] || fail "$file: package.json name $(jq -r .name <<< "$pkg_json") != $name"
+            [ "$(jq -r .version <<< "$pkg_json")" = "$version" ] || fail "$file: package.json version $(jq -r .version <<< "$pkg_json") != $version"
+          done
+
+          if [ "$errors" -ne 0 ]; then
+            echo "::error::$errors verification error(s); nothing was published"
+            exit 1
+          fi
+          echo "All $count package(s) verified."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing (OIDC) needs npm >= 11.5.1.
+      - name: Ensure npm supports trusted publishing
+        run: |
+          set -euo pipefail
+          current=$(npm --version)
+          if [ "$(printf '%s\n' 11.5.1 "$current" | sort -V | head -n1)" != "11.5.1" ]; then
+            npm install -g "npm@^11.5.1"
+          fi
+          npm --version
+
+      - name: Publish
+        working-directory: ${{ env.PKG_DIR }}
+        run: |
+          set -euo pipefail
+          build_url="$ADO_ORG_URL/$ADO_PROJECT/_build/results?buildId=$ADO_BUILD_ID"
+          {
+            echo "## npm publish for \`${GITHUB_REF#refs/tags/}\`"
+            echo
+            echo "ADO build: [$ADO_BUILD_ID]($build_url)"
+            echo
+            echo "| Package | Version | dist-tag | Result |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS=$'\t' read -r name version file dist_tag; do
+            # npm view prints nothing (exit 0) for a missing version of an existing package, so compare output.
+            if [ "$(npm view "$name@$version" version 2> /dev/null || true)" = "$version" ]; then
+              echo "$name@$version is already published; skipping"
+              result="skipped (already published)"
+            else
+              npm publish "./$file" --tag "$dist_tag" --access public
+              result="published"
+            fi
+            echo "| \`$name\` | $version | $dist_tag | $result |" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.packages[] | [.name, .version, .file, .distTag] | @tsv' manifest.json)

@@ -10,8 +10,9 @@
     "iTwin"
   ],
   "repository": {
-    "type" : "git",
-    "url" : "https://github.com/imodeljs/imodeljs"
+    "type": "git",
+    "url": "git+https://github.com/iTwin/imodel-native.git",
+    "directory": "iModelJsNodeAddon"
   },
   "description": "iModel.js native module",
   "author": {
