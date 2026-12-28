@@ -1845,6 +1845,24 @@ export declare namespace IModelJsNative {
     public findCodeSpecId(sourceId: Id64String): Id64String;
     public findElementId(sourceId: Id64String): Id64String;
     public cloneElement(sourceId: Id64String, cloneOptions?: CloneElementOptions): ElementProps;
+    /** Clone source elements into the target iModel and record each one's mapping, as [[cloneElement]] followed by
+     * `IModelDb.Elements.insertElement` would, but only for elements that can be copied without further help from the caller.
+     * Every other element is deferred with a reason and left unchanged, for the caller to copy some other way.
+     * - Elements are processed in the order given, so parents must come before their children.
+     * - Only inserts are done. Existing target elements are never updated.
+     * - The source element's FederationGuid is copied to the clone. A clone of an element without a FederationGuid gets a new one,
+     *   as `insertElement` would give it.
+     * - Each insert calls the same JavaScript element handlers as `insertElement`: the element class's `onInsert` and `onInserted`,
+     *   the model class's `onInsertElement` and `onInsertedElement`, and the parent class's `onChildInsert` and `onChildInserted`.
+     *   Converting an element to props is costly, so if none of those classes overrides `onInsert`, `onInsertElement` or
+     *   `onChildInsert`, only `onInsert` is called before the insert, with props holding just `classFullName`, `model`, `code`,
+     *   `parent` and `federationGuid`. Otherwise the pre-insert handlers get the full props, without geometry, and the clone is
+     *   updated from any changes they make.
+     * @throws If the import context is not between two different iModels, or if a handler throws. Elements inserted before
+     * the error remain inserted and mapped.
+     * @throws If an insert fails after writing to the target iModel. The caller must abandon the current transaction.
+     */
+    public bulkCloneElements(sourceIds: Id64String[], options?: BulkCloneElementsOptions): BulkCloneElementsResult;
     public importCodeSpec(sourceId: Id64String): Id64String;
     public importFont(sourceId: number): number;
     public hasSubCategoryFilter(): boolean;
@@ -1870,6 +1888,49 @@ export declare namespace IModelJsNative {
      * also cleared, because cloning drops references it cannot remap.
      */
     explicitClears?: boolean;
+  }
+
+  /** Why [[ImportContext.bulkCloneElements]] did not insert a source element.
+   * - `notFound`: the source element does not exist.
+   * - `alreadyMapped`: the source element is already mapped to a target element.
+   * - `repositoryModel`: the source element is in the RepositoryModel.
+   * - `modelNotMapped`: the source element's model is not mapped.
+   * - `codeSpecNotMapped`: the CodeSpec of the source element's code is not mapped.
+   * - `referenceNotMapped`: a navigation property other than `model` and `codeSpec`, such as `parent`, `code.scope` or `category`,
+   *   refers to an element that is not mapped. This includes a child of a deferred parent.
+   * - `deferredClass`: the source element's class is, or derives from, one of [[BulkCloneElementsOptions.deferredClassIds]].
+   * - `federationGuidInTarget`: the target already has an element with the source element's FederationGuid.
+   * - `codeInTarget`: the target already has an element with the cloned element's code. This is checked before inserting, so no
+   *   element id is used up.
+   * - `hasAspects`: the source element owns aspects and [[BulkCloneElementsOptions.aspects]] is `"defer"`.
+   * - `cloneFailed`: the source element could not be cloned, for example because its class is not in the target.
+   * - `insertFailed`: inserting the clone failed without changing the target, other than using up the element id the insert took.
+   */
+  type BulkCloneDeferReason = "notFound" | "alreadyMapped" | "repositoryModel" | "modelNotMapped" | "codeSpecNotMapped" | "referenceNotMapped"
+    | "deferredClass" | "federationGuidInTarget" | "codeInTarget" | "hasAspects" | "cloneFailed" | "insertFailed";
+
+  interface BulkCloneElementsOptions {
+    /** What to do with a source element that owns aspects. `"defer"` (the default) defers it with reason `hasAspects`.
+     * `"insertElementOnly"` inserts the element without its aspects and lists it in [[BulkCloneElementsResult.aspectOwnerIds]].
+     */
+    aspects?: "defer" | "insertElementOnly";
+    /** Source ECClassIds whose elements, including elements of derived classes, are always deferred with reason `deferredClass`. */
+    deferredClassIds?: Id64String[];
+    /** If true (the default), drop each source element and each inserted element from its iModel's element cache, to bound memory use. */
+    dropFromPool?: boolean;
+  }
+
+  interface BulkCloneElementsResult {
+    /** The inserted source elements, in insert order. */
+    sourceIds: Id64String[];
+    /** The inserted target elements. `targetIds[i]` is the clone of `sourceIds[i]`. */
+    targetIds: Id64String[];
+    /** The source elements that were not inserted. */
+    deferredIds: Id64String[];
+    /** `deferredReasons[i]` is why `deferredIds[i]` was not inserted. */
+    deferredReasons: BulkCloneDeferReason[];
+    /** Inserted source elements whose aspects were not copied, with `aspects: "insertElementOnly"`. */
+    aspectOwnerIds: Id64String[];
   }
 
   interface ChangedInstanceOpsProps {

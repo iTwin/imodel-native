@@ -281,6 +281,8 @@ $(CoreObjs)EntityIdsChangeGroup$(oext) :            $(DgnCoreDir)EntityIdsChange
 
 $(CoreObjs)BulkElementDeletion$(oext) :             $(DgnCoreDir)BulkElementDeletion.cpp ${MultiCompileDepends}
 
+$(CoreObjs)BulkElementClone$(oext) :                $(DgnCoreDir)BulkElementClone.cpp $(iModelPlatformAPISrc)DgnElement.h ${MultiCompileDepends}
+
 #----------------------------------------------------------------------
 #   DgnGeoCoord
 #----------------------------------------------------------------------
