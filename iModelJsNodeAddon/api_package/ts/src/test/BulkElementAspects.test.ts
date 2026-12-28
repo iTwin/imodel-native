@@ -439,6 +439,64 @@ describe("bulk element aspects", () => {
       db.insertElementAspects([props]);
       expect(() => db.updateElementAspects([props])).to.throw(/updateElementAspects: the aspect of props\[0\] has a native handler/);
     });
+
+    it("keeps the validated owner when element is non-enumerable or removed by a pre-handler", () => {
+      const e1 = insertOwner();
+      const withHiddenElement = (base: Omit<TestAspectProps, "element">, element: Id64String): TestAspectProps => {
+        const obj: any = { ...base };
+        Object.defineProperty(obj, "element", { value: { id: element }, enumerable: false, configurable: true });
+        return obj;
+      };
+      const readStruct = (aspectId: Id64String) => {
+        const stmt = new iModelJsNative.ECSqlStatement();
+        expect(stmt.prepare(db, "SELECT StructProp.Label, StructProp.Num FROM bat.TestMultiAspect WHERE ECInstanceId=?").status).to.equal(DbResult.BE_SQLITE_OK);
+        stmt.getBinder(1).bindId(aspectId);
+        expect(stmt.step()).to.equal(DbResult.BE_SQLITE_ROW);
+        const result = { label: stmt.getValue(0).getString(), num: stmt.getValue(1).getInt64() };
+        stmt.dispose();
+        return result;
+      };
+
+      // Insert with non-enumerable element
+      const [id] = db.insertElementAspects([
+        withHiddenElement({ classFullName: multiClass, strProp: "m0", intProp: 1, structProp: { label: "a", num: 42 } }, e1),
+      ]);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "m0", intProp: 1 });
+
+      // Full update with non-enumerable element
+      db.updateElementAspects([
+        withHiddenElement({ classFullName: multiClass, id, strProp: "m1", structProp: { label: "a", num: 42 } }, e1),
+      ], false);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "m1" });
+
+      // Incremental scalar update with non-enumerable element (partial update path)
+      db.updateElementAspects([
+        withHiddenElement({ classFullName: multiClass, id, intProp: 2 }, e1),
+      ], true);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "m1", intProp: 2 });
+
+      // Incremental struct-merge update with non-enumerable element (full incremental fallback path)
+      db.updateElementAspects([
+        withHiddenElement({ classFullName: multiClass, id, structProp: { label: "b" } }, e1),
+      ], true);
+      expect(readAspect(id)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "m1", intProp: 2 });
+      expect(readStruct(id)).to.deep.equal({ label: "b", num: 42 });
+
+      // Pre-handlers deleting arg.props.element still preserve the validated owner
+      const { mockJsDb } = makeMockJsDb(undefined, (c) => {
+        if (c.method === "onInsert" || c.method === "onUpdate")
+          delete c.arg.props.element;
+      });
+      db.setIModelDb(mockJsDb);
+      const [id2] = db.insertElementAspects([multiProps(e1, "h0", 5)]);
+      expect(readAspect(id2)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "h0", intProp: 5 });
+
+      db.updateElementAspects([{ ...multiProps(e1, "h1"), id: id2 }], false);
+      expect(readAspect(id2)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "h1" });
+
+      db.updateElementAspects([{ ...multiProps(e1, "h2"), id: id2 }], true);
+      expect(readAspect(id2)).to.deep.equal({ className: multiClass, element: e1, relClassName: "BisCore:ElementOwnsMultiAspects", strProp: "h2" });
+    });
   });
 
   describe("deleteElementAspects", () => {
