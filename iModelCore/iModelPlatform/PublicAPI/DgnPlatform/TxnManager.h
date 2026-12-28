@@ -419,6 +419,9 @@ private:
     BeSQLite::SnappyToBlob   m_snappyTo;
     TxnRelationshipLinkTables m_rlt;
     bool m_allowSaveChangesDuringRebase = false;
+    bool m_propagationFailed = false;
+    // Changes of a save whose propagation failed. They are no longer in the change tracker, but abandoning needs them for its rollback notifications.
+    bvector<BeSQLite::ChangeSet> m_changesOfFailedSave;
     int m_txnErrors = 0;
     bool m_fatalValidationError;
     bool m_initTableHandlers;
@@ -441,6 +444,7 @@ public:
     DGNPLATFORM_EXPORT void Initialize(SessionOption option = SessionOption::New);
 private:
     OnCommitStatus _OnCommit(bool isCommit, Utf8CP operation) override;
+    OnCommitStatus AbandonFailedSave();
     void _OnCommitted(bool isCommit, Utf8CP operation) override;
     TrackChangesForTable _FilterTable(Utf8CP tableName) override;
     void CallMonitors(std::function<void (TxnMonitor&)>);
@@ -682,6 +686,9 @@ public:
 
     // return true if there are any non-reversed txns in the db
     DGNPLATFORM_EXPORT bool HasPendingTxns() const;
+
+    //! Returns true if there are uncommitted changes in the tracker or from a failed propagation.
+    bool HasChanges() const override {return ChangeTracker::HasChanges() || m_propagationFailed;}
 
     //! Returns true if there are uncommitted OR committed changes.
     bool HasLocalChanges() const {return HasChanges() || HasPendingTxns();}

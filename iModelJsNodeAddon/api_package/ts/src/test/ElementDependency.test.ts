@@ -4,10 +4,11 @@
 *--------------------------------------------------------------------------------------------*/
 
 import { assert } from "chai";
-import { Guid, GuidString, Id64Array, Id64String } from "@itwin/core-bentley";
-import type { ModelGeometryChangesProps, RelatedElementProps, RelationshipProps, SubjectProps } from "@itwin/core-common";
+import { DbResult, Guid, GuidString, Id64Array, Id64String, IModelStatus } from "@itwin/core-bentley";
+import { Code, ModelGeometryChangesProps, PhysicalElementProps, ProfileOptions, RelatedElementProps, RelationshipProps, SubjectProps } from "@itwin/core-common";
+import { DomainOptions } from "@itwin/core-common/lib/cjs/BriefcaseTypes";
 import { IModelJsNative } from "../NativeLibrary";
-import { copyFile, dbFileName } from "./utils";
+import { copyFile, dbFileName, iModelJsNative } from "./utils";
 import { openDgnDb } from "./index";
 
 /* eslint-disable @typescript-eslint/explicit-member-accessibility */
@@ -35,6 +36,11 @@ class DependencyCallbackResults {
 
 class MockTxn {
   public dres = new DependencyCallbackResults();
+  public geometryChanges: ModelGeometryChangesProps[] = [];
+  /** When set, _onRootChanged reports this error, like a dependency handler rejecting a change. */
+  public errorToReport?: { fatal: boolean };
+  /** When set, _onRootChanged throws, like a dependency handler that fails with an exception. */
+  public throwInRootChanged = false;
 
   public fmtElem = (elClassName: string, elId: Id64String) => { return `${elClassName}.${elId}`; };
   public fmtRel = (props: RelationshipProps) => { return `${this.fmtElem("", props.sourceId)}->${this.fmtElem("", props.targetId)}`; };
@@ -54,6 +60,10 @@ class MockTxn {
     assert.isTrue(db.getTxnMode()==="indirect");
     // console.log(`_onRootChanged ${this.fmtRel(props)}`);
     this.dres.rootChanged.push(props);
+    if (this.errorToReport)
+      this.reportError(this.errorToReport);
+    if (this.throwInRootChanged)
+      throw new Error("dependency handler failed");
   }
   _onDeletedDependency(props: RelationshipProps): void {
     assert.isTrue(db.getTxnMode()==="indirect");
@@ -76,8 +86,9 @@ class MockTxn {
     assert.isFalse(db.getTxnMode()==="indirect");
     // console.log(`_onEndValidate`);
   }
-  _onGeometryChanged(_modelProps: ModelGeometryChangesProps[]) {
+  _onGeometryChanged(modelProps: ModelGeometryChangesProps[]) {
     // console.log(`_onGeometryChanged ${util.inspect(modelProps)}`);
+    this.geometryChanges.push(...modelProps);
   }
   _onGeometryGuidsChanged(_changes: ModelIdAndGeometryGuid[]): void {
     // console.log(`_onGeometryGuidsChanged ${util.inspect(changes)}`);
@@ -98,6 +109,9 @@ class MockTxn {
   }
   _onAfterUndoRedo(_isUndo: boolean) {
     // console.log(`_onAfterUndoRedo ${isUndo}`);
+  }
+  reportError(error: { fatal: boolean }) {
+    db.logTxnError(error.fatal);
   }
 
 }
@@ -124,6 +138,26 @@ function makeEDE(sourceId: Id64String, targetId: Id64String): ElementDrivesEleme
     sourceId,
     targetId,
   };
+}
+
+/** Returns the status of an ElementDrivesElement relationship, or undefined if it does not exist. */
+function getEdgeStatus(relId: Id64String): number | undefined {
+  const stmt = new iModelJsNative.SqliteStatement();
+  stmt.prepare(db, `SELECT Status FROM bis_ElementDrivesElement WHERE Id=${relId}`);
+  const status = stmt.step() === DbResult.BE_SQLITE_ROW ? stmt.getValueInteger(0) : undefined;
+  stmt.dispose();
+  return status;
+}
+
+const edgeStatusFailed = 1;
+
+function queryFirstId(ecsql: string): Id64String {
+  const stmt = new iModelJsNative.ECSqlStatement();
+  stmt.prepare(db, ecsql);
+  assert.equal(stmt.step(), DbResult.BE_SQLITE_ROW, ecsql);
+  const id = stmt.getValue(0).getId();
+  stmt.dispose();
+  return id;
 }
 
 function updateElement(db1: IModelJsNative.DgnDb, elid: Id64String, newLabel: string) {
@@ -541,5 +575,312 @@ describe("elementDependency", () => {
     assert.deepEqual(mockTxn.dres.allInputsHandled, [e2id, e3id, e4id]);
     assertRels(mockTxn.dres.rootChanged, [ede_11_2, ede_2_3, ede_3_4]);
     // assertRels(mockTxn.dres.validateOutput, [ede_1_2, ede_21_3]); // this callback is made only on rels that not in the graph but share an output with another rel or have an output that was directly changed
+  });
+
+  it("should save again after a failed propagation", () => {
+    const writeDbFileName = copyFile("elementDependencyFailedPropagation.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    // e1 --> e2 --> e1 is a cycle, propagation fails
+    const ede_1_2 = makeEDE(e1id, e2id);
+    const ede_2_1 = makeEDE(e2id, e1id);
+    for (const rel of [ede_1_2, ede_2_1])
+      rel.id = db.insertLinkTableRelationship(rel);
+
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+
+    // The failed save discarded the tracked changes, so even a corrected state cannot be saved until the changes are abandoned
+    db.deleteLinkTableRelationship(ede_2_1);
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.isUndefined(getEdgeStatus(ede_1_2.id!));
+    assert.isUndefined(getEdgeStatus(ede_2_1.id!));
+
+    updateElement(db, e1id, "change e1");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    db.closeFile();
+  });
+
+  it("should fail the save only for fatal validation errors", () => {
+    const writeDbFileName = copyFile("elementDependencyValidationErrors.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    const edeId = db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(getEdgeStatus(edeId), 0);
+
+    mockTxn.errorToReport = { fatal: false };
+    updateElement(db, e1id, "non-fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(getEdgeStatus(edeId), edgeStatusFailed);
+
+    mockTxn.errorToReport = { fatal: true };
+    updateElement(db, e1id, "fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(getEdgeStatus(edeId), edgeStatusFailed);
+
+    mockTxn.errorToReport = undefined;
+    updateElement(db, e1id, "no error");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(getEdgeStatus(edeId), 0);
+    db.closeFile();
+  });
+
+  it("should require abandoning after a dependency handler throws", () => {
+    const writeDbFileName = copyFile("elementDependencyHandlerThrows.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    // The handler throws before the edge status is written, so the tracker is left without the new relationship
+    mockTxn.throwInRootChanged = true;
+    const edeId = db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    assert.throws(() => db.saveChanges(), "dependency handler failed");
+
+    mockTxn.throwInRootChanged = false;
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.isUndefined(getEdgeStatus(edeId));
+
+    updateElement(db, e1id, "after abandon");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    db.closeFile();
+  });
+
+  it("should not report a restored relationship as deleted after a handler throws", () => {
+    const writeDbFileName = copyFile("elementDependencyDeletedAfterThrow.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    const e3id = db.insertElement(makeSubject("e3"));
+    const e4id = db.insertElement(makeSubject("e4"));
+    const ede_1_2 = makeEDE(e1id, e2id);
+    ede_1_2.id = db.insertLinkTableRelationship(ede_1_2);
+    db.insertLinkTableRelationship(makeEDE(e3id, e4id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    // The failed save deletes e1 --> e2, and the handler for e3 --> e4 throws before propagation finishes
+    db.deleteLinkTableRelationship(ede_1_2);
+    mockTxn.throwInRootChanged = true;
+    updateElement(db, e3id, "throw");
+    assert.throws(() => db.saveChanges(), "dependency handler failed");
+    mockTxn.throwInRootChanged = false;
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(getEdgeStatus(ede_1_2.id), 0);
+
+    // e1 --> e2 is back, so the next save must not treat it as deleted
+    mockTxn.resetDependencyResults();
+    updateElement(db, e3id, "after abandon");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.isEmpty(mockTxn.dres.deletedDependency);
+    db.closeFile();
+  });
+
+  it("should undo after a failed propagation that left the tracker empty", () => {
+    const writeDbFileName = copyFile("elementDependencyUndoAfterFailure.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    const edeId = db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    mockTxn.errorToReport = { fatal: false };
+    updateElement(db, e1id, "non-fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(getEdgeStatus(edeId), edgeStatusFailed);
+
+    // The edge is already marked as failed, so the fatal error writes nothing and the tracker ends up empty,
+    // but the failed edits are still in the open transaction and must report as unsaved until abandoned.
+    mockTxn.errorToReport = { fatal: true };
+    updateElement(db, e1id, "fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    // Undo has to abandon the failed changes first, otherwise its own save fails and the undo is lost
+    mockTxn.errorToReport = undefined;
+    assert.equal(db.reverseTxns(1), IModelStatus.Success);
+    assert.isFalse(db.hasUnsavedChanges());
+    assert.isTrue(db.isRedoPossible());
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.isUndefined(db.getElement({ id: e1id }).userLabel);
+    assert.equal(getEdgeStatus(edeId), 0);
+    db.closeFile();
+  });
+
+  it("should not notify geometry changes when abandoning a failed propagation", () => {
+    const writeDbFileName = copyFile("elementDependencyGeometryAfterFailure.bim", dbFileName);
+    // Geometry tracking needs a BisCore version newer than the one in the test file
+    db = openDgnDb(writeDbFileName, { profile: ProfileOptions.Upgrade, domain: DomainOptions.Upgrade, schemaLockHeld: true });
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+    assert.isUndefined(db.setGeometricModelTrackingEnabled(true).error);
+
+    const physicalModelId = queryFirstId("SELECT ECInstanceId FROM bis.PhysicalModel");
+    const elementProps: PhysicalElementProps = {
+      classFullName: "Generic:PhysicalObject",
+      model: physicalModelId,
+      category: queryFirstId("SELECT ECInstanceId FROM bis.SpatialCategory"),
+      code: Code.createEmpty(),
+      placement: { origin: [0, 0, 0], angles: { yaw: 0, pitch: 0, roll: 0 } },
+      geom: [{ box: { origin: [0, 0, 0], baseX: 1, baseY: 1, height: 1 } }],
+    };
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    db.insertElement(elementProps);
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.isNotEmpty(mockTxn.geometryChanges, "geometry tracking reports saved changes");
+
+    // The failed save inserts a geometric element, the later edit moves it
+    const physicalId = db.insertElement(elementProps);
+    db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    db.insertLinkTableRelationship(makeEDE(e2id, e1id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+
+    const physicalProps = db.getElement({ id: physicalId }) as PhysicalElementProps;
+    physicalProps.placement!.origin = [5, 0, 0];
+    db.updateElement(physicalProps);
+
+    mockTxn.geometryChanges = [];
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+
+    // The element was never saved, so abandoning has nothing to report.
+    // The rollback removes it before the later update is notified, which must not report a change for an unknown model.
+    assert.isEmpty(mockTxn.geometryChanges);
+    db.closeFile();
+  });
+
+  it("should keep redo after abandoning a failed propagation", () => {
+    const writeDbFileName = copyFile("elementDependencyRedoAfterFailure.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    updateElement(db, e1id, "to be undone");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+    assert.equal(db.reverseTxns(1), IModelStatus.Success);
+    assert.isTrue(db.isRedoPossible());
+
+    // e1 --> e2 --> e1 is a cycle, propagation fails
+    db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    db.insertLinkTableRelationship(makeEDE(e2id, e1id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+
+    assert.isTrue(db.isRedoPossible());
+    assert.equal(db.reinstateTxn(), IModelStatus.Success);
+    assert.equal(db.getElement({ id: e1id }).userLabel, "to be undone");
+    db.closeFile();
+  });
+
+  it("should not advance undo or redo when abandoning a failed propagation fails", () => {
+    const writeDbFileName = copyFile("elementDependencyRollbackFailure.bim", dbFileName);
+    db = openDgnDb(writeDbFileName);
+    assert.isTrue(db !== undefined);
+
+    const mockTxn = new MockTxn();
+    db.setIModelDb({ txns: mockTxn });
+    db.enableTxnTesting();
+
+    const runSql = (sql: string) => {
+      const stmt = new iModelJsNative.SqliteStatement();
+      stmt.prepare(db, sql);
+      assert.equal(stmt.step(), DbResult.BE_SQLITE_DONE);
+      stmt.dispose();
+    };
+
+    const e1id = db.insertElement(makeSubject("e1"));
+    const e2id = db.insertElement(makeSubject("e2"));
+    db.insertLinkTableRelationship(makeEDE(e1id, e2id));
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    updateElement(db, e1id, "v1");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    updateElement(db, e1id, "v2");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_OK);
+
+    assert.equal(db.reverseTxns(1), IModelStatus.Success);
+    const txnIdBefore = db.getCurrentTxnId();
+    const redoRangeBefore = db.getNextReinstateTxnRange();
+
+    mockTxn.errorToReport = { fatal: true };
+    updateElement(db, e1id, "fatal");
+    assert.equal(db.saveChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    // Close the SQLite transaction underneath BeSQLite so AbandonFailedSave's ROLLBACK fails.
+    runSql("ROLLBACK");
+
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_ERROR_PropagateChangesFailed);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    assert.equal(db.reverseTxns(1), IModelStatus.SQLiteError);
+    assert.equal(db.getCurrentTxnId(), txnIdBefore);
+    assert.deepEqual(db.getNextReinstateTxnRange(), redoRangeBefore);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    assert.equal(db.reinstateTxn(), IModelStatus.SQLiteError);
+    assert.equal(db.getCurrentTxnId(), txnIdBefore);
+    assert.deepEqual(db.getNextReinstateTxnRange(), redoRangeBefore);
+    assert.isTrue(db.hasUnsavedChanges());
+
+    // Restore a SQLite transaction so abandoning can finish and history operations work again.
+    runSql("BEGIN");
+    mockTxn.errorToReport = undefined;
+    assert.equal(db.abandonChanges(), DbResult.BE_SQLITE_OK);
+    assert.isFalse(db.hasUnsavedChanges());
+
+    assert.equal(db.reinstateTxn(), IModelStatus.Success);
+    assert.equal(db.getElement({ id: e1id }).userLabel, "v2");
+    assert.equal(db.reverseTxns(1), IModelStatus.Success);
+    assert.equal(db.getElement({ id: e1id }).userLabel, "v1");
+    db.closeFile();
   });
 });

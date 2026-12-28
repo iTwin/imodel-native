@@ -533,7 +533,7 @@ public:
     BE_SQLITE_EXPORT void SetMode(Mode mode);
 
     //! Determine whether any changes (schema or data) have been tracked by this ChangeTracker.
-    BE_SQLITE_EXPORT bool HasChanges() const;
+    BE_SQLITE_EXPORT virtual bool HasChanges() const;
 
     //! Determine whether any data changes tracked by this ChangeTracker
     BE_SQLITE_EXPORT bool HasDataChanges() const;

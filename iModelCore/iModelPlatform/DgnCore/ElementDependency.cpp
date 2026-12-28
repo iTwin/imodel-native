@@ -610,9 +610,12 @@ BentleyStatus Graph::CheckDirection(Edge const& edge)
 +---------------+---------------+---------------+---------------+---------------+------*/
 DbResult dgn_TxnTable::ElementDep::_PropagateChanges()
     {
+    // Start clean, otherwise one failed propagation fails every later save in the session.
+    m_failedTargets.clear();
     Graph graph(m_txnMgr);
     graph.InvokeAffectedDependencyHandlers();
-    return m_txnMgr.ElementDependencies().GetFailedTargets().empty() ? BE_SQLITE_OK : BE_SQLITE_ERROR_PropagateChangesFailed;    
+    // Cycles and fatal errors fail the save. Non-fatal errors only mark their edge as failed.
+    return (m_failedTargets.empty() && !m_txnMgr.HasFatalError()) ? BE_SQLITE_OK : BE_SQLITE_ERROR_PropagateChangesFailed;
     }
 
 /*---------------------------------------------------------------------------------**//**
@@ -696,9 +699,6 @@ DbResult Graph::UpdateEdgeStatusInDb(Edge const& edge, EdgeStatus newStatus)
 +---------------+---------------+---------------+---------------+---------------+------*/
 DbResult Graph::SetFailedEdgeStatusInDb(Edge const& edge, bool failed)
     {
-    if (failed)
-        m_txnMgr.ElementDependencies().AddFailedTarget(edge.m_eout);
-
     EdgeStatusAccessor saccs(edge.m_status);
     saccs.m_failed = failed;        // set or clear the failed bit
     EdgeStatus newStatus = saccs.ToEdgeStatus();
@@ -878,6 +878,7 @@ void Graph::InvokeHandlersInTopologicalOrder_OneGraph(Edge const& edge, bvector<
         if (color == EdgeColor::Gray)
             {
             EDGLOGGER.errorv("EDE: Cycle detected: %s", FmtCyclePath(edge, pathToSupplier).c_str());
+            m_txnMgr.ElementDependencies().AddFailedTarget(edge.m_eout);
             SetFailedEdgeStatusInDb(edge, true); // mark at least this edge as failed. maybe we should mark the entire cycle??
             }
         return;
