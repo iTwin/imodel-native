@@ -42,6 +42,15 @@ o = $(PartBuildDir)
 dirToSearch = $(BuildContext)VendorAPI/icu4c
 %include cincapnd.mki
 
+dirToSearch = $(BuildContext)VendorAPI/zlib
+%include cincapnd.mki
+
+%if $(TARGET_PLATFORM)=="Windows" || $(TARGET_PLATFORM)=="Linux" || $(TARGET_PLATFORM)=="MacOS"
+    cDefs + -DSQLITE_BCV_ENABLE_ZSTD
+    dirToSearch = $(BuildContext)VendorAPI/zstd
+    %include cincapnd.mki
+%endif
+
 dirToSearch = $(BuildContext)VendorAPI/
 %include cincapnd.mki
 
@@ -111,6 +120,9 @@ $(o)bcvencrypt$(oext) : $(SQLiteDir)bcvencrypt.c ${MultiCompileDepends} ${bcvhea
 objs +% $(o)bentley-sqlite$(oext) $(o)bcvutil$(oext) $(o)bcvmodule$(oext) $(o)simplexml$(oext) $(o)bcvlog$(oext) $(o)bcvencrypt$(oext)
 
 BeSQLiteRequiredLibs = $(ContextSubPartsStaticLibs)$(stlibprefix)BeZlib$(stlibext)
+%if $(TARGET_PLATFORM)=="Windows" || $(TARGET_PLATFORM)=="Linux" || $(TARGET_PLATFORM)=="MacOS"
+    BeSQLiteRequiredLibs + $(ContextSubPartsStaticLibs)$(stlibprefix)BeZstd$(stlibext)
+%endif
 BeSQLiteRequiredLibs + $(ContextSubPartsStaticLibs)$(stlibprefix)snappy$(stlibext)
 BeSQLiteRequiredLibs + $(ContextSubPartsStaticLibs)$(stlibprefix)lzma$(stlibext)
 BeSQLiteRequiredLibs + $(ContextSubPartsLibs)$(libprefix)iTwinBentley$(libext)
