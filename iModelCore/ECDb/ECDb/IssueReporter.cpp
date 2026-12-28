@@ -826,13 +826,42 @@ void IssueDataSource::Report(ECN::IssueSeverity severity, ECN::IssueCategory cat
     }
 
 //---------------------------------------------------------------------------------------
+// ECSQL issues that point to a bug in ECDb rather than a mistake in the caller's ECSQL.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+static bool IsInternalECSqlFailure(ECN::IssueId id) {
+    static const IssueId internalIds[] = {
+        ECDbIssueId::ECDb_0472, // ECSQL grammar has changed, but parser wasn't adopted.
+        ECDbIssueId::ECDb_0499, // Underlying SQLite statement failed to prepare (generated SQL is invalid).
+        ECDbIssueId::ECDb_0574, // Asterisk replacement in select clause failed unexpectedly.
+        ECDbIssueId::ECDb_0603, // PRAGMA failed to explain the native SQL generated from ECSQL.
+        ECDbIssueId::ECDb_0731, // Failed to prepare ECSQL for the navigation property integrity check.
+    };
+    for (Utf8CP internalId : internalIds) {
+        if (strcmp(id, internalId) == 0)
+            return true;
+    }
+    return false;
+}
+
+//---------------------------------------------------------------------------------------
+// Errors in caller-provided ECSQL are returned to the caller, so logging them as errors is noise.
+// @bsimethod
+//+---------------+---------------+---------------+---------------+---------------+------
+static bool IsCallerECSqlError(ECN::IssueSeverity severity, ECN::IssueType type, ECN::IssueId id) {
+    return severity == ECN::IssueSeverity::Error
+        && strcmp(type, ECN::IssueType::ECSQL) == 0
+        && !IsInternalECSqlFailure(id);
+}
+
+//---------------------------------------------------------------------------------------
 // @bsimethod
 //+---------------+---------------+---------------+---------------+---------------+------
 cancel_callback_type IssueDataSource::AppendLogSink(IssueDataSource& source, Utf8CP loggerName) {
     NativeLogging::CategoryLogger logger(loggerName);
     return source.OnIssueReported().AddListener([=](ECN::IssueSeverity severity, ECN::IssueCategory category, ECN::IssueType type, ECN::IssueId id, Utf8CP message){
-        const auto loggerServerity = IssueDataSource::s_serverityMap [severity];
-        logger.message(loggerServerity, message);
+        const auto logSeverity = IsCallerECSqlError(severity, type, id) ? NativeLogging::LOG_TRACE : s_serverityMap[severity];
+        logger.message(logSeverity, message);
     });
 }
 

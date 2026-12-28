@@ -83,6 +83,8 @@ TEST_F(ConcurrentQueryFixture, CloudTimingLocalSuccessAndPreparationFailure) {
                     req->SetCollectCloudSqliteStats(collect).SetUsePrimaryConnection(primary);
                     auto response = mgr.Enqueue(std::move(req)).Get();
                     EXPECT_EQ(valid ? QueryResponse::Status::Done : QueryResponse::Status::Error_ECSql_PreparedFailed, response->GetStatus());
+                    if (!valid)
+                        EXPECT_EQ("ECClass 'MissingSchema.MissingClass' does not exist or could not be loaded.", response->GetError());
                     BeJsDocument stats;
                     response->GetStats().ToJs(stats);
                     EXPECT_FALSE(stats.isMember("downloadTime"));

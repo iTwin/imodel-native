@@ -7,6 +7,10 @@ This document including important changes to syntax or file format.
 | Profile | `4.0.0.5` |
 | ECSQL   | `2.0.4.2` |
 
+## `12/17/2026`: Caller ECSQL errors are logged at trace level
+* ECSQL errors that can be corrected by the caller are logged at trace level. Unexpected internal ECSQL failures remain error logs.
+* ECSQL statements that reference a missing class still fail during preparation, and the error returned to the caller still identifies the missing class.
+
 ## `12/09/2026`: Schema upgrade fixes for read-only shared-column property deletion, custom-attribute schema references, and foreign-key class-deletion diagnostics
 * `SchemaWriter::DeleteProperty` now passes `ECSQLOPTIONS ReadonlyPropertiesAreUpdatable` when nulling shared-column values so deleting a read-only `ECProperty` mapped to a shared column succeeds.
 * `SchemaWriter::DeleteInstances` now reports a foreign-key-specific `ECDb_0382` error when deleting an `ECClass` fails with `BE_SQLITE_CONSTRAINT_FOREIGNKEY`.
