@@ -3,6 +3,7 @@
 * See LICENSE.md in the project root for license terms and full copyright notice.
 *--------------------------------------------------------------------------------------------*/
 
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -127,6 +128,32 @@ export class NativeLibrary {
     return `imodeljs-${process.platform}-${process.arch}`;
   }
   public static get nodeAddonName() { return "imodeljs.node"; }
+
+  /** @internal The addon and its companion executables must come from the same package. */
+  public static get platformDir(): string {
+    // Local builds and staged deployments put the platform directory beside the wrapper.
+    const localDir = path.join(__dirname, this.archName);
+    if (fs.existsSync(localDir))
+      return localDir;
+
+    const name = `@bentley/${this.archName}`;
+    const wrapper = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+    if (!wrapper.optionalDependencies?.[name])
+      throw new Error(`@bentley/imodeljs-native does not support ${process.platform}-${process.arch}.`);
+
+    let manifest: string;
+    try {
+      manifest = require.resolve(`${name}/package.json`);
+    } catch (err) {
+      throw new Error(`Cannot resolve ${name}@${wrapper.version}. Install with optional dependencies enabled.`, { cause: err });
+    }
+    const platform = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    if (platform.version !== wrapper.version)
+      throw new Error(`${name} is version ${platform.version}, but @bentley/imodeljs-native requires ${wrapper.version}.`);
+
+    return path.dirname(manifest);
+  }
+
   public static get defaultLocalDir(): string {
     const homedir = os.homedir();
     const platform = os.platform() as NodeJS.Platform | "ios"; // we add "ios"
@@ -165,7 +192,7 @@ export class NativeLibrary {
           this._nativeLib = (process as any)._linkedBinding("iModelJsNative") as typeof IModelJsNative;
         } else {
           this._nativeLib =
-            require(`./${NativeLibrary.archName}/${NativeLibrary.nodeAddonName}`) as typeof IModelJsNative; // eslint-disable-line @typescript-eslint/no-require-imports
+            require(path.join(this.platformDir, this.nodeAddonName)) as typeof IModelJsNative; // eslint-disable-line @typescript-eslint/no-require-imports
         }
       } catch (err: any) {
         err.message += "\nThis error may occur when trying to run an iTwin.js backend without"
