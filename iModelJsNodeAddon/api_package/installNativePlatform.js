@@ -96,6 +96,7 @@ if (process.env.IMODELJS_NATIVE_OVERRIDE !== undefined) {
 
     try {
       fs.copyFileSync(path.join(__dirname, "package.json"), path.join(installDir, "package.json"));
+      fs.writeFileSync(path.join(installDir, ".npmrc"), "@bentley:registry=https://registry.npmjs.org/\n");
 
       // This platform is supported. Try to install the appropriate addon package.
       // The addon package is a prebuilt binary and never needs lifecycle scripts to run.
