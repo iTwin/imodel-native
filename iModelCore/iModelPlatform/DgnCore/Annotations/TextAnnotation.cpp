@@ -263,47 +263,28 @@ BentleyStatus TextAnnotationPersistence::DecodeFromFlatBuf(TextAnnotationR annot
     auto fbDocument = fbAnnotation->document();
     if (nullptr != fbDocument)
         {
-        if (!annotation.m_text.IsValid())
-            annotation.m_text = AnnotationTextBlock::Create(*annotation.m_dgndb);
-
-        if (SUCCESS != AnnotationTextBlockPersistence::DecodeFromFlatBuf(*annotation.m_text, *fbDocument))
-            { BeAssert(false); }
-        }
-    else if (annotation.m_text.IsValid())
-        {
-        annotation.m_text = NULL;
+        annotation.m_text = AnnotationTextBlock::Create(*annotation.m_dgndb);
+        POSTCONDITION(SUCCESS == AnnotationTextBlockPersistence::DecodeFromFlatBuf(*annotation.m_text, *fbDocument), ERROR);
         }
 
     auto fbFrame = fbAnnotation->frame();
     if (nullptr != fbFrame)
         {
-        if (!annotation.m_frame.IsValid())
-            annotation.m_frame = AnnotationFrame::Create(*annotation.m_dgndb);
-
-        if (SUCCESS != AnnotationFramePersistence::DecodeFromFlatBuf(*annotation.m_frame, *fbFrame))
-            { BeAssert(false); }
+        annotation.m_frame = AnnotationFrame::Create(*annotation.m_dgndb);
+        POSTCONDITION(SUCCESS == AnnotationFramePersistence::DecodeFromFlatBuf(*annotation.m_frame, *fbFrame), ERROR);
         }
-    else if (annotation.m_frame.IsValid())
-        {
-        annotation.m_frame = NULL;
-        }
-
-    if (!annotation.m_leaders.empty())
-        annotation.m_leaders.clear();
 
     auto fbLeaders = fbAnnotation->leaders();
     if (nullptr != fbLeaders)
         {
         for (auto const& fbLeader : *fbLeaders)
             {
-            auto leader = AnnotationLeader::Create(*annotation.m_dgndb);
-            if (SUCCESS != AnnotationLeaderPersistence::DecodeFromFlatBuf(*leader, *fbLeader))
+            if (nullptr != fbLeader)
                 {
-                BeAssert(false);
-                continue;
+                auto leader = AnnotationLeader::Create(*annotation.m_dgndb);
+                POSTCONDITION(SUCCESS == AnnotationLeaderPersistence::DecodeFromFlatBuf(*leader, *fbLeader), ERROR);
+                annotation.m_leaders.push_back(leader);
                 }
-
-            annotation.m_leaders.push_back(leader);
             }
         }
 
@@ -315,8 +296,8 @@ BentleyStatus TextAnnotationPersistence::DecodeFromFlatBuf(TextAnnotationR annot
 //---------------+---------------+---------------+---------------+---------------+-------
 BentleyStatus TextAnnotationPersistence::DecodeFromFlatBufWithRemap(TextAnnotationR annotation, ByteCP data, size_t numBytes, DgnImportContext& importContext)
     {
-    if (SUCCESS != TextAnnotationPersistence::DecodeFromFlatBuf(annotation, data, numBytes))
-        return ERROR;
+    POSTCONDITION(SUCCESS == DecodeFromFlatBuf(annotation, data, numBytes), ERROR);
+
     annotation.RemapIds(importContext);
 
     return SUCCESS;
