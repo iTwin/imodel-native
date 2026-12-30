@@ -563,9 +563,9 @@ BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBl
                     PRECONDITION(fbRun->has_styleId(), ERROR);
                     run->SetStyleId(AnnotationTextStyleId((uint64_t)fbRun->styleId()), SetAnnotationTextStyleOptions::Direct);
                     
-                    auto fbStyleOverrides = fbRun->styleOverrides();
-                    if (nullptr != fbStyleOverrides)
-                        POSTCONDITION(SUCCESS == AnnotationTextStylePersistence::DecodeFromFlatBuf(run->m_styleOverrides, *fbStyleOverrides), ERROR);
+                    auto fbRunStyleOverrides = fbRun->styleOverrides();
+                    if (nullptr != fbRunStyleOverrides)
+                        POSTCONDITION(SUCCESS == AnnotationTextStylePersistence::DecodeFromFlatBuf(run->m_styleOverrides, *fbRunStyleOverrides), ERROR);
 
                     paragraph->GetRunsR().push_back(run);
                     }
