@@ -7,6 +7,7 @@
 #include <DgnPlatform/Annotations/Annotations.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationLeaderStylePersistence.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationLeaderPersistence.h>
+#include <GeomSerialization/GeomLibsFlatBufferApi.h>
 
 USING_NAMESPACE_BENTLEY_DGN
 using namespace flatbuffers;
@@ -151,7 +152,7 @@ BentleyStatus AnnotationLeaderPersistence::EncodeAsFlatBuf(bvector<Byte>& buffer
     //.............................................................................................
     encoder.Finish(leaderOffset);
     buffer.resize(encoder.GetSize());
-    memcpy(&buffer[0], encoder.GetBufferPointer(), encoder.GetSize());
+    memcpy(buffer.data(), encoder.GetBufferPointer(), encoder.GetSize());
 
     return SUCCESS;
     }
@@ -170,8 +171,9 @@ BentleyStatus AnnotationLeaderPersistence::DecodeFromFlatBuf(AnnotationLeaderR l
     PRECONDITION(fbLeader.has_styleId(), ERROR);
     leader.SetStyleId(AnnotationLeaderStyleId((uint64_t)fbLeader.styleId()), SetAnnotationLeaderStyleOptions::Direct);
     
-    if (fbLeader.has_styleOverrides())
-        AnnotationLeaderStylePersistence::DecodeFromFlatBuf(leader.m_styleOverrides, *fbLeader.styleOverrides());
+    auto fbLeaderStyleOverrides = fbLeader.styleOverrides();
+    if (nullptr != fbLeaderStyleOverrides)
+        POSTCONDITION(SUCCESS == AnnotationLeaderStylePersistence::DecodeFromFlatBuf(leader.m_styleOverrides, *fbLeaderStyleOverrides), ERROR);
 
     PRECONDITION(fbLeader.has_sourceAttachmentType(), ERROR);
     switch (fbLeader.sourceAttachmentType())
@@ -196,10 +198,11 @@ BentleyStatus AnnotationLeaderPersistence::DecodeFromFlatBuf(AnnotationLeaderR l
         {
         case FB::AnnotationLeaderTargetAttachmentType_ByPhysicalPoint:
             {
-            PRECONDITION(fbLeader.has_targetAttachmentPt(), ERROR);
+            auto fbAttachmentPt = fbLeader.targetAttachmentPt();
+            PRECONDITION(nullptr != fbAttachmentPt, ERROR);
 
             leader.SetTargetAttachmentType(AnnotationLeaderTargetAttachmentType::PhysicalPoint);
-            leader.SetTargetAttachmentDataForPhysicalPoint(*(DPoint3dCP)fbLeader.targetAttachmentPt());
+            leader.SetTargetAttachmentDataForPhysicalPoint(*(DPoint3dCP)fbAttachmentPt);
 
             break;
             }
@@ -218,6 +221,8 @@ BentleyStatus AnnotationLeaderPersistence::DecodeFromFlatBuf(AnnotationLeaderR l
 //---------------------------------------------------------------------------------------
 BentleyStatus AnnotationLeaderPersistence::DecodeFromFlatBuf(AnnotationLeaderR leader, ByteCP buffer, size_t numBytes)
     {
-    auto const& fbLeader = *GetRoot<FB::AnnotationLeader>(buffer);
-    return DecodeFromFlatBuf(leader, fbLeader);
+    auto fbLeader = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::AnnotationLeader>(buffer, numBytes);
+    PRECONDITION(nullptr != fbLeader, ERROR);
+
+    return DecodeFromFlatBuf(leader, *fbLeader);
     }

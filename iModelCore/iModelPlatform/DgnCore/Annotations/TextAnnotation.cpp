@@ -9,6 +9,7 @@
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationTextBlockPersistence.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationFramePersistence.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationLeaderPersistence.h>
+#include <GeomSerialization/GeomLibsFlatBufferApi.h>
 
 USING_NAMESPACE_BENTLEY_DGN
 using namespace flatbuffers;
@@ -240,7 +241,7 @@ BentleyStatus TextAnnotationPersistence::EncodeAsFlatBuf(bvector<Byte>& buffer, 
     //.............................................................................................
     encoder.Finish(annotationOffset);
     buffer.resize(encoder.GetSize());
-    memcpy(&buffer[0], encoder.GetBufferPointer(), encoder.GetSize());
+    memcpy(buffer.data(), encoder.GetBufferPointer(), encoder.GetSize());
 
     return SUCCESS;
     }
@@ -252,53 +253,38 @@ BentleyStatus TextAnnotationPersistence::DecodeFromFlatBuf(TextAnnotationR annot
     {
     annotation.Reset();
 
-    auto const& fbAnnotation = *GetRoot<FB::TextAnnotation>(buffer);
+    auto fbAnnotation = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::TextAnnotation>(buffer, numBytes);
+    PRECONDITION(nullptr != fbAnnotation, ERROR);
 
-    PRECONDITION(fbAnnotation.has_majorVersion(), ERROR);
-    if (fbAnnotation.majorVersion() > CURRENT_MAJOR_VERSION)
+    PRECONDITION(fbAnnotation->has_majorVersion(), ERROR);
+    if (fbAnnotation->majorVersion() > CURRENT_MAJOR_VERSION)
         return ERROR;
 
-    if (fbAnnotation.has_document())
+    auto fbDocument = fbAnnotation->document();
+    if (nullptr != fbDocument)
         {
-        if (!annotation.m_text.IsValid())
-            annotation.m_text = AnnotationTextBlock::Create(*annotation.m_dgndb);
-
-        if (SUCCESS != AnnotationTextBlockPersistence::DecodeFromFlatBuf(*annotation.m_text, *fbAnnotation.document()))
-            { BeAssert(false); }
-        }
-    else if (annotation.m_text.IsValid())
-        {
-        annotation.m_text = NULL;
+        annotation.m_text = AnnotationTextBlock::Create(*annotation.m_dgndb);
+        POSTCONDITION(SUCCESS == AnnotationTextBlockPersistence::DecodeFromFlatBuf(*annotation.m_text, *fbDocument), ERROR);
         }
 
-    if (fbAnnotation.has_frame())
+    auto fbFrame = fbAnnotation->frame();
+    if (nullptr != fbFrame)
         {
-        if (!annotation.m_frame.IsValid())
-            annotation.m_frame = AnnotationFrame::Create(*annotation.m_dgndb);
-
-        if (SUCCESS != AnnotationFramePersistence::DecodeFromFlatBuf(*annotation.m_frame, *fbAnnotation.frame()))
-            { BeAssert(false); }
-        }
-    else if (annotation.m_frame.IsValid())
-        {
-        annotation.m_frame = NULL;
+        annotation.m_frame = AnnotationFrame::Create(*annotation.m_dgndb);
+        POSTCONDITION(SUCCESS == AnnotationFramePersistence::DecodeFromFlatBuf(*annotation.m_frame, *fbFrame), ERROR);
         }
 
-    if (!annotation.m_leaders.empty())
-        annotation.m_leaders.clear();
-
-    if (fbAnnotation.has_leaders())
+    auto fbLeaders = fbAnnotation->leaders();
+    if (nullptr != fbLeaders)
         {
-        for (auto const& fbLeader : *fbAnnotation.leaders())
+        for (auto const& fbLeader : *fbLeaders)
             {
-            auto leader = AnnotationLeader::Create(*annotation.m_dgndb);
-            if (SUCCESS != AnnotationLeaderPersistence::DecodeFromFlatBuf(*leader, *fbLeader))
+            if (nullptr != fbLeader)
                 {
-                BeAssert(false);
-                continue;
+                auto leader = AnnotationLeader::Create(*annotation.m_dgndb);
+                POSTCONDITION(SUCCESS == AnnotationLeaderPersistence::DecodeFromFlatBuf(*leader, *fbLeader), ERROR);
+                annotation.m_leaders.push_back(leader);
                 }
-
-            annotation.m_leaders.push_back(leader);
             }
         }
 
@@ -310,8 +296,8 @@ BentleyStatus TextAnnotationPersistence::DecodeFromFlatBuf(TextAnnotationR annot
 //---------------+---------------+---------------+---------------+---------------+-------
 BentleyStatus TextAnnotationPersistence::DecodeFromFlatBufWithRemap(TextAnnotationR annotation, ByteCP data, size_t numBytes, DgnImportContext& importContext)
     {
-    if (SUCCESS != TextAnnotationPersistence::DecodeFromFlatBuf(annotation, data, (size_t) numBytes))
-        return ERROR;
+    POSTCONDITION(SUCCESS == DecodeFromFlatBuf(annotation, data, numBytes), ERROR);
+
     annotation.RemapIds(importContext);
 
     return SUCCESS;
