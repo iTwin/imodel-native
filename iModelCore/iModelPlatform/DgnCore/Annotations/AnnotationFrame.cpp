@@ -7,6 +7,7 @@
 #include <DgnPlatform/Annotations/Annotations.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationFrameStylePersistence.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationFramePersistence.h>
+#include <GeomSerialization/GeomLibsFlatBufferApi.h>
 
 USING_NAMESPACE_BENTLEY_DGN
 using namespace flatbuffers;
@@ -117,7 +118,7 @@ BentleyStatus AnnotationFramePersistence::EncodeAsFlatBuf(bvector<Byte>& buffer,
     //.............................................................................................
     encoder.Finish(frameOffset);
     buffer.resize(encoder.GetSize());
-    memcpy(&buffer[0], encoder.GetBufferPointer(), encoder.GetSize());
+    memcpy(buffer.data(), encoder.GetBufferPointer(), encoder.GetSize());
 
     return SUCCESS;
     }
@@ -136,8 +137,9 @@ BentleyStatus AnnotationFramePersistence::DecodeFromFlatBuf(AnnotationFrameR fra
     PRECONDITION(fbFrame.has_styleId(), ERROR);
     frame.SetStyleId(AnnotationFrameStyleId((uint64_t)fbFrame.styleId()), SetAnnotationFrameStyleOptions::Direct);
 
-    if (fbFrame.has_styleOverrides())
-        AnnotationFrameStylePersistence::DecodeFromFlatBuf(frame.m_styleOverrides, *fbFrame.styleOverrides());
+    auto fbStyleOverrides = fbFrame.styleOverrides();
+    if (nullptr != fbStyleOverrides)
+        POSTCONDITION(SUCCESS == AnnotationFrameStylePersistence::DecodeFromFlatBuf(frame.m_styleOverrides, *fbStyleOverrides), ERROR);
 
     return SUCCESS;
     }
@@ -147,6 +149,8 @@ BentleyStatus AnnotationFramePersistence::DecodeFromFlatBuf(AnnotationFrameR fra
 //---------------------------------------------------------------------------------------
 BentleyStatus AnnotationFramePersistence::DecodeFromFlatBuf(AnnotationFrameR frame, ByteCP buffer, size_t numBytes)
     {
-    auto const& fbFrame = *GetRoot<FB::AnnotationFrame>(buffer);
-    return DecodeFromFlatBuf(frame, fbFrame);
+    auto fbFrame = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::AnnotationFrame>(buffer, numBytes);
+    PRECONDITION(nullptr != fbFrame, ERROR);
+
+    return DecodeFromFlatBuf(frame, *fbFrame);
     }

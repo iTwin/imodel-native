@@ -5,6 +5,7 @@
 #include <DgnPlatformInternal.h>
 #include <DgnPlatform/Annotations/Annotations.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/TextAnnotationSeedPersistence.h>
+#include <GeomSerialization/GeomLibsFlatBufferApi.h>
 
 template<typename T> static bool isEnumFlagSet(T testBit, T options) { return 0 != ((int)options & (int)testBit); }
 
@@ -329,7 +330,7 @@ BentleyStatus TextAnnotationSeedPersistence::EncodeAsFlatBuf(bvector<Byte>& buff
 
     //.............................................................................................
     buffer.resize(encoder.GetSize());
-    memcpy(&buffer[0], encoder.GetBufferPointer(), encoder.GetSize());
+    memcpy(buffer.data(), encoder.GetBufferPointer(), encoder.GetSize());
 
     return SUCCESS;
     }
@@ -359,14 +360,16 @@ BentleyStatus TextAnnotationSeedPersistence::DecodeFromFlatBuf(TextAnnotationSee
     {
     style.m_data.ClearAllProperties();
 
-    auto fbStyle = GetRoot<FB::TextAnnotationSeed>(buffer);
+    auto fbStyle = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::TextAnnotationSeed>(buffer, numBytes);
+    PRECONDITION(nullptr != fbStyle, ERROR);
 
     PRECONDITION(fbStyle->has_majorVersion(), ERROR);
     if (fbStyle->majorVersion() > CURRENT_MAJOR_VERSION)
         return ERROR;
 
-    if (fbStyle->has_setters())
-        POSTCONDITION(SUCCESS == DecodeFromFlatBuf(style.m_data, *fbStyle->setters()), ERROR);
+    auto fbSetters = fbStyle->setters();
+    if (nullptr != fbSetters)
+        POSTCONDITION(SUCCESS == DecodeFromFlatBuf(style.m_data, *fbSetters), ERROR);
 
     return SUCCESS;
     }

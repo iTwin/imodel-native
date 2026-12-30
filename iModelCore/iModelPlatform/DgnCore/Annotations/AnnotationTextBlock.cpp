@@ -7,6 +7,7 @@
 #include <DgnPlatform/Annotations/Annotations.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationTextStylePersistence.h>
 #include <DgnPlatformInternal/DgnCore/Annotations/AnnotationTextBlockPersistence.h>
+#include <GeomSerialization/GeomLibsFlatBufferApi.h>
 
 USING_NAMESPACE_BENTLEY_DGN
 using namespace flatbuffers;
@@ -455,7 +456,7 @@ BentleyStatus AnnotationTextBlockPersistence::EncodeAsFlatBuf(bvector<Byte>& buf
     //.............................................................................................
     encoder.Finish(documentOffset);
     buffer.resize(encoder.GetSize());
-    memcpy(&buffer[0], encoder.GetBufferPointer(), encoder.GetSize());
+    memcpy(buffer.data(), encoder.GetBufferPointer(), encoder.GetSize());
 
     return SUCCESS;
     }
@@ -471,9 +472,10 @@ BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBl
     if (fbDocument.majorVersion() > CURRENT_MAJOR_VERSION)
         return ERROR;
     
-    if (fbDocument.has_properties())
+    auto fbProps = fbDocument.properties();
+    if (nullptr != fbProps)
         {
-        for (auto const& propSetter : *fbDocument.properties())
+        for (auto const& propSetter : *fbProps)
             {
             switch (propSetter->key())
                 {
@@ -486,20 +488,23 @@ BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBl
     PRECONDITION(fbDocument.has_styleId(), ERROR);
     document.SetStyleId(AnnotationTextStyleId((uint64_t)fbDocument.styleId()), SetAnnotationTextStyleOptions::Direct);
     
-    if (fbDocument.has_styleOverrides())
-        POSTCONDITION(SUCCESS == AnnotationTextStylePersistence::DecodeFromFlatBuf(document.m_styleOverrides, *fbDocument.styleOverrides()), ERROR);
+    auto fbStyleOverrides = fbDocument.styleOverrides();
+    if (nullptr != fbStyleOverrides)
+        POSTCONDITION(SUCCESS == AnnotationTextStylePersistence::DecodeFromFlatBuf(document.m_styleOverrides, *fbStyleOverrides), ERROR);
 
-    if (fbDocument.has_paragraphs())
+    auto fbParagraphs = fbDocument.paragraphs();
+    if (nullptr != fbParagraphs)
         {
-        for (auto const& fbParagraph : *fbDocument.paragraphs())
+        for (auto const& fbParagraph : *fbParagraphs)
             {
             AnnotationParagraphPtr paragraph = AnnotationParagraph::Create(document.GetDbR());
             PRECONDITION(fbParagraph->has_styleId(), ERROR);
             paragraph->SetStyleId(AnnotationTextStyleId((uint64_t)fbParagraph->styleId()), SetAnnotationTextStyleOptions::Direct);
 
-            if (fbParagraph->has_runs())
+            auto fbRuns = fbParagraph->runs();
+            if (nullptr != fbRuns)
                 {
-                for (auto const& fbRun : *fbParagraph->runs())
+                for (auto const& fbRun : *fbRuns)
                     {
                     AnnotationRunBasePtr run;
                     PRECONDITION(fbRun->has_type(), ERROR);
@@ -510,8 +515,9 @@ BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBl
                             AnnotationTextRunPtr textRun = AnnotationTextRun::Create(document.GetDbR());
                             run = textRun;
                             
-                            PRECONDITION(fbRun->has_text_content(), ERROR);
-                            textRun->SetContent(fbRun->text_content()->c_str());
+                            auto fbText = fbRun->text_content();
+                            PRECONDITION(nullptr != fbText, ERROR);
+                            textRun->SetContent(fbText->c_str());
                             
                             if (fbRun->has_text_subsuperscript())
                                 {
@@ -531,11 +537,13 @@ BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBl
                             AnnotationFractionRunPtr fractionRun = AnnotationFractionRun::Create(document.GetDbR());
                             run = fractionRun;
                             
-                            PRECONDITION(fbRun->has_fraction_denominatorContent(), ERROR);
-                            fractionRun->SetDenominatorContent(fbRun->fraction_denominatorContent()->c_str());
+                            auto fbDenominator = fbRun->fraction_denominatorContent();
+                            PRECONDITION(nullptr != fbDenominator, ERROR);
+                            fractionRun->SetDenominatorContent(fbDenominator->c_str());
                             
-                            PRECONDITION(fbRun->has_fraction_numeratorContent(), ERROR);
-                            fractionRun->SetNumeratorContent(fbRun->fraction_numeratorContent()->c_str());
+                            auto fbNumerator = fbRun->fraction_numeratorContent();
+                            PRECONDITION(nullptr != fbNumerator, ERROR);
+                            fractionRun->SetNumeratorContent(fbNumerator->c_str());
 
                             break;
                             }
@@ -549,14 +557,15 @@ BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBl
                             }
                         }
 
-                    if (!run.IsValid())
+                    if (run.IsNull())
                         continue;
 
                     PRECONDITION(fbRun->has_styleId(), ERROR);
                     run->SetStyleId(AnnotationTextStyleId((uint64_t)fbRun->styleId()), SetAnnotationTextStyleOptions::Direct);
                     
-                    if (fbRun->has_styleOverrides())
-                        POSTCONDITION(SUCCESS == AnnotationTextStylePersistence::DecodeFromFlatBuf(run->m_styleOverrides, *fbRun->styleOverrides()), ERROR);
+                    auto fbStyleOverrides = fbRun->styleOverrides();
+                    if (nullptr != fbStyleOverrides)
+                        POSTCONDITION(SUCCESS == AnnotationTextStylePersistence::DecodeFromFlatBuf(run->m_styleOverrides, *fbStyleOverrides), ERROR);
 
                     paragraph->GetRunsR().push_back(run);
                     }
@@ -574,6 +583,8 @@ BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBl
 //---------------------------------------------------------------------------------------
 BentleyStatus AnnotationTextBlockPersistence::DecodeFromFlatBuf(AnnotationTextBlockR document, ByteCP buffer, size_t numBytes)
     {
-    auto const& fbDocument = *GetRoot<FB::AnnotationTextBlock>(buffer);
-    return DecodeFromFlatBuf(document, fbDocument);
+    auto fbDocument = BentleyGeometryFlatBuffer::GetVerifiedRoot<FB::AnnotationTextBlock>(buffer, numBytes);
+    PRECONDITION(nullptr != fbDocument, ERROR);
+
+    return DecodeFromFlatBuf(document, *fbDocument);
     }
